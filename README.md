@@ -1,10 +1,21 @@
 # AbnerTu Handbook
 
-Technical handbooks in Traditional Chinese, built with Astro and Starlight and published at <https://abnertu.github.io/handbook/>.
+Technical handbooks in Traditional Chinese, built with Astro and Starlight.
 
 [![Deploy Pages](https://github.com/abnertu/handbook/actions/workflows/deploy-pages.yml/badge.svg?branch=main)](https://github.com/abnertu/handbook/actions/workflows/deploy-pages.yml?query=branch%3Amain)
 [![Node.js](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fabnertu%2Fhandbook%2Fmain%2Fpackage.json&query=%24.engines.node&label=Node.js&logo=nodedotjs&logoColor=white&color=5FA04E)](https://nodejs.org/)
 [![Astro](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fabnertu%2Fhandbook%2Fmain%2Fpackage.json&query=%24.dependencies.astro&label=Astro&logo=astro&logoColor=white&color=BC52EE)](https://astro.build/)
+
+[![The home page of the site, with the handbook list](docs/assets/site.png)](https://abnertu.github.io/handbook/)
+
+The home page of the published site at <https://abnertu.github.io/handbook/>.
+
+## What it does
+
+- Each handbook teaches one technology: concepts, how-to guides, reference pages and labs.
+- A prose linter checks each page against the writing guide.
+- The build rejects a broken internal link.
+- Each push to `main` runs the checks, then deploys the site to GitHub Pages.
 
 ## Handbooks
 
@@ -48,4 +59,4 @@ Read the [writing guide](https://abnertu.github.io/handbook/zh-tw/contributing/w
 
 ## Deployment
 
-Each push to `main` runs the checks and deploys the site to GitHub Pages with the official Astro GitHub Action.
+The `Deploy Pages` workflow builds the site with the official Astro GitHub Action. It deploys only after the checks pass.
