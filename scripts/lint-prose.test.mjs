@@ -4,21 +4,35 @@ import { test } from 'node:test';
 import { lintConfig, lintJson, lintMarkdown, lintProse } from './lint-prose.mjs';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
-const flags = (text) => assert.notDeepEqual(lintMarkdown(text), [], `expected a problem in: ${text}`);
-const passes = (text) => assert.deepEqual(lintMarkdown(text), [], `expected no problem in: ${text}`);
+const flags = (text) =>
+	assert.notDeepEqual(lintMarkdown(text), [], `expected a problem in: ${text}`);
+const passes = (text) =>
+	assert.deepEqual(lintMarkdown(text), [], `expected no problem in: ${text}`);
 
 test('clean fixture with every skipped construct passes', () => {
 	assert.deepEqual(lintMarkdown(fixture('clean.mdx')), []);
 });
 
 test('forbidden full-width punctuation', () => {
-	for (const s of ['使用（容器）。', '注意：這裡。', '真的！', '為什麼？', '設定「值」。', '甲、乙。', '分號；後面。', '參考《手冊》。', '全形\u3000空格。', '等等⋯']) {
+	for (const s of [
+		'使用（容器）。',
+		'注意：這裡。',
+		'真的！',
+		'為什麼？',
+		'設定「值」。',
+		'甲、乙。',
+		'分號；後面。',
+		'參考《手冊》。',
+		'全形\u3000空格。',
+		'等等⋯',
+	]) {
 		assert.notDeepEqual(lintProse(s), [], s);
 	}
 });
 
 test('typographic quotes, dashes and ellipsis', () => {
-	for (const s of ['設定 “值”。', '範圍 – 結束。', '說明 — 補充。', '等等…']) assert.notDeepEqual(lintProse(s), [], s);
+	for (const s of ['設定 “值”。', '範圍 – 結束。', '說明 — 補充。', '等等…'])
+		assert.notDeepEqual(lintProse(s), [], s);
 });
 
 test('full-width comma and period are allowed', () => {
@@ -151,7 +165,9 @@ test('CJK string literals in config are linted', () => {
 });
 
 test('filler phrases are reported with their line and phrase', () => {
-	const found = lintMarkdown(fixture('filler.mdx')).map(({ line, message }) => `${line}: ${message}`);
+	const found = lintMarkdown(fixture('filler.mdx')).map(
+		({ line, message }) => `${line}: ${message}`,
+	);
 	assert.deepEqual(found, [
 		'2: frontmatter title: filler phrase "讓我們"',
 		'3: frontmatter description: filler phrase "本頁將"',

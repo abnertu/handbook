@@ -24,6 +24,7 @@ lab:
 下列指令各檢查一項狀態:
 
 {/* lab: id=P18 */}
+
 ```sh
 getent passwd "$RUNNER_USER" >/dev/null && echo "account present"
 grep -cxE "($RUNNER_USER|$RUNNER_UID):$SUBID_START:65536" /etc/subuid /etc/subgid
@@ -57,6 +58,7 @@ running
 manager 容器應該執行 unit 中固定版本的映像檔，使用主機網路，不是 privileged，並且只掛載兩個目錄與 Podman socket。有人以其他參數手動啟動容器，或拉取了同一個 tag 的新內容時，執行中的容器就不再符合 unit。下列指令從部署時的 unit 檔讀出映像檔，再比對執行中的容器:
 
 {/* lab: id=P10 */}
+
 ```sh
 manager_image="$(grep -o 'docker.io/gitlab/gitlab-runner:[^ ]*' "$RUNNER_USER.service")"
 want_mounts="bind $RUNNER_HOME/gitlab-runner/cache /cache true
@@ -91,7 +93,7 @@ as_runner systemctl --user restart "$RUNNER_USER.service"
 
 ```sh
 apply_file() {
-  if as_runner cmp --silent "$2" - < "$1"; then
+  if as_runner cmp --silent "$2" - <"$1"; then
     echo "unchanged: $2"
   else
     put_file "$1" "$2" && echo "changed: $2"
@@ -102,6 +104,7 @@ apply_file() {
 以部署時的檔案再套用一次，manager 不會重新啟動:
 
 {/* lab: id=P15 */}
+
 ```sh
 before="$(as_runner systemctl --user show --property=ActiveEnterTimestampMonotonic "$RUNNER_USER.service")"
 apply_file "$RUNNER_USER.service" "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service"
@@ -143,8 +146,12 @@ linger 讓主機開機時啟動帳號的 user manager，user manager 再啟動 `
 {/* lab: hook=reboot-guest */}
 
 {/* lab: id=P22 */}
+
 ```sh
-for i in $(seq 30); do as_runner systemctl --user is-active --quiet "$RUNNER_USER.service" && break; sleep 2; done
+for i in $(seq 30); do
+  as_runner systemctl --user is-active --quiet "$RUNNER_USER.service" && break
+  sleep 2
+done
 loginctl show-user "$RUNNER_USER" --property=Linger
 as_runner systemctl --user is-active podman.socket "$RUNNER_USER.service"
 ```
@@ -179,13 +186,14 @@ RUNNER_UID=1002
 RUNNER_HOME="/home/$RUNNER_USER"
 SUBID_START=231072
 SUBID_END=$((SUBID_START + 65535))
-sed 's/frontend-podman/dotnet-podman/' registration-template.toml > dotnet-template.toml
-sed -e "s/gitlab-runner-frontend/$RUNNER_USER/g" -e "s/1001/$RUNNER_UID/g" gitlab-runner-frontend.service > "$RUNNER_USER.service"
+sed 's/frontend-podman/dotnet-podman/' registration-template.toml >dotnet-template.toml
+sed -e "s/gitlab-runner-frontend/$RUNNER_USER/g" -e "s/1001/$RUNNER_UID/g" gitlab-runner-frontend.service >"$RUNNER_USER.service"
 ```
 
 先確認第二個 runner 的 UID 與 subordinate ID 範圍沒有被使用，與部署指南的第 2 步相同。沒有印出兩行時停下來，換一個 UID 或 `SUBID_START`:
 
 {/* lab: id=P21-check */}
+
 ```sh
 getent passwd "$RUNNER_UID" || echo "UID free"
 awk -F: -v start="$SUBID_START" -v end="$SUBID_END" '$2 <= end && $2 + $3 - 1 >= start { print FILENAME ": " $0; found = 1 } END { if (!found) print "subordinate ID range free" }' /etc/subuid /etc/subgid
@@ -219,6 +227,7 @@ as_runner systemctl --user enable --now "$RUNNER_USER.service"
 {/* lab: hook=create-runner name=dotnet-podman tags=dotnet secret=dotnet-token */}
 
 {/* lab: stdin=@secret:dotnet-token */}
+
 ```sh
 read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
 ```
@@ -253,6 +262,7 @@ gitlab-runner-dotnet:231072:65536
 ```
 
 {/* lab: file=/home/lab/two-runners.gitlab-ci.yml */}
+
 ```yaml title=".gitlab-ci.yml"
 frontend:
   tags:
@@ -278,6 +288,7 @@ dotnet:
 停用會停止 manager 與 socket，並移除 unit 與範本。帳號，subordinate ID，linger，`config.toml` 中的註冊，快取與映像檔都留著，GitLab 中的 runner 也還在。下列指令停用第二個 runner:
 
 {/* lab: id=P19 */}
+
 ```sh
 as_runner systemctl --user disable --now "$RUNNER_USER.service" podman.socket
 as_runner rm "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service" "$RUNNER_HOME/gitlab-runner/config/registration-template.toml"
@@ -308,6 +319,7 @@ SUBID_END=$((SUBID_START + 65535))
 ```
 
 {/* lab: file=/home/lab/long-job.gitlab-ci.yml */}
+
 ```yaml title=".gitlab-ci.yml"
 long-job:
   tags:
@@ -332,6 +344,7 @@ sudo loginctl terminate-user "$RUNNER_USER" 2>/dev/null || echo "no session"
 確認沒有殘留的行程。容器內的行程使用 subordinate ID，所以檢查每個執行緒的真實，有效，保存與檔案系統 UID:
 
 {/* lab: id=P20-processes */}
+
 ```sh
 ps -eLo ruid=,euid=,suid=,fsuid=,pid=,comm= | awk -v uid="$RUNNER_UID" -v start="$SUBID_START" -v end="$SUBID_END" '{ for (i = 1; i <= 4; i++) if ($i == uid || ($i >= start && $i <= end)) { print; found = 1; next } } END { if (!found) print "no leftover processes" }'
 ```
@@ -357,6 +370,7 @@ sudo awk -F '"' '/^  token = / { printf "%s", $2; exit }' "$RUNNER_HOME/gitlab-r
 確認沒有掛載點留在家目錄下，再移除 subordinate ID 與帳號:
 
 {/* lab: id=P20 */}
+
 ```sh
 findmnt --list --output TARGET | grep "^$RUNNER_HOME" || echo "no mounts"
 sudo usermod --del-subuids "$SUBID_START-$SUBID_END" --del-subgids "$SUBID_START-$SUBID_END" "$RUNNER_USER"

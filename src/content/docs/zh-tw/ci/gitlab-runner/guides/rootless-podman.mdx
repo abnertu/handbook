@@ -55,6 +55,7 @@ Docker executor 預設把 job 交給 root 擁有的 Docker daemon，逃脫容器
 在同一個 shell 中執行部署與確認結果的所有指令。`CI_SERVER_URL` 是 GitLab 的網址。`REQUIRED_INTERFACE` 是連到 GitLab 必經的網路介面，例如 VPN 的 `tailscale0`，只在第 2 步的介面檢查使用。`JOB_DNS` 是第 7 步範本中 `dns` 的值，範本沒有 `dns` 時設為空字串。
 
 {/* lab: replace="https://gitlab.example.com http://gitlab.example.com tailscale0 enp0s4 192.0.2.53 192.168.77.10" */}
+
 ```sh
 RUNNER_USER=gitlab-runner-frontend
 RUNNER_UID=1001
@@ -74,7 +75,7 @@ as_runner() {
 }
 
 put_file() {
-  as_runner sh -c 'umask 077 && cat > "$1"' sh "$2" < "$1"
+  as_runner sh -c 'umask 077 && cat > "$1"' sh "$2" <"$1"
 }
 ```
 
@@ -97,6 +98,7 @@ subordinate ID range free
 確認 Podman 是 4.2.0 以上，aardvark-dns 高於 1.10.0，cgroup 是 v2:
 
 {/* lab: id=P03 */}
+
 ```sh
 printf '%s\n' 4.2.0 "$(podman version --format '{{.Client.Version}}')" | sort -V -C && echo "Podman 4.2.0 or newer"
 printf '%s\n' 1.10.0 "$(podman info --format '{{.Host.NetworkBackendInfo.DNS.Version}}' | awk '{ print $2 }')" | sort -V -C -u && echo "aardvark-dns newer than 1.10.0"
@@ -115,6 +117,7 @@ cgroup v2
 確認這台主機連得到 GitLab。這一步在建立任何東西之前失敗，就不會留下做到一半的部署:
 
 {/* lab: id=P13 */}
+
 ```sh
 curl --fail --silent --show-error --output /dev/null --connect-timeout 10 --max-time 30 "$CI_SERVER_URL/users/sign_in" && echo "GitLab reachable"
 ```
@@ -126,6 +129,7 @@ GitLab reachable
 GitLab 的 `/-/readiness` 只回應 [IP allowlist](https://docs.gitlab.com/administration/monitoring/health_check/#ip-allowlist) 中的位址，所以這裡檢查官方文件也建議監看的登入頁。runner 只能經由 VPN 這類網路介面連到 GitLab 時，也確認 `REQUIRED_INTERFACE` 已經啟用:
 
 {/* lab: id=P12-interface */}
+
 ```sh
 ip -o link show dev "$REQUIRED_INTERFACE" | grep -q '[<,]UP[,>]' && echo "interface up"
 ```
@@ -139,6 +143,7 @@ interface up
 ### 3. 建立專用帳號
 
 {/* lab: id=P04 */}
+
 ```sh
 sudo useradd --create-home --home-dir "$RUNNER_HOME" --shell /bin/bash --uid "$RUNNER_UID" --user-group -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "$RUNNER_USER"
 sudo usermod --lock "$RUNNER_USER"
@@ -158,6 +163,7 @@ gitlab-runner-frontend
 ### 4. 分配 subordinate ID
 
 {/* lab: id=P05 */}
+
 ```sh
 sudo usermod --add-subuids "$SUBID_START-$SUBID_END" --add-subgids "$SUBID_START-$SUBID_END" "$RUNNER_USER"
 grep -E "^($RUNNER_USER|$RUNNER_UID):" /etc/subuid /etc/subgid
@@ -175,6 +181,7 @@ grep -E "^($RUNNER_USER|$RUNNER_UID):" /etc/subuid /etc/subgid
 啟用 linger，讓服務在帳號沒有登入時繼續執行:
 
 {/* lab: id=P06 */}
+
 ```sh
 sudo loginctl enable-linger "$RUNNER_USER"
 sudo systemctl start "user@$RUNNER_UID.service"
@@ -207,6 +214,7 @@ as_runner install -d -m 700 \
 在目前的目錄建立下列兩個檔案。
 
 {/* lab: file=config.toml */}
+
 ```toml title="config.toml"
 concurrent = 1
 check_interval = 3
@@ -214,6 +222,7 @@ shutdown_timeout = 30
 ```
 
 {/* lab: file=registration-template.toml replace="192.0.2.53 192.168.77.10" */}
+
 ```toml title="registration-template.toml"
 [[runners]]
   name = "frontend-podman"
@@ -254,6 +263,7 @@ put_file registration-template.toml "$RUNNER_HOME/gitlab-runner/config/registrat
 建立下列 unit 檔案。其中的 `1001` 與 `gitlab-runner-frontend` 要與第 1 步的變數相同。`/usr/bin/podman` 要與 `command -v podman` 的輸出相同。
 
 {/* lab: file=gitlab-runner-frontend.service */}
+
 ```ini title="gitlab-runner-frontend.service"
 [Unit]
 Description=GitLab Runner manager for gitlab-runner-frontend
@@ -323,6 +333,7 @@ active
 先單獨執行下列指令並輸入 token。`read -rs` 不顯示輸入的內容。shell 的歷史紀錄只保存輸入的指令，所以 token 不會留在其中，請參考 [Bash History Facilities](https://www.gnu.org/software/bash/manual/html_node/Bash-History-Facilities.html):
 
 {/* lab: stdin=@secret:runner-token */}
+
 ```sh
 read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
 ```
@@ -354,6 +365,7 @@ unset CI_SERVER_TOKEN
 確認 token 只留在權限 `600` 的設定檔中:
 
 {/* lab: id=P14 */}
+
 ```sh
 as_runner stat --format '%a %U' "$RUNNER_HOME/gitlab-runner/config/config.toml"
 printenv CI_SERVER_TOKEN || echo "token unset"
@@ -371,6 +383,7 @@ token unset
 確認 socket 存在，runner 可以連到 GitLab，設定中只有一個 runner，而且 feature flag 已經寫入設定:
 
 {/* lab: id=P17 */}
+
 ```sh
 as_runner test -S "/run/user/$RUNNER_UID/podman/podman.sock" && echo "socket ready"
 as_runner podman exec "$RUNNER_USER" gitlab-runner verify
@@ -392,6 +405,7 @@ Verifying runner... is valid …
 用暫時的 Podman 網路確認 job 容器可以解析並連到 GitLab。`--no-hosts` 與 `--dns` 讓這個容器與 job 容器一樣，不讀主機的 `/etc/hosts`，並使用範本的 `dns`。`JOB_DNS` 是空字串時，`--dns` 不會出現在指令中。輸出 `curl exit code: 0` 代表通過:
 
 {/* lab: id=P17-network */}
+
 ```sh
 as_runner podman network create runner-network-check
 as_runner podman run --rm --network runner-network-check \
@@ -411,6 +425,7 @@ curl exit code: 0
 最後推送下列 pipeline。`tags` 要與這個 runner 在 GitLab 設定的 tag 相同。四個 job 依序執行，都要成功:
 
 {/* lab: file=/home/lab/.gitlab-ci.yml replace="gitlab.example.com dns-check.example.com" */}
+
 ```yaml title=".gitlab-ci.yml"
 default:
   tags:
@@ -463,6 +478,7 @@ dns:
 推送下列 pipeline。兩個 job 都要失敗，因為映像檔與 service 都不在清單中:
 
 {/* lab: file=/home/lab/denied.gitlab-ci.yml */}
+
 ```yaml title=".gitlab-ci.yml"
 default:
   tags:

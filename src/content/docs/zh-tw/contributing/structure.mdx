@@ -14,42 +14,42 @@ import { FileTree, Steps } from '@astrojs/starlight/components';
 每個 Markdown 或 MDX 檔案對應一個網址。`src/content/docs/` 之下的檔案路徑去掉副檔名，前面加上 `/handbook/`，結尾加上 `/` 就是網址。`index.mdx` 的網址是所在目錄的網址。下圖中標為規劃中的目錄還不存在。
 
 <FileTree>
-- src/content/docs/
-  - zh-tw/ 繁體中文，預設語言
-    - index.mdx 首頁
-    - contributing/ 貢獻指南
-      - writing-guide.mdx
-      - structure.mdx
-    - ci/ 領域: CI 持續整合
-      - gitlab-runner/ 手冊: GitLab Runner 與 Executor
-        - index.mdx 手冊概觀
-        - concepts/ 概念
-          - architecture.mdx
-        - guides/ 操作指南
-          - install-register.mdx
-        - executors/ 各種 executor
-          - docker.mdx
-        - reference/ 參考
-          - config-toml.mdx
-        - labs/ 實作練習
-          - 01-register-runner.mdx
-      - pipeline-config/ 手冊: CI 設定撰寫，規劃中
-        - index.mdx
-    - containers/ 領域: 容器，規劃中
-      - engines/ 手冊: 容器引擎，規劃中
-        - index.mdx
-      - compose/ 手冊: Compose，規劃中
-        - index.mdx
-    - virtualization/ 領域: 虛擬化，規劃中
-      - qemu-kvm/ 手冊: QEMU，KVM 與 libvirt，規劃中
-        - index.mdx
-    - nix/ 領域: Nix，規劃中
-      - basics/ 手冊: Nix 基礎，規劃中
-        - index.mdx
-      - advanced/ 手冊: Nix 進階，規劃中
-        - index.mdx
-- src/content/i18n/
-  - zh-TW.json 介面文字覆寫
+  - src/content/docs/
+    - zh-tw/ 繁體中文，預設語言
+      - index.mdx 首頁
+      - contributing/ 貢獻指南
+        - writing-guide.mdx
+        - structure.mdx
+      - ci/ 領域: CI 持續整合
+        - gitlab-runner/ 手冊: GitLab Runner 與 Executor
+          - index.mdx 手冊概觀
+          - concepts/ 概念
+            - architecture.mdx
+          - guides/ 操作指南
+            - install-register.mdx
+          - executors/ 各種 executor
+            - docker.mdx
+          - reference/ 參考
+            - config-toml.mdx
+          - labs/ 實作練習
+            - 01-register-runner.mdx
+        - pipeline-config/ 手冊: CI 設定撰寫，規劃中
+          - index.mdx
+      - containers/ 領域: 容器，規劃中
+        - engines/ 手冊: 容器引擎，規劃中
+          - index.mdx
+        - compose/ 手冊: Compose，規劃中
+          - index.mdx
+      - virtualization/ 領域: 虛擬化，規劃中
+        - qemu-kvm/ 手冊: QEMU，KVM 與 libvirt，規劃中
+          - index.mdx
+      - nix/ 領域: Nix，規劃中
+        - basics/ 手冊: Nix 基礎，規劃中
+          - index.mdx
+        - advanced/ 手冊: Nix 進階，規劃中
+          - index.mdx
+  - src/content/i18n/
+    - zh-TW.json 介面文字覆寫
 </FileTree>
 
 例如 `src/content/docs/zh-tw/ci/gitlab-runner/labs/01-register-runner.mdx` 的網址是 `/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/`。
@@ -63,29 +63,66 @@ import { FileTree, Steps } from '@astrojs/starlight/components';
 側邊欄在 `astro.config.mjs` 的 `sidebar` 設定，語法見 [Starlight 的側邊欄指南](https://starlight.astro.build/guides/sidebar/)。每個領域是一個群組，每份手冊是領域下的子群組，手冊內再依頁面類型分組。GitLab Runner 手冊另有 `executors/` 的 Executor 群組。手冊子群組設定 `collapsed: true`，預設收合，讀者打開某一頁時，該頁所在的群組會展開。
 
 ```js title="astro.config.mjs (節錄)"
-sidebar: [
-	{
-		label: 'CI 持續整合',
-		items: [
-			{
-				label: 'GitLab Runner 與 Executor',
-				collapsed: true,
-				items: [
-					{ slug: 'ci/gitlab-runner' },
-					{ label: '概念', items: [{ autogenerate: { directory: 'ci/gitlab-runner/concepts' } }] },
-					{ label: '操作指南', items: [{ autogenerate: { directory: 'ci/gitlab-runner/guides' } }] },
-					{ label: 'Executor', items: [{ autogenerate: { directory: 'ci/gitlab-runner/executors' } }] },
-					{ label: '參考', items: [{ autogenerate: { directory: 'ci/gitlab-runner/reference' } }] },
-					{ label: '實作練習', items: [{ autogenerate: { directory: 'ci/gitlab-runner/labs' } }] },
-				],
-			},
-		],
-	},
-	{
-		label: '貢獻指南',
-		items: [{ autogenerate: { directory: 'contributing' } }],
-	},
-],
+export default defineConfig({
+  integrations: [
+    starlight({
+      sidebar: [
+        {
+          label: 'CI 持續整合',
+          items: [
+            {
+              label: 'GitLab Runner 與 Executor',
+              collapsed: true,
+              items: [
+                { slug: 'ci/gitlab-runner' },
+                {
+                  label: '概念',
+                  items: [
+                    {
+                      autogenerate: { directory: 'ci/gitlab-runner/concepts' },
+                    },
+                  ],
+                },
+                {
+                  label: '操作指南',
+                  items: [
+                    { autogenerate: { directory: 'ci/gitlab-runner/guides' } },
+                  ],
+                },
+                {
+                  label: 'Executor',
+                  items: [
+                    {
+                      autogenerate: { directory: 'ci/gitlab-runner/executors' },
+                    },
+                  ],
+                },
+                {
+                  label: '參考',
+                  items: [
+                    {
+                      autogenerate: { directory: 'ci/gitlab-runner/reference' },
+                    },
+                  ],
+                },
+                {
+                  label: '實作練習',
+                  items: [
+                    { autogenerate: { directory: 'ci/gitlab-runner/labs' } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          label: '貢獻指南',
+          items: [{ autogenerate: { directory: 'contributing' } }],
+        },
+      ],
+    }),
+  ],
+});
 ```
 
 - 只使用 `slug` 與 `autogenerate`，不使用 `link`。`slug` 指向不存在的頁面時建置失敗。`autogenerate` 的 `directory` 拼錯時建置不會失敗，群組會是空的。
@@ -95,21 +132,19 @@ sidebar: [
 ## 新增一份手冊
 
 <Steps>
+  1. 決定手冊所屬的領域。領域不存在時，在 `src/content/docs/zh-tw/` 下建立領域目錄，例如 `containers/`。
 
-1. 決定手冊所屬的領域。領域不存在時，在 `src/content/docs/zh-tw/` 下建立領域目錄，例如 `containers/`。
+  2. 建立手冊目錄與概觀頁 `index.mdx`，例如 `src/content/docs/zh-tw/containers/engines/index.mdx`。概觀頁說明手冊範圍，目標讀者，對應的軟體版本，核對日期與參考來源。
 
-2. 建立手冊目錄與概觀頁 `index.mdx`，例如 `src/content/docs/zh-tw/containers/engines/index.mdx`。概觀頁說明手冊範圍，目標讀者，對應的軟體版本，核對日期與參考來源。
+  3. 依頁面類型建立子目錄: `concepts/`，`guides/`，`reference/`，`labs/`。不需要的類型可以省略。
 
-3. 依頁面類型建立子目錄: `concepts/`，`guides/`，`reference/`，`labs/`。不需要的類型可以省略。
+  4. 撰寫頁面。`guides/` 與 `labs/` 的頁面依 [可執行頁面](/handbook/zh-tw/contributing/writing-guide/#可執行頁面) 的規則加上驗證區塊。
 
-4. 撰寫頁面。`guides/` 與 `labs/` 的頁面依 [可執行頁面](/handbook/zh-tw/contributing/writing-guide/#可執行頁面) 的規則加上驗證區塊。
+  5. 執行 `npm test`，`npm run lint:prose` 與 `npm run build`，確認標點，空格與連結都通過檢查。
 
-5. 執行 `npm test`，`npm run lint:prose` 與 `npm run build`，確認標點，空格與連結都通過檢查。
+  6. 所有頁面都寫完並通過檢查後，在 `astro.config.mjs` 的領域群組下新增手冊子群組並設定 `collapsed: true`，領域群組不存在時一併新增。每個頁面類型是一個子群組，群組的 `items` 中放一個 `autogenerate` 項目。新頁面在這一步之前不在側邊欄中，但網址與站內搜尋都找得到。
 
-6. 所有頁面都寫完並通過檢查後，在 `astro.config.mjs` 的領域群組下新增手冊子群組並設定 `collapsed: true`，領域群組不存在時一併新增。每個頁面類型是一個子群組，群組的 `items` 中放一個 `autogenerate` 項目。新頁面在這一步之前不在側邊欄中，但網址與站內搜尋都找得到。
-
-7. 在首頁 `src/content/docs/zh-tw/index.mdx` 與 `README.md` 的手冊列表加上新手冊。拿掉本頁目錄樹中新手冊的 "規劃中"。領域的第一本手冊發布時，也拿掉領域的 "規劃中"。再執行一次步驟 5 的檢查。
-
+  7. 在首頁 `src/content/docs/zh-tw/index.mdx` 與 `README.md` 的手冊列表加上新手冊。拿掉本頁目錄樹中新手冊的 "規劃中"。領域的第一本手冊發布時，也拿掉領域的 "規劃中"。再執行一次步驟 5 的檢查。
 </Steps>
 
 ## 新增一種語言
@@ -117,13 +152,11 @@ sidebar: [
 本站目前只有繁體中文，但設定已經保留多語系結構。每種語言使用自己的目錄，新增語言不會改變既有網址。
 
 <Steps>
+  1. 在 `astro.config.mjs` 的 `locales` 加上新語言，例如 `en: { label: 'English', lang: 'en' }`。
 
-1. 在 `astro.config.mjs` 的 `locales` 加上新語言，例如 `en: { label: 'English', lang: 'en' }`。
+  2. 建立 `src/content/docs/en/`，以與 `zh-tw/` 相同的路徑放置翻譯頁面。尚未翻譯的頁面會顯示預設語言的內容與尚未翻譯的提示 ([Fallback content](https://starlight.astro.build/guides/i18n/#fallback-content))。
 
-2. 建立 `src/content/docs/en/`，以與 `zh-tw/` 相同的路徑放置翻譯頁面。尚未翻譯的頁面會顯示預設語言的內容與尚未翻譯的提示 ([Fallback content](https://starlight.astro.build/guides/i18n/#fallback-content))。
+  3. 側邊欄群組在 `label` 旁加上 `translations` 欄位，以語言標籤為鍵，例如 `translations: { en: 'Concepts' }`。
 
-3. 側邊欄群組在 `label` 旁加上 `translations` 欄位，以語言標籤為鍵，例如 `translations: { en: 'Concepts' }`。
-
-4. 為新語言另訂撰寫規範。本站的標點與空格規則只適用於繁體中文，`npm run lint:prose` 檢查 `src/content/docs/zh-tw/`，`src/content/docs/404.md`，`src/content/i18n/zh-TW.json` 與 `astro.config.mjs` 中含有漢字的字串。新語言在 `astro.config.mjs` 加入的含漢字標籤也會被檢查，需要時為新語言調整 `scripts/lint-prose.mjs` 的規則或排除範圍。
-
+  4. 為新語言另訂撰寫規範。本站的標點與空格規則只適用於繁體中文，`npm run lint:prose` 檢查 `src/content/docs/zh-tw/`，`src/content/docs/404.md`，`src/content/i18n/zh-TW.json` 與 `astro.config.mjs` 中含有漢字的字串。新語言在 `astro.config.mjs` 加入的含漢字標籤也會被檢查，需要時為新語言調整 `scripts/lint-prose.mjs` 的規則或排除範圍。
 </Steps>

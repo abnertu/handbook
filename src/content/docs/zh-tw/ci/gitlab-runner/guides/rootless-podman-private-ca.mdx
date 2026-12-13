@@ -33,6 +33,7 @@ GitLab 的憑證由私有 CA 簽發時，沒有信任這個 CA 的程式都無�
 {/* lab: hook=fetch-ca path=/home/lab/gitlab-ca.crt */}
 
 {/* lab: replace="192.0.2.53 192.168.77.10" */}
+
 ```sh
 RUNNER_USER=gitlab-runner-frontend
 RUNNER_UID=1001
@@ -53,7 +54,7 @@ as_runner() {
 }
 
 put_file() {
-  as_runner sh -c 'umask 077 && cat > "$1"' sh "$2" < "$1"
+  as_runner sh -c 'umask 077 && cat > "$1"' sh "$2" <"$1"
 }
 ```
 
@@ -62,6 +63,7 @@ put_file() {
 主機還沒有信任 CA 時，連到 GitLab 會失敗。`curl` 以結束碼 `60` 結束，錯誤訊息的第一行如下。`…` 代表省略的文字，這些文字在 Debian 與 Arch Linux 上不同:
 
 {/* lab: exit=60 */}
+
 ```sh
 curl --fail --silent --show-error --output /dev/null "$CI_SERVER_URL/users/sign_in"
 ```
@@ -73,29 +75,29 @@ curl: (60) SSL certificate … unable to get local issuer certificate…
 把 CA 加入主機的信任清單。兩個分頁的指令都在 lab 的 VM 執行過:
 
 <Tabs syncKey="distro">
-<TabItem label="Debian">
+  <TabItem label="Debian">
+    {/* lab: distro=debian */}
 
-{/* lab: distro=debian */}
-```sh
-sudo install -m 644 gitlab-ca.crt /usr/local/share/ca-certificates/gitlab-ca.crt
-sudo update-ca-certificates
-```
+    ```sh
+    sudo install -m 644 gitlab-ca.crt /usr/local/share/ca-certificates/gitlab-ca.crt
+    sudo update-ca-certificates
+    ```
+  </TabItem>
 
-</TabItem>
-<TabItem label="Arch Linux">
+  <TabItem label="Arch Linux">
+    {/* lab: distro=arch */}
 
-{/* lab: distro=arch */}
-```sh
-sudo install -m 644 gitlab-ca.crt /etc/ca-certificates/trust-source/anchors/gitlab-ca.crt
-sudo update-ca-trust
-```
-
-</TabItem>
+    ```sh
+    sudo install -m 644 gitlab-ca.crt /etc/ca-certificates/trust-source/anchors/gitlab-ca.crt
+    sudo update-ca-trust
+    ```
+  </TabItem>
 </Tabs>
 
 再檢查一次 GitLab，再做部署指南第 2 步的版本，UID 與 subordinate ID 範圍檢查:
 
 {/* lab: id=P11-host */}
+
 ```sh
 curl --fail --silent --show-error --output /dev/null --connect-timeout 10 --max-time 30 "$CI_SERVER_URL/users/sign_in" && echo "GitLab reachable"
 printf '%s\n' 4.2.0 "$(podman version --format '{{.Client.Version}}')" | sort -V -C && echo "Podman 4.2.0 or newer"
@@ -157,6 +159,7 @@ put_file gitlab-ca.crt "$RUNNER_HOME/gitlab-runner/config/certs/$GITLAB_HOST.crt
 ### 5. 撰寫 runner 設定
 
 {/* lab: file=config.toml */}
+
 ```toml title="config.toml"
 concurrent = 1
 check_interval = 3
@@ -164,6 +167,7 @@ shutdown_timeout = 30
 ```
 
 {/* lab: file=registration-template.toml replace="192.0.2.53 192.168.77.10" */}
+
 ```toml title="registration-template.toml"
 [[runners]]
   name = "frontend-podman"
@@ -200,6 +204,7 @@ put_file registration-template.toml "$RUNNER_HOME/gitlab-runner/config/registrat
 unit 與部署指南第 8 步相同:
 
 {/* lab: file=gitlab-runner-frontend.service */}
+
 ```ini title="gitlab-runner-frontend.service"
 [Unit]
 Description=GitLab Runner manager for gitlab-runner-frontend
@@ -255,6 +260,7 @@ active
 {/* lab: hook=create-runner name=frontend-podman tags=podman */}
 
 {/* lab: stdin=@secret:runner-token */}
+
 ```sh
 read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
 ```
@@ -282,6 +288,7 @@ unset CI_SERVER_TOKEN
 確認 runner 以 HTTPS 連到 GitLab，而且 `config.toml` 寫入了 CA 的路徑。`…` 代表省略的文字:
 
 {/* lab: id=P11-runner */}
+
 ```sh
 as_runner podman exec "$RUNNER_USER" gitlab-runner verify
 as_runner grep -c '^  tls-ca-file = "/etc/gitlab-runner/certs/' "$RUNNER_HOME/gitlab-runner/config/config.toml"
@@ -295,6 +302,7 @@ Verifying runner... is valid …
 使用 container registry 時，確認 runner 帳號的 Podman 從 `certs.d` 讀取 registry 的 CA。下列指令以 debug 記錄拉取一個不存在的映像檔，拉取本身會失敗，只檢查記錄中的 CA 路徑:
 
 {/* lab: id=P11-registry */}
+
 ```sh
 as_runner podman --log-level=debug pull "$REGISTRY_HOST/certs-check/none:none" 2>&1 | grep -q -F " crt: /etc/containers/certs.d/$REGISTRY_HOST/ca.crt" && echo "registry CA found"
 ```
@@ -306,6 +314,7 @@ registry CA found
 job 容器不使用主機的信任清單。下列檢查把 CA 掛載到暫時的容器，確認 job 網路可以解析並以 HTTPS 連到 GitLab。`--no-hosts` 與 `--dns` 讓這個容器與 job 容器一樣，不讀主機的 `/etc/hosts`，並使用範本的 `dns`。`JOB_DNS` 是空字串時，`--dns` 不會出現在指令中。CA 檔只有 runner 帳號能讀，所以容器以 `--user 0` 執行: rootless 容器中的 root 就是 runner 帳號。輸出 `curl exit code: 0` 代表通過:
 
 {/* lab: id=P11-network */}
+
 ```sh
 as_runner podman network create runner-network-check
 as_runner podman run --rm --network runner-network-check --user 0 \
@@ -326,6 +335,7 @@ curl exit code: 0
 最後推送一個 pipeline。job 的 helper 以 HTTPS clone 專案，runner 透過 `CI_SERVER_TLS_CA_FILE` 把 CA 交給它，所以 job 成功代表 job 也信任 CA ([Git cloning](https://docs.gitlab.com/runner/configuration/tls-self-signed/#git-cloning))。job 的 script 另外印出這個檔案的第一行:
 
 {/* lab: file=/home/lab/.gitlab-ci.yml */}
+
 ```yaml title=".gitlab-ci.yml"
 https-clone:
   tags:

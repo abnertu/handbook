@@ -1,0 +1,28 @@
+# Files that Prettier does not format. scripts/format.mjs fails on any other file
+# that has no formatter.
+
+# Formatted by scripts/format-markdown.mjs: Prettier's MDX parser breaks Starlight components.
+*.md
+*.mdx
+
+# Written by npm.
+package-lock.json
+
+# Line lists with no language formatter.
+.editorconfig
+.gitattributes
+.gitignore
+.nvmrc
+.prettierignore
+
+# Binary images. The coverage check in scripts/lint.mjs exempts the same extensions.
+*.avif
+*.gif
+*.ico
+*.jpeg
+*.jpg
+*.png
+*.webp
+
+# Inputs of the prose linter tests, kept as written.
+scripts/fixtures/

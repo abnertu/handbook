@@ -28,73 +28,72 @@ import { Steps } from '@astrojs/starlight/components';
 ## 步驟
 
 <Steps>
+  1. 建立 kind 叢集與 namespace:
 
-1. 建立 kind 叢集與 namespace:
+     ```sh
+     kind create cluster --name runner-lab
+     kubectl create namespace gitlab-runner
+     ```
 
-   ```sh
-   kind create cluster --name runner-lab
-   kubectl create namespace gitlab-runner
-   ```
+  2. 在練習專案中建立 project runner，tags 為 `lab,k8s`，說明填入 `lab-k8s`。把 token 存成 Secret，Helm chart 會從 `runner-token` 欄位讀取它:
 
-2. 在練習專案中建立 project runner，tags 為 `lab,k8s`，說明填入 `lab-k8s`。把 token 存成 Secret，Helm chart 會從 `runner-token` 欄位讀取它:
+     ```sh
+     read -rs RUNNER_TOKEN
+     kubectl create secret generic lab-runner-token -n gitlab-runner \
+       --from-literal=runner-token="$RUNNER_TOKEN" \
+       --from-literal=runner-registration-token=""
+     unset RUNNER_TOKEN
+     ```
 
-   ```sh
-   read -rs RUNNER_TOKEN
-   kubectl create secret generic lab-runner-token -n gitlab-runner \
-     --from-literal=runner-token="$RUNNER_TOKEN" \
-     --from-literal=runner-registration-token=""
-   unset RUNNER_TOKEN
-   ```
+  3. 建立 values 檔案:
 
-3. 建立 values 檔案:
+     ```yaml title="values.yaml"
+     gitlabUrl: https://gitlab.com/
+     rbac:
+       create: true
+     concurrent: 4
+     runners:
+       secret: lab-runner-token
+       config: |
+         [[runners]]
+           [runners.kubernetes]
+             namespace = "{{.Release.Namespace}}"
+             image = "alpine:latest"
+             cpu_request = "100m"
+             memory_request = "128Mi"
+             memory_limit = "512Mi"
+     ```
 
-   ```yaml title="values.yaml"
-   gitlabUrl: https://gitlab.com/
-   rbac:
-     create: true
-   concurrent: 4
-   runners:
-     secret: lab-runner-token
-     config: |
-       [[runners]]
-         [runners.kubernetes]
-           namespace = "{{.Release.Namespace}}"
-           image = "alpine:latest"
-           cpu_request = "100m"
-           memory_request = "128Mi"
-           memory_limit = "512Mi"
-   ```
+  4. 安裝 runner:
 
-4. 安裝 runner:
+     ```sh
+     helm repo add gitlab https://charts.gitlab.io
+     helm repo update
+     helm install --namespace gitlab-runner gitlab-runner -f values.yaml gitlab/gitlab-runner
+     ```
 
-   ```sh
-   helm repo add gitlab https://charts.gitlab.io
-   helm repo update
-   helm install --namespace gitlab-runner gitlab-runner -f values.yaml gitlab/gitlab-runner
-   ```
+  5. 推送下列 pipeline。同一個 Pod 的容器共用網路，所以 service 也可以用 `localhost` 連線:
 
-5. 推送下列 pipeline。同一個 Pod 的容器共用網路，所以 service 也可以用 `localhost` 連線:
+     ```yaml title=".gitlab-ci.yml"
+     k8s-redis:
+       tags: [lab, k8s]
+       image: redis:7
+       services:
+         - redis:7
+       script:
+         - until redis-cli -h localhost ping; do sleep 1; done
+         - redis-cli -h localhost set lab ok
+         - redis-cli -h localhost get lab
+         - sleep 60
+     ```
 
-   ```yaml title=".gitlab-ci.yml"
-   k8s-redis:
-     tags: [lab, k8s]
-     image: redis:7
-     services:
-       - redis:7
-     script:
-       - until redis-cli -h localhost ping; do sleep 1; done
-       - redis-cli -h localhost set lab ok
-       - redis-cli -h localhost get lab
-       - sleep 60
-   ```
+  6. job 執行時列出 Pod，再列出名稱以 `runner-` 開頭的 job Pod 的容器:
 
-6. job 執行時列出 Pod，找出名稱以 `runner-` 開頭的 job Pod，再列出它的容器。把 `<job-pod>` 換成實際的 Pod 名稱:
-
-   ```sh
-   kubectl get pods -n gitlab-runner
-   kubectl get pod <job-pod> -n gitlab-runner -o jsonpath='{.spec.containers[*].name}'
-   ```
-
+     ```sh
+     kubectl get pods -n gitlab-runner
+     job_pod="$(kubectl get pods -n gitlab-runner -o name | grep -m 1 '^pod/runner-')"
+     kubectl get "$job_pod" -n gitlab-runner -o jsonpath='{.spec.containers[*].name}'
+     ```
 </Steps>
 
 ## 確認結果

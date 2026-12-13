@@ -48,6 +48,7 @@ test:
 ```toml title="config.toml"
 [[runners]]
   executor = "docker"
+
   [runners.feature_flags]
     FF_NETWORK_PER_BUILD = true
 ```
@@ -69,10 +70,12 @@ Docker executor 可以透過 Podman 的 Docker 相容 API 執行，不需要安�
 ```toml title="config.toml"
 [[runners]]
   executor = "docker"
+
   [runners.docker]
     host = "unix:///run/user/998/podman/podman.sock"
     image = "alpine:latest"
     privileged = false
+
   [runners.feature_flags]
     FF_NETWORK_PER_BUILD = true
 ```
@@ -86,7 +89,12 @@ rootless Podman 讓 job 容器即使逃脫，也只能取得執行 Podman 的使
   image = "alpine:latest"
   privileged = false
   pull_policy = ["always"]
-  allowed_images = ["alpine:*", "node:*", "python:*", "registry.example.com/*:*"]
+  allowed_images = [
+    "alpine:*",
+    "node:*",
+    "python:*",
+    "registry.example.com/*:*"
+  ]
   volumes = ["/cache"]
   cpus = "2"
   memory = "4g"

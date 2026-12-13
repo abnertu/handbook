@@ -23,42 +23,38 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 ## 安裝
 
 <Tabs>
-<TabItem label="Debian/Ubuntu">
+  <TabItem label="Debian/Ubuntu">
+    先下載並檢查官方的套件庫設定腳本，再執行它:
 
-先下載並檢查官方的套件庫設定腳本，再執行它:
+    ```sh
+    curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
+    less script.deb.sh
+    sudo bash script.deb.sh
+    sudo apt install gitlab-runner
+    ```
+  </TabItem>
 
-```sh
-curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
-less script.deb.sh
-sudo bash script.deb.sh
-sudo apt install gitlab-runner
-```
+  <TabItem label="RHEL/Fedora">
+    ```sh
+    curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.rpm.sh" -o script.rpm.sh
+    less script.rpm.sh
+    sudo bash script.rpm.sh
+    sudo dnf install gitlab-runner
+    ```
+  </TabItem>
 
-</TabItem>
-<TabItem label="RHEL/Fedora">
+  <TabItem label="容器">
+    把設定目錄掛載到主機，讓容器重建後設定仍然保留。掛載 Docker socket 讓這個 runner 可以使用 Docker executor:
 
-```sh
-curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.rpm.sh" -o script.rpm.sh
-less script.rpm.sh
-sudo bash script.rpm.sh
-sudo dnf install gitlab-runner
-```
+    ```sh
+    docker run -d --name gitlab-runner --restart always \
+      -v /srv/gitlab-runner/config:/etc/gitlab-runner \
+      -v /var/run/docker.sock:/var/run/docker.sock \
+      gitlab/gitlab-runner:latest
+    ```
 
-</TabItem>
-<TabItem label="容器">
-
-把設定目錄掛載到主機，讓容器重建後設定仍然保留。掛載 Docker socket 讓這個 runner 可以使用 Docker executor:
-
-```sh
-docker run -d --name gitlab-runner --restart always \
-  -v /srv/gitlab-runner/config:/etc/gitlab-runner \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  gitlab/gitlab-runner:latest
-```
-
-正式環境請把 `latest` 換成與 GitLab 相同的版本 tag，例如 `v19.5.3`，避免容器重建時意外升級。
-
-</TabItem>
+    正式環境請把 `latest` 換成與 GitLab 相同的版本 tag，例如 `v19.5.3`，避免容器重建時意外升級。
+  </TabItem>
 </Tabs>
 
 套件安裝會建立 `gitlab-runner` 系統使用者，並把 runner 註冊為 systemd 服務。確認安裝結果:
@@ -77,17 +73,15 @@ sudo gitlab-runner status
 ## 在 GitLab 建立 runner
 
 <Steps>
+  1. 在專案中開啟 **Settings** > **CI/CD**，展開 **Runners**。
 
-1. 在專案中開啟 **Settings** > **CI/CD**，展開 **Runners**。
+  2. 選擇 **Create project runner**。
 
-2. 選擇 **Create project runner**。
+  3. 選擇作業系統，輸入 tags，例如 `docker,linux`。沒有 tags 時勾選 **Run untagged**。
 
-3. 選擇作業系統，輸入 tags，例如 `docker,linux`。沒有 tags 時勾選 **Run untagged**。
+  4. 視需要填寫說明，**Protected** 與 **Maximum job timeout**，然後選擇 **Create runner**。
 
-4. 視需要填寫說明，**Protected** 與 **Maximum job timeout**，然後選擇 **Create runner**。
-
-5. 複製頁面顯示的 runner authentication token，它以 `glrt-` 開頭。離開頁面後 GitLab 不會再顯示這個 token。
-
+  5. 複製頁面顯示的 runner authentication token，它以 `glrt-` 開頭。離開頁面後 GitLab 不會再顯示這個 token。
 </Steps>
 
 ## 註冊 runner
@@ -95,32 +89,29 @@ sudo gitlab-runner status
 用非互動模式註冊，讓同一個指令可以放進自動化腳本。下列指令以 Docker executor 註冊，預設映像檔為 `alpine:latest`:
 
 <Tabs>
-<TabItem label="Linux 套件">
+  <TabItem label="Linux 套件">
+    ```sh
+    sudo gitlab-runner register \
+      --non-interactive \
+      --url "https://gitlab.com/" \
+      --token "$RUNNER_TOKEN" \
+      --executor "docker" \
+      --docker-image alpine:latest \
+      --description "docker-runner"
+    ```
+  </TabItem>
 
-```sh
-sudo gitlab-runner register \
-  --non-interactive \
-  --url "https://gitlab.com/" \
-  --token "$RUNNER_TOKEN" \
-  --executor "docker" \
-  --docker-image alpine:latest \
-  --description "docker-runner"
-```
-
-</TabItem>
-<TabItem label="容器">
-
-```sh
-docker run --rm -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-runner register \
-  --non-interactive \
-  --url "https://gitlab.com/" \
-  --token "$RUNNER_TOKEN" \
-  --executor "docker" \
-  --docker-image alpine:latest \
-  --description "docker-runner"
-```
-
-</TabItem>
+  <TabItem label="容器">
+    ```sh
+    docker run --rm -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-runner register \
+      --non-interactive \
+      --url "https://gitlab.com/" \
+      --token "$RUNNER_TOKEN" \
+      --executor "docker" \
+      --docker-image alpine:latest \
+      --description "docker-runner"
+    ```
+  </TabItem>
 </Tabs>
 
 - `--url` 是 GitLab 的網址，自架 GitLab 請換成自己的網址。

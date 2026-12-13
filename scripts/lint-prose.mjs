@@ -11,7 +11,8 @@ const isAlnum = (ch) => ch !== undefined && /[A-Za-z0-9]/.test(ch);
 // Full-width marks that may stay full-width.
 const FW_ALLOWED = '，。';
 // Characters that must not appear in prose.
-const FORBIDDEN = /[（）：；！？「」『』《》〈〉、【】〔〕～“”‘’…⋯—–\u3000\uff01-\uff0b\uff0d-\uff5e]/g;
+const FORBIDDEN =
+	/[（）：；！？「」『』《》〈〉、【】〔〕～“”‘’…⋯—–\u3000\uff01-\uff0b\uff0d-\uff5e]/g;
 // Half-width symbols that need a space when they touch a CJK character.
 const SPACED_SYMBOLS = '-+=&@$#\\\\<>%';
 // Neutral placeholder for removed HTML/JSX tags.
@@ -22,10 +23,30 @@ const NUL = '\u0000';
  * Keep this list and the list in writing-guide.mdx the same.
  */
 export const BANNED_PHRASES = [
-	'我們', '讓我們', '總之', '總而言之', '綜上所述', '簡而言之', '簡單來說',
-	'值得注意的是', '需要注意的是', '值得一提', '眾所周知', '至關重要', '不可或缺',
-	'無縫', '輕鬆', '強大', '深入探討', '一探究竟',
-	'本文將', '本節將', '本頁將', '本章將', '接下來將', '希望這',
+	'我們',
+	'讓我們',
+	'總之',
+	'總而言之',
+	'綜上所述',
+	'簡而言之',
+	'簡單來說',
+	'值得注意的是',
+	'需要注意的是',
+	'值得一提',
+	'眾所周知',
+	'至關重要',
+	'不可或缺',
+	'無縫',
+	'輕鬆',
+	'強大',
+	'深入探討',
+	'一探究竟',
+	'本文將',
+	'本節將',
+	'本頁將',
+	'本章將',
+	'接下來將',
+	'希望這',
 ];
 // Longest first, so "讓我們" is reported once and not again as "我們".
 const BANNED_BY_LENGTH = [...BANNED_PHRASES].sort((a, b) => b.length - a.length);
@@ -138,7 +159,10 @@ const isWide = (ch) => isCjk(ch) || (ch !== undefined && FW_ALLOWED.includes(ch)
 
 /** Lint string values of visible-text attributes, e.g. title="...". */
 function lintAttributes(line, report) {
-	const re = new RegExp(`\\b(${TEXT_KEYS.join('|')})=(?:"([^"]*)"|'([^']*)'|\\{["'\`]([^"'\`]*)["'\`]\\})`, 'g');
+	const re = new RegExp(
+		`\\b(${TEXT_KEYS.join('|')})=(?:"([^"]*)"|'([^']*)'|\\{["'\`]([^"'\`]*)["'\`]\\})`,
+		'g',
+	);
 	for (const m of line.matchAll(re)) {
 		for (const e of lintProse(m[2] ?? m[3] ?? m[4] ?? '')) report(`${m[1]} attribute: ${e}`);
 	}
@@ -158,7 +182,8 @@ export function lintMarkdown(text) {
 		for (i = 1; i < lines.length && lines[i] !== '---'; i++) {
 			const m = lines[i].match(new RegExp(`^\\s*(?:-\\s+)?(${TEXT_KEYS.join('|')}):\\s*(.+)$`));
 			if (!m) continue;
-			for (const e of lintProse(stripQuotes(m[2]))) out.push({ line: i + 1, message: `frontmatter ${m[1]}: ${e}` });
+			for (const e of lintProse(stripQuotes(m[2])))
+				out.push({ line: i + 1, message: `frontmatter ${m[1]}: ${e}` });
 		}
 		i++;
 	}
@@ -216,7 +241,12 @@ export function lintMarkdown(text) {
 		for (const e of lintProse(cells)) report(e);
 
 		// A soft line break between wide characters renders as a stray space.
-		if (prevProse !== null && !isBlockStart(body) && isWide(lastChar(prevProse)) && isWide(firstChar(body))) {
+		if (
+			prevProse !== null &&
+			!isBlockStart(body) &&
+			isWide(lastChar(prevProse)) &&
+			isWide(firstChar(body))
+		) {
 			report('paragraph continues on a new line; keep each paragraph on one line');
 		}
 		// Table rows and headings end a paragraph.
@@ -229,8 +259,10 @@ export function lintMarkdown(text) {
 export function lintJson(text) {
 	const out = [];
 	const walk = (v, path) => {
-		if (typeof v === 'string') for (const e of lintProse(v)) out.push({ line: 0, message: `${path}: ${e}` });
-		else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
+		if (typeof v === 'string')
+			for (const e of lintProse(v)) out.push({ line: 0, message: `${path}: ${e}` });
+		else if (v && typeof v === 'object')
+			for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
 	};
 	walk(JSON.parse(text), '');
 	return out;
@@ -265,7 +297,12 @@ function collect(path) {
 	return ['.md', '.mdx', '.json', '.mjs', '.js', '.ts'].includes(extname(path)) ? [path] : [];
 }
 
-const DEFAULT_TARGETS = ['src/content/docs/zh-tw', 'src/content/docs/404.md', 'src/content/i18n/zh-TW.json', 'astro.config.mjs'];
+const DEFAULT_TARGETS = [
+	'src/content/docs/zh-tw',
+	'src/content/docs/404.md',
+	'src/content/i18n/zh-TW.json',
+	'astro.config.mjs',
+];
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const targets = process.argv.length > 2 ? process.argv.slice(2) : DEFAULT_TARGETS;

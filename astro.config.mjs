@@ -33,11 +33,26 @@ export default defineConfig({
 							collapsed: true,
 							items: [
 								{ slug: 'ci/gitlab-runner' },
-								{ label: '概念', items: [{ autogenerate: { directory: 'ci/gitlab-runner/concepts' } }] },
-								{ label: '操作指南', items: [{ autogenerate: { directory: 'ci/gitlab-runner/guides' } }] },
-								{ label: 'Executor', items: [{ autogenerate: { directory: 'ci/gitlab-runner/executors' } }] },
-								{ label: '參考', items: [{ autogenerate: { directory: 'ci/gitlab-runner/reference' } }] },
-								{ label: '實作練習', items: [{ autogenerate: { directory: 'ci/gitlab-runner/labs' } }] },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'ci/gitlab-runner/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'ci/gitlab-runner/guides' } }],
+								},
+								{
+									label: 'Executor',
+									items: [{ autogenerate: { directory: 'ci/gitlab-runner/executors' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'ci/gitlab-runner/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'ci/gitlab-runner/labs' } }],
+								},
 							],
 						},
 					],

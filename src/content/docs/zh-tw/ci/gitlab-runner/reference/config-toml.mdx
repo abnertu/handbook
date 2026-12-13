@@ -30,13 +30,16 @@ shutdown_timeout = 30
   token = "glrt-REDACTED"
   executor = "docker"
   limit = 4
+
   [runners.docker]
     image = "alpine:latest"
     privileged = false
     volumes = ["/cache"]
+
   [runners.cache]
     Type = "s3"
     Shared = true
+
     [runners.cache.s3]
       ServerAddress = "s3.amazonaws.com"
       BucketName = "example-runner-cache"

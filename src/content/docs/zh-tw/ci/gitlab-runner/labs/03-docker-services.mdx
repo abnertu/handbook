@@ -27,46 +27,45 @@ import { Steps } from '@astrojs/starlight/components';
 ## 步驟
 
 <Steps>
+  1. 把練習專案的 `.gitlab-ci.yml` 改成下列內容並推送:
 
-1. 把練習專案的 `.gitlab-ci.yml` 改成下列內容並推送:
+     ```yaml title=".gitlab-ci.yml"
+     db-test:
+       tags: [lab, docker]
+       image: postgres:17
+       services:
+         - name: postgres:17
+           alias: db
+       variables:
+         POSTGRES_PASSWORD: example
+         PGPASSWORD: example
+       script:
+         - until pg_isready -h db -U postgres; do sleep 1; done
+         - psql -h db -U postgres -c "SELECT version();"
+         - sleep 60
+     ```
 
-   ```yaml title=".gitlab-ci.yml"
-   db-test:
-     tags: [lab, docker]
-     image: postgres:17
-     services:
-       - name: postgres:17
-         alias: db
-     variables:
-       POSTGRES_PASSWORD: example
-       PGPASSWORD: example
-     script:
-       - until pg_isready -h db -U postgres; do sleep 1; done
-       - psql -h db -U postgres -c "SELECT version();"
-       - sleep 60
-   ```
+  2. job 執行時，在 runner 主機上列出容器。`sleep 60` 讓你有時間觀察:
 
-2. job 執行時，在 runner 主機上列出容器。`sleep 60` 讓你有時間觀察:
+     ```sh
+     docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+     ```
 
-   ```sh
-   docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
-   ```
+  3. 在 `/srv/gitlab-runner/config/config.toml` 的 `lab-docker` 區段加入功能旗標，runner 會自動重新載入設定:
 
-3. 在 `/srv/gitlab-runner/config/config.toml` 的 `lab-docker` 區段加入功能旗標，runner 會自動重新載入設定:
+     ```toml title="config.toml"
+     [[runners]]
+       name = "lab-docker"
 
-   ```toml title="config.toml"
-   [[runners]]
-     name = "lab-docker"
-     [runners.feature_flags]
-       FF_NETWORK_PER_BUILD = true
-   ```
+       [runners.feature_flags]
+         FF_NETWORK_PER_BUILD = true
+     ```
 
-4. 重新執行 pipeline，在 job 執行時列出網路:
+  4. 重新執行 pipeline，在 job 執行時列出網路:
 
-   ```sh
-   docker network ls
-   ```
-
+     ```sh
+     docker network ls
+     ```
 </Steps>
 
 ## 確認結果

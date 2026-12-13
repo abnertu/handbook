@@ -28,58 +28,56 @@ import { Steps } from '@astrojs/starlight/components';
 ## 步驟
 
 <Steps>
+  1. 在 VM 上安裝 runner:
 
-1. 在 VM 上安裝 runner:
+     ```sh
+     curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
+     less script.deb.sh
+     sudo bash script.deb.sh
+     sudo apt install gitlab-runner
+     ```
 
-   ```sh
-   curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
-   less script.deb.sh
-   sudo bash script.deb.sh
-   sudo apt install gitlab-runner
-   ```
+  2. 在練習專案中建立新的 project runner，tags 填入 `lab,shell`，說明填入 `lab-shell`，複製 token。
 
-2. 在練習專案中建立新的 project runner，tags 填入 `lab,shell`，說明填入 `lab-shell`，複製 token。
+  3. 註冊 shell executor:
 
-3. 註冊 shell executor:
+     ```sh
+     read -rs RUNNER_TOKEN
+     sudo gitlab-runner register \
+       --non-interactive \
+       --url "https://gitlab.com/" \
+       --token "$RUNNER_TOKEN" \
+       --executor "shell" \
+       --description "lab-shell"
+     unset RUNNER_TOKEN
+     ```
 
-   ```sh
-   read -rs RUNNER_TOKEN
-   sudo gitlab-runner register \
-     --non-interactive \
-     --url "https://gitlab.com/" \
-     --token "$RUNNER_TOKEN" \
-     --executor "shell" \
-     --description "lab-shell"
-   unset RUNNER_TOKEN
-   ```
+  4. 把 `.gitlab-ci.yml` 改成兩個依序執行的 job。第一個 job 在建置目錄外留下一個檔案，第二個 job 讀取它:
 
-4. 把 `.gitlab-ci.yml` 改成兩個依序執行的 job。第一個 job 在建置目錄外留下一個檔案，第二個 job 讀取它:
+     ```yaml title=".gitlab-ci.yml"
+     stages:
+       - first
+       - second
 
-   ```yaml title=".gitlab-ci.yml"
-   stages:
-     - first
-     - second
+     leave-state:
+       stage: first
+       tags: [lab, shell]
+       script:
+         - id
+         - pwd
+         - echo "left by job $CI_JOB_ID" > /tmp/lab-shell-state
+         - echo 'export LAB_INJECTED=1' >> ~/.bashrc
 
-   leave-state:
-     stage: first
-     tags: [lab, shell]
-     script:
-       - id
-       - pwd
-       - echo "left by job $CI_JOB_ID" > /tmp/lab-shell-state
-       - echo 'export LAB_INJECTED=1' >> ~/.bashrc
+     read-state:
+       stage: second
+       tags: [lab, shell]
+       script:
+         - cat /tmp/lab-shell-state
+         - grep LAB_INJECTED ~/.bashrc
+         - ls ~/builds
+     ```
 
-   read-state:
-     stage: second
-     tags: [lab, shell]
-     script:
-       - cat /tmp/lab-shell-state
-       - grep LAB_INJECTED ~/.bashrc
-       - ls ~/builds
-   ```
-
-5. 推送並等待 pipeline 完成。
-
+  5. 推送並等待 pipeline 完成。
 </Steps>
 
 ## 確認結果

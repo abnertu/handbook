@@ -14,6 +14,9 @@ const lab = z
 	.optional();
 
 export const collections = {
-	docs: defineCollection({ loader: docsLoader(), schema: docsSchema({ extend: z.object({ lab }) }) }),
+	docs: defineCollection({
+		loader: docsLoader(),
+		schema: docsSchema({ extend: z.object({ lab }) }),
+	}),
 	i18n: defineCollection({ loader: i18nLoader(), schema: i18nSchema() }),
 };
