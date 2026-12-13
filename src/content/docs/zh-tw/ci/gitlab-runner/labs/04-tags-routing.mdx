@@ -1,6 +1,6 @@
 ---
 title: "練習 4: tags 與 job 分派"
-description: 設計多個 runner 的 tags 與 untagged 設定，驗證 job 會交給哪個 runner，並用 Protected runner 隔離部署 job。
+description: 設計多個 runner 的 tags 與 untagged 設定，確認 job 會交給哪個 runner，並用 Protected runner 隔離部署 job。
 sidebar:
   label: "4. tags 與 job 分派"
   order: 4
@@ -8,15 +8,15 @@ sidebar:
 
 import { Steps } from '@astrojs/starlight/components';
 
-:::note[版本]
-依官方文件核對: GitLab Runner 19.5 (未實機執行)
+:::note[驗證]
+依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
 :::
 
 ## 目標
 
 完成後你能:
 
-- 預測一個 job 會交給哪個 runner，並用 job log 驗證。
+- 預測一個 job 會交給哪個 runner，並用 job log 確認。
 - 說明 Run untagged 對沒有 tags 的 job 的影響。
 - 用 Protected runner 確保部署 job 只能從受保護分支執行。
 
@@ -71,7 +71,7 @@ import { Steps } from '@astrojs/starlight/components';
 
 </Steps>
 
-## 驗證
+## 確認結果
 
 | job | 預期結果 |
 | --- | --- |

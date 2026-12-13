@@ -8,8 +8,8 @@ sidebar:
 
 import { Steps } from '@astrojs/starlight/components';
 
-:::note[版本]
-依官方文件核對: GitLab Runner 19.5 (未實機執行)
+:::note[驗證]
+依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
 :::
 
 ## 目標
@@ -71,7 +71,7 @@ import { Steps } from '@astrojs/starlight/components';
 
 </Steps>
 
-## 驗證
+## 確認結果
 
 - 第二次執行的 job log 顯示成功還原快取，`npm ci` 的時間明顯縮短。
 - 步驟 3 列出至少一個名稱包含 `cache` 的 volume。

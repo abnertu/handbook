@@ -6,6 +6,10 @@ sidebar:
   order: 6
 ---
 
+:::note[驗證]
+依官方文件核對: GitLab Runner 19.5.3，2026-11-18，未實機執行: 尚未以 lab 工具執行
+:::
+
 本指南在一台 Linux 主機上部署一個不需要 Docker daemon 與 root 權限的 runner。完成後 runner 會出現在 GitLab 中，job 在專用帳號的 rootless Podman 中執行。
 
 ## 架構
@@ -43,7 +47,7 @@ sidebar:
 
 ### 1. 設定變數與輔助函式
 
-在同一個 shell 中執行部署與驗證的所有指令。UID 與 subordinate ID 範圍不可以與主機上其他帳號重疊。
+在同一個 shell 中執行部署與確認結果的所有指令。UID 與 subordinate ID 範圍不可以與主機上其他帳號重疊。
 
 ```sh
 RUNNER_USER=gitlab-runner-frontend
@@ -254,7 +258,7 @@ unset CI_SERVER_TOKEN
 
 範本的合併規則請參考 [Register with a configuration template](https://docs.gitlab.com/runner/register/#register-with-a-configuration-template)。
 
-## 驗證
+## 確認結果
 
 確認 runner 可以連到 GitLab，設定中只有一個 runner，而且 feature flag 已經寫入設定:
 

@@ -8,8 +8,8 @@ sidebar:
 
 import { Steps } from '@astrojs/starlight/components';
 
-:::note[版本]
-依官方文件核對: GitLab Runner 19.5 (未實機執行)
+:::note[驗證]
+依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
 :::
 
 ## 目標
@@ -69,7 +69,7 @@ import { Steps } from '@astrojs/starlight/components';
 
 </Steps>
 
-## 驗證
+## 確認結果
 
 - job 成功，輸出包含 `PostgreSQL 17`。
 - 步驟 2 的列表中有名稱以 `runner-` 開頭的容器，至少包含 build 容器與 `postgres` service 容器。

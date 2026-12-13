@@ -119,20 +119,94 @@ GitLab Runner 手冊的 `executors/` 是概念頁，說明與比較各種 execut
 
 ## 實作練習的結構
 
-每個實作練習依序包含下列章節:
+實作練習的開頭是驗證區塊，格式見 [可執行頁面](/handbook/zh-tw/contributing/writing-guide/#可執行頁面)。之後依序是下列章節:
 
 1. **目標**: 完成後讀者能做到什麼。
 2. **先決條件**: 需要的帳號，工具與先完成的練習。
 3. **步驟**: 使用 `<Steps>` 元件，每一步只做一件事。
-4. **驗證**: 讀者如何確認結果正確，附上預期輸出。
+4. **確認結果**: 讀者如何確認結果正確，附上預期輸出。
 5. **清理**: 移除練習建立的資源。
 6. **延伸挑戰**: 不附答案的進階題目。
 
-練習開頭註明核對過的版本與驗證方式。只依官方文件核對，沒有實際執行時，寫成 `依官方文件核對: GitLab Runner <X.Y> (未實機執行)`。
+## 可執行頁面
+
+`guides/` 與 `labs/` 的指令應在 VM 中實機執行。lab 工具依頁面內的設定在 VM 中執行每個程式碼區塊，留下執行紀錄，再依紀錄寫出驗證區塊。沒有 lab 工具時，驗證區塊使用未實機執行的格式。本節描述的工具行為都是 lab 工具必須符合的規格。
+
+### 驗證區塊
+
+`guides/` 與 `labs/` 的每一頁在 frontmatter 與 import 之後放一個驗證區塊，全站只有這一種格式:
+
+```text
+:::note[驗證]
+實機執行: <環境>，<軟體 版本>，<軟體 版本>，<YYYY-MM-DD>
+:::
+```
+
+沒有實機執行時:
+
+```text
+:::note[驗證]
+依官方文件核對: <軟體 版本>，<YYYY-MM-DD>，未實機執行: <原因>
+:::
+```
+
+- 實機執行的那一行由 lab 工具依執行紀錄寫入，不手寫。結尾依序加上下列說明: 網頁介面的步驟以 API 代替時加上 `，網頁介面步驟以 API 執行`，有讀者自訂值以 `replace=` 取代時加上 `，取代 <n> 個讀者自訂值`，有略過的區塊時加上 `，略過 <n> 個區塊`。前者的 `<n>` 是本頁 (不含前置頁面) 執行的區塊中 `replace=` 列出的值的組數，同一組值在兩個區塊出現時算兩次。後者的 `<n>` 是略過的區塊數。
+- 概念，參考與概觀頁不放驗證區塊。版本與核對日期寫在手冊的概觀頁。
+
+### 頁面設定
+
+可執行頁面在 frontmatter 加上 `lab`:
+
+```yaml
+lab:
+  env: plain          # 執行的環境，決定使用哪些 VM
+  versions: [podman]  # 驗證區塊列出的軟體
+  requires:           # 先執行這些頁面，再執行本頁
+    - ci/gitlab-runner/guides/rootless-podman
+```
+
+- `requires` 的頁面在同一個環境依序執行，但略過它們 "清理" 一節的區塊。執行紀錄保存每個前置頁面的程式碼區塊，指示與 `lab` 設定的雜湊。前置頁面的程式碼區塊，指示或 `lab` 設定改了，本頁就要重跑。
+- 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。
+
+### 區塊指示
+
+區塊的指示寫在緊接區塊之前，縮排相同的一行 MDX 註解。讀者看不到這一行。值含空格時以雙引號包住:
+
+```text
+{/* lab: <鍵>=<值> ... */}
+```
+
+| 指示 | 意義 |
+| --- | --- |
+| 沒有指示的 `sh` 區塊 | 指令。以 `lab` 帳號在環境的預設 VM 執行，每一行指令的結束碼都必須是 `0` |
+| `at=guest:<vm>`，`at=container:<名稱>`，`at=host` | 執行位置: 指定的 VM，VM 內的具名容器，或主機的隔離目錄。`at=host` 只有虛擬化手冊可用，指令不得含 `sudo` |
+| `as=root`，`as=<帳號>` | 執行身分 |
+| `exit=<碼>`，`exit=nonzero` | 區塊最後一行指令預期的結束碼，用於示範錯誤訊息 |
+| `id=<標籤>` | 區塊的名稱，供其他工具引用 |
+| `file=<路徑>` | 區塊內容寫入這個路徑。相對路徑以目前的工作目錄為準。可加 `as=` 與 `mode=<權限>` |
+| `show=<路徑>` | 區塊是既有檔案的節錄。lab 工具確認區塊是該檔案的連續片段 |
+| `check=<檢查器>` | 寫入後執行檢查器: `actionlint`，`gitlab-ci-lint`，`compose-config` 或 `nix-parse` |
+| `parse=expr`，`parse=attrs`，`parse=let` | 不是檔案的 `nix` 區塊以哪一種包裝交給 `nix-instantiate --parse` |
+| `stdin=@secret:<名稱>` | 互動輸入的內容，例如 `read -rs` 讀取的 token，來自 VM 內的值檔案，不經過主機 |
+| `replace="<頁面的值> <VM 中的值> ..."` | 區塊中的讀者自訂值，例如 GitLab 的網址。值成對列出，每個值都不含空格。lab 工具執行前在區塊與它的預期輸出中把每對的前者換成後者。只用於指令與 `file=` 區塊，`show=` 區塊不能含讀者自訂值 |
+| `skip=<原因>` | 不執行。原因只能是 `other-distro`，`external-service`，`destructive` 或 `alternative` |
+| `hook=<名稱>` | 獨立一行，不接區塊。lab 工具執行一個動作，例如以 API 完成網頁介面的步驟，重新開機或等待 pipeline |
+| `counterexample` | 獨立一行，放在含連結的段落之前。下一段連到的外部設定檔是反例，不必符合本站規則 |
+
+- 指令區塊後緊接的 `text` 區塊是預期輸出。lab 工具依序確認每一行都出現在實際輸出中。會變動的值不寫進預期輸出。
+- VM 中同一個帳號的區塊共用一個 shell。工作目錄與變數保留到下一個區塊，與讀者在同一個終端機依序執行的結果相同。
+- `at=container:` 區塊的每一行指令在容器中各自以 `sh -c` 執行，不保留工作目錄與變數。這類區塊的 `file=` 相對路徑以容器的工作目錄為準。
+- `at=container:` 區塊的 `as=` 是擁有容器的 VM 帳號。lab 工具以這個帳號執行 `podman exec`，找不到容器時以 root 執行 `docker exec`。容器內的使用者不變。
+- 每個帶 `title` 的區塊都要有 `file=` 或 `show=`。
+- 以 `file=` 寫入的檔案必須在頁面結束前被讀過，或帶有 `check=`。
+- 標 `nix` 的區塊必須能解析: 檔案用 `check=nix-parse`，片段用 `parse=`。不是 Nix 語法的結構示意標成 `text`，例如 `packages.<system>.<name>`。
+- 略過的區塊不得超過該頁指令區塊的 30%。超過時這一頁改列為未實機執行。
+- `<Steps>`，`<Tabs>` 與清單內的區塊與頂層的區塊同樣處理。分頁中不屬於 VM 發行版的區塊標 `skip=other-distro`。
+- 指令中的讀者自訂值集中在一個變數區塊，放在第一個使用它們的步驟之前，並以 `replace=` 標出 VM 中使用的值。`file=` 區塊不能引用變數，其中的讀者自訂值直接以 `replace=` 標出。
 
 ## Frontmatter
 
-每一頁都必須有 `title` 與 `description`。`description` 用一句話說明頁面內容，會出現在搜尋結果與連結預覽。
+每一頁都必須有 `title` 與 `description`。`description` 用一句話說明頁面內容，搜尋引擎與社群網站的連結預覽會使用它。欄位的定義見 [Starlight 的 frontmatter 參考](https://starlight.astro.build/reference/frontmatter/)。
 
 ```yaml title="frontmatter 範例"
 ---
@@ -145,26 +219,26 @@ sidebar:
 ```
 
 - `sidebar.label` 是側邊欄顯示的短標題，`title` 太長時才需要設定。
-- `sidebar.order` 決定同一群組內的排序，數字小的在前。
+- `sidebar.order` 決定自動產生的群組內的排序，數字小的在前。
 
 ## 連結
 
 - 站內連結使用含 base 與結尾斜線的絕對路徑，例如 `/handbook/zh-tw/ci/gitlab-runner/`。建置時會檢查站內連結，相對路徑會被拒絕。
 - 版本相關的事實，例如 token 流程，棄用功能，旗標名稱與預設值，連到 `docs.gitlab.com` 等官方文件。
-- `localhost`，`127.0.0.1` 與私有主機的網址寫在行內程式碼或程式碼區塊中，不寫成連結，也不寫成純文字網址。純文字網址會被自動轉成連結，連結檢查會拒絕本機網址。
+- `localhost`，`127.0.0.1` 與私有主機的網址寫在行內程式碼或程式碼區塊中，不寫成連結，也不寫成純文字網址。純文字網址會依 [GFM 的自動連結](https://github.github.com/gfm/#autolinks-extension-) 轉成連結，連結檢查的 [`errorOnLocalLinks`](https://starlight-links-validator.vercel.app/configuration/#erroronlocallinks) 預設拒絕本機網址。
 
 ## 程式碼區塊
 
-- 每個程式碼區塊都標註語言，例如 `sh`，`toml`，`yaml`。
+- 每個程式碼區塊都標註語言，例如 `sh`，`toml`，`yaml`。指令區塊標成 `sh`。
 - 代表檔案內容的區塊加上 `title`，例如 `title="config.toml"`。
 - 指令前不加提示符號 `$`，讓讀者可以直接複製。指令本身包含 `$` 時保留，例如 `$HOME`。
 - 指令輸出放在另一個程式碼區塊，語言標成 `text`。
 - 程式碼區塊與行內程式碼中的內容不受本頁的標點規則限制。
-- `<FileTree>` 中不使用 `...` 作為省略項目，每個目錄至少列出一個子項目。`...` 與空目錄都會被轉成刪節號。
+- `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 佔位。Starlight 把 `...` 顯示成沒有圖示的佔位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
 
 ## 提示框
 
-使用 Starlight 的提示框標示需要特別注意的內容，不要用粗體段落代替。
+使用 Starlight 的 [提示框](https://starlight.astro.build/components/asides/) 標示需要特別注意的內容，不要用粗體段落代替。
 
 | 語法 | 用途 |
 | --- | --- |
@@ -174,7 +248,7 @@ sidebar:
 | `:::danger` | 可能造成資料遺失或安全風險的操作 |
 
 :::caution[範例]
-`privileged = true` 讓 job 容器取得主機的完整權限，只在信任的專案上使用。
+`privileged = true` 讓 job 容器擁有主機的全部 root capabilities ([Security for self-managed runners](https://docs.gitlab.com/runner/security/))，只在信任的專案上使用。
 :::
 
 ## 檢查
@@ -187,4 +261,4 @@ npm run lint:prose
 npm run build
 ```
 
-`npm run lint:prose` 會列出違反標點，空格與禁用語規則的檔案與行號。`npm run build` 會檢查站內連結。
+`npm run lint:prose` 會列出違反標點，空格與禁用語規則的檔案與行號。

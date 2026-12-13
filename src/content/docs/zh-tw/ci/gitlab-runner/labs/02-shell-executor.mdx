@@ -8,8 +8,8 @@ sidebar:
 
 import { Steps } from '@astrojs/starlight/components';
 
-:::note[版本]
-依官方文件核對: GitLab Runner 19.5 (未實機執行)
+:::note[驗證]
+依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
 :::
 
 ## 目標
@@ -82,7 +82,7 @@ import { Steps } from '@astrojs/starlight/components';
 
 </Steps>
 
-## 驗證
+## 確認結果
 
 - `id` 的輸出類似 `uid=999(gitlab-runner)`，括號中是 `gitlab-runner`，不是 root。
 - `pwd` 顯示建置目錄位於 `/home/gitlab-runner/builds/` 下。
