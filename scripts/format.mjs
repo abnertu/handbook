@@ -8,6 +8,7 @@ import { ESLint } from 'eslint';
 import * as prettier from 'prettier';
 import { ROOT, repoFiles } from './files.mjs';
 import { formatMarkdown } from './format-markdown.mjs';
+import { describeError } from './markdown.mjs';
 
 const check = process.argv.includes('--check');
 const ignorePath = `${ROOT}.prettierignore`;
@@ -44,7 +45,7 @@ for (const file of repoFiles()) {
 	try {
 		out = await format(file, text);
 	} catch (error) {
-		problems.push(error instanceof Error ? error.message : String(error));
+		problems.push(describeError(file, error));
 		continue;
 	}
 

@@ -4,6 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { ESLint } from 'eslint';
 import { ROOT, repoFiles } from './files.mjs';
+import { lintMarkdownFiles } from './lint-markdown.mjs';
 
 /**
  * Runs a command in the repository root and reports whether it passed.
@@ -39,6 +40,17 @@ async function eslint() {
 	return problems === 0;
 }
 
+/** @returns {Promise<boolean>} */
+async function markdown() {
+	const files = repoFiles().filter((file) => /\.mdx?$/.test(file));
+	const problems = await lintMarkdownFiles(files);
+
+	for (const problem of problems) console.error(problem);
+	console.log(`markdown: ${String(files.length)} files, ${String(problems.length)} problems`);
+
+	return problems.length === 0;
+}
+
 /** @type {Record<string, () => boolean | Promise<boolean>>} */
 const CHECKS = {
 	// ESLint's type-aware rules need the types that astro sync writes to .astro/.
@@ -47,6 +59,7 @@ const CHECKS = {
 	// Type errors in JavaScript, such as a regular expression group that can be undefined.
 	typecheck: () => run(`${ROOT}node_modules/.bin/tsc`, ['--noEmit', '-p', 'tsconfig.json']),
 	eslint,
+	markdown,
 };
 
 const names = process.argv.slice(2);

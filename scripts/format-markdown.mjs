@@ -3,14 +3,9 @@
 import * as prettier from 'prettier';
 import * as pluginSh from 'prettier-plugin-sh';
 import pluginToml from 'prettier-plugin-toml';
-import remarkDirective from 'remark-directive';
-import remarkFrontmatter from 'remark-frontmatter';
-import remarkGfm from 'remark-gfm';
-import remarkMdx from 'remark-mdx';
-import remarkParse from 'remark-parse';
 import remarkStringify from 'remark-stringify';
-import { unified } from 'unified';
 import { visit } from 'unist-util-visit';
+import { markdownParser, PLACEHOLDER } from './markdown.mjs';
 
 /** @typedef {import('mdast').Code} Code */
 /** @typedef {import('prettier').Options} Options */
@@ -28,6 +23,8 @@ const SH = { binaryNextLine: false, spaceRedirects: false, switchCaseIndent: tru
  * @type {Partial<Record<string, Options>>}
  */
 export const CODE_BLOCK_OPTIONS = {
+	// dockerfmt reads only the indent and spaceRedirects. The other SH options apply when dockerfmt
+	// cannot parse a file and the plugin formats it as a shell script.
 	dockerfile: { ...BASE, ...SH, parser: 'dockerfile' },
 	// The repository's own JavaScript uses single quotes.
 	js: { ...BASE, parser: 'babel', singleQuote: true },
@@ -47,9 +44,6 @@ export const CODE_BLOCK_OPTIONS = {
 	yaml: { ...BASE, parser: 'yaml' },
 };
 
-/** @type {Partial<Record<string, string>>} */
-const ALIASES = { bash: 'sh', yml: 'yaml' };
-
 /**
  * remark-stringify options. The other options keep their defaults.
  * @type {import('remark-stringify').Options}
@@ -68,20 +62,12 @@ export const STRINGIFY_OPTIONS = {
 
 /** @param {boolean} mdx */
 function processor(mdx) {
-	const result = unified()
-		.use(remarkParse)
-		.use(remarkFrontmatter, ['yaml'])
-		// Aligned columns move every row when one CJK cell changes.
-		.use(remarkGfm, { tablePipeAlign: false })
-		.use(remarkDirective);
-
-	if (mdx) result.use(remarkMdx);
-
-	return result.use(remarkStringify, STRINGIFY_OPTIONS);
+	return markdownParser(mdx).use(remarkStringify, STRINGIFY_OPTIONS);
 }
 
 /**
- * Removes the position data, so that two syntax trees compare by content.
+ * Removes the positions, so that two syntax trees compare by content. MDX expressions also keep
+ * their parsed program in `data`, with offsets that shift when an escape before them goes away.
  * @param {unknown} node
  * @returns {unknown}
  */
@@ -91,7 +77,7 @@ function withoutPositions(node) {
 	if (node && typeof node === 'object') {
 		return Object.fromEntries(
 			Object.entries(node)
-				.filter(([key]) => key !== 'position')
+				.filter(([key]) => key !== 'position' && key !== 'data')
 				.map(([key, value]) => [key, withoutPositions(value)]),
 		);
 	}
@@ -108,13 +94,25 @@ const syntax = (mdx, text) => JSON.stringify(withoutPositions(processor(mdx).par
 const TABLE_DELIMITER = /^[ >]*\|(?: *:?-+:? *\|)+ *$/;
 
 /**
- * remark-gfm writes `| - |`. The prose linter and the lab tools expect `| --- |`.
+ * remark-gfm writes `| - |`. The prose linter and the lab tools expect `| --- |`. Only the
+ * delimiter rows of tables change, not table-like lines in code blocks.
+ * @param {boolean} mdx
  * @param {string} text
  */
-function fixTableDelimiters(text) {
+function fixTableDelimiters(mdx, text) {
+	/** @type {Set<number>} */
+	const headers = new Set();
+
+	visit(processor(mdx).parse(text), 'table', (node) => {
+		if (node.position) headers.add(node.position.start.line);
+	});
+
+	// The delimiter row is the line after the header row: index n is line n + 1.
 	return text
 		.split('\n')
-		.map((line) => (TABLE_DELIMITER.test(line) ? line.replace(/-+/g, '---') : line))
+		.map((line, index) =>
+			headers.has(index) && TABLE_DELIMITER.test(line) ? line.replace(/-+/g, '---') : line,
+		)
 		.join('\n');
 }
 
@@ -148,24 +146,54 @@ function dropEscapes(mdx, text) {
 }
 
 /**
+ * An error of Prettier in a code block or the frontmatter, placed at its page line. Prettier counts
+ * lines from the first line of the block, which is the line after `start`.
+ * @param {string} path
+ * @param {number} start the line of the opening fence or `---`
+ * @param {string} what
+ * @param {unknown} error
+ */
+function blockError(path, start, what, error) {
+	const place = /** @type {{ loc?: { start?: { line?: number, column?: number } } }} */ (error).loc
+		?.start;
+	const message = error instanceof Error ? (error.message.split('\n')[0] ?? '') : String(error);
+	const reason = message.replace(/ \(\d+:\d+\)$/, '');
+	const where =
+		place?.line === undefined
+			? String(start)
+			: `${String(start + place.line)}:${String(place.column ?? 1)}`;
+
+	return new Error(`${path}:${where}: ${what}: ${reason}`, { cause: error });
+}
+
+/**
  * @param {string} path
  * @param {Code} node
  */
 async function formatCode(path, node) {
-	if (!node.lang) return;
+	const lang = node.lang;
+	const options = lang ? CODE_BLOCK_OPTIONS[lang] : undefined;
 
-	const lang = ALIASES[node.lang] ?? node.lang;
-	const options = CODE_BLOCK_OPTIONS[lang];
+	if (!lang || !options) return;
 
-	if (!options) return;
+	if (lang === 'sh') {
+		const lines = node.value.split('\n');
+		const index = lines.findIndex((line) => new RegExp(PLACEHOLDER.source).test(line));
+
+		if (index >= 0) {
+			const line = String((node.position?.start.line ?? 0) + 1 + index);
+			const match = new RegExp(PLACEHOLDER.source).exec(lines[index] ?? '')?.[0] ?? '';
+
+			throw new Error(
+				`${path}:${line}: sh block: placeholder ${match}: use a variable or a real value`,
+			);
+		}
+	}
 
 	try {
 		node.value = (await prettier.format(`${node.value}\n`, options)).replace(/\n$/, '');
 	} catch (error) {
-		const line = String(node.position?.start.line ?? '?');
-		const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
-
-		throw new Error(`${path}:${line}: ${lang} block: ${reason}`, { cause: error });
+		throw blockError(path, node.position?.start.line ?? 0, `${lang} block`, error);
 	}
 }
 
@@ -187,13 +215,18 @@ export async function formatMarkdown(path, text) {
 
 	visit(tree, 'yaml', (node) => {
 		jobs.push(
-			prettier.format(`${node.value}\n`, { ...BASE, parser: 'yaml' }).then((value) => {
-				node.value = value.replace(/\n$/, '');
-			}),
+			prettier.format(`${node.value}\n`, { ...BASE, parser: 'yaml' }).then(
+				(value) => {
+					node.value = value.replace(/\n$/, '');
+				},
+				(/** @type {unknown} */ error) => {
+					throw blockError(path, node.position?.start.line ?? 0, 'frontmatter', error);
+				},
+			),
 		);
 	});
 
 	await Promise.all(jobs);
 
-	return dropEscapes(mdx, fixTableDelimiters(processor(mdx).stringify(tree)));
+	return dropEscapes(mdx, fixTableDelimiters(mdx, processor(mdx).stringify(tree)));
 }

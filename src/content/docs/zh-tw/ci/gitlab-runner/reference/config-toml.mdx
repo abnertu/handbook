@@ -57,11 +57,11 @@ shutdown_timeout = 30
 | `listen_address` | 未啟用 | Prometheus 指標端點，格式為 `<host>:<port>`，修改後需要重新啟動 |
 | `connection_max_age` | `15m` | 與 GitLab 的 TLS 連線保持時間 |
 
-## [session_server]
+## `[session_server]`
 
 讓使用者從 GitLab UI 開啟 job 的互動式 web terminal。`listen_address` 是 runner 監聽的位址，`advertise_address` 是 GitLab 用來連線的位址，未設定時使用 `listen_address`。`session_timeout` 預設 `1800` 秒。修改這個區段後需要重新啟動 runner。
 
-## [[runners]]
+## `[[runners]]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ shutdown_timeout = 30
 | `post_build_script` | | 在每個 job 的腳本之後執行 |
 | `clone_url` | | 覆寫 clone 原始碼使用的網址，GitLab 對外網址與內部網址不同時使用 |
 
-## [runners.docker]
+## `[runners.docker]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ shutdown_timeout = 30
 
 job 中的 `services` 也可以在 runner 端用 `[[runners.docker.services]]` 指定，欄位包含 `name`，`alias`，`entrypoint`，`command` 與 `environment`。
 
-## [runners.cache]
+## `[runners.cache]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ job 中的 `services` 也可以在 runner 端用 `[[runners.docker.services]]` �
 
 `[runners.cache.s3]` 常用欄位: `ServerAddress`，`BucketName`，`BucketLocation`，`AuthenticationType` (`iam` 或 `access-key`)，`AccessKey`，`SecretKey`，`Insecure`，`PathStyle`。`[runners.cache.gcs]` 與 `[runners.cache.azure]` 的欄位請參考官方文件。
 
-## [runners.kubernetes]
+## `[runners.kubernetes]`
 
 | 欄位 | 說明 |
 | --- | --- |
@@ -121,7 +121,7 @@ job 中的 `services` 也可以在 runner 端用 `[[runners.docker.services]]` �
 | `poll_timeout` | 等待 Pod 就緒的秒數，預設 `180` |
 | `pod_labels` | 加到每個 job Pod 的 labels |
 
-## [runners.autoscaler]
+## `[runners.autoscaler]`
 
 Docker Autoscaler 與 Instance executor 使用的區段。
 
@@ -135,7 +135,7 @@ Docker Autoscaler 與 Instance executor 使用的區段。
 | `[runners.autoscaler.connector_config]` | 連線到機器的設定，例如 `username` 與 `use_external_addr` |
 | `[[runners.autoscaler.policy]]` | 閒置機器的政策，例如 `idle_count` 與 `idle_time` |
 
-## [runners.feature_flags]
+## `[runners.feature_flags]`
 
 功能旗標可以在這裡設定，也可以用 `environment` 或 CI/CD 變數設定。優先順序為 `[runners.feature_flags]`，CI/CD 變數，`environment`，最後是預設值。
 
