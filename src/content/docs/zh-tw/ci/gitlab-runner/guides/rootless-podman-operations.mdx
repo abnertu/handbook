@@ -148,7 +148,7 @@ linger 讓主機開機時啟動帳號的 user manager，user manager 再啟動 `
 {/* lab: id=P22 */}
 
 ```sh
-for i in $(seq 30); do
+for _ in $(seq 30); do
   as_runner systemctl --user is-active --quiet "$RUNNER_USER.service" && break
   sleep 2
 done

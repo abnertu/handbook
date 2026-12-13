@@ -27,7 +27,7 @@ import { Steps } from '@astrojs/starlight/components';
 - 練習專案中有一個 `Dockerfile`:
 
   ```dockerfile title="Dockerfile"
-  FROM alpine:latest
+  FROM alpine:3.25
   RUN echo "built in CI" >/built.txt
   CMD ["cat", "/built.txt"]
   ```
