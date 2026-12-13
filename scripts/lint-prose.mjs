@@ -17,6 +17,19 @@ const SPACED_SYMBOLS = '-+=&@$#\\\\<>%';
 // Neutral placeholder for removed HTML/JSX tags.
 const NUL = '\u0000';
 
+/**
+ * Filler phrases the writing guide bans from prose. Code is exempt.
+ * Keep this list and the list in writing-guide.mdx the same.
+ */
+export const BANNED_PHRASES = [
+	'我們', '讓我們', '總之', '總而言之', '綜上所述', '簡而言之', '簡單來說',
+	'值得注意的是', '需要注意的是', '值得一提', '眾所周知', '至關重要', '不可或缺',
+	'無縫', '輕鬆', '強大', '深入探討', '一探究竟',
+	'本文將', '本節將', '本頁將', '本章將', '接下來將', '希望這',
+];
+// Longest first, so "讓我們" is reported once and not again as "我們".
+const BANNED_BY_LENGTH = [...BANNED_PHRASES].sort((a, b) => b.length - a.length);
+
 /** Attribute and frontmatter keys whose values are visible text. */
 const TEXT_KEYS = ['title', 'description', 'tagline', 'text', 'label'];
 
@@ -38,6 +51,13 @@ export function lintProse(raw) {
 	t = t.replace(/\]\([^)]*\)/g, ']');
 	// HTML/JSX tags are neutral.
 	t = t.replace(/<\/?[A-Za-z][^>]*>/g, NUL);
+
+	let words = t;
+	for (const phrase of BANNED_BY_LENGTH) {
+		if (!words.includes(phrase)) continue;
+		errors.push(`filler phrase "${phrase}"`);
+		words = words.split(phrase).join(NUL);
+	}
 
 	for (const m of t.matchAll(FORBIDDEN)) {
 		errors.push(`forbidden full-width or typographic character "${m[0]}"`);

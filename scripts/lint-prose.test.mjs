@@ -149,3 +149,14 @@ test('CJK string literals in config are linted', () => {
 	assert.notDeepEqual(lintConfig("label: 'CI 持續整合（入門）',"), []);
 	assert.deepEqual(lintConfig("label: 'CI 持續整合', icon: 'github',"), []);
 });
+
+test('filler phrases are reported with their line and phrase', () => {
+	const found = lintMarkdown(fixture('filler.mdx')).map(({ line, message }) => `${line}: ${message}`);
+	assert.deepEqual(found, [
+		'2: frontmatter title: filler phrase "讓我們"',
+		'3: frontmatter description: filler phrase "本頁將"',
+		'6: filler phrase "我們"',
+		'8: filler phrase "值得注意的是"',
+		'16: filler phrase "簡單來說"',
+	]);
+});
