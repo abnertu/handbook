@@ -29,6 +29,14 @@ export const SHELLCHECK_ARGS = [
 	'--format=json1',
 ];
 
+/**
+ * ShellCheck options for a block that starts with `#!`. The block is a script file: its first line
+ * names the shell, and nobody types it in a terminal, so SC2164 applies.
+ */
+export const SHELLCHECK_SCRIPT_ARGS = SHELLCHECK_ARGS.filter(
+	(arg) => arg !== '--shell=bash' && arg !== '--exclude=SC2164',
+);
+
 /** hadolint options. The empty config file replaces the user's and the directory's config. */
 export const HADOLINT_ARGS = ['--format', 'json', '--no-color', '--failure-threshold', 'style'];
 
@@ -116,13 +124,36 @@ function runTool(command, args, input, env = {}) {
 }
 
 /**
- * Checks all sh blocks of a page as one script, because later blocks use the variables and
- * functions that earlier blocks define.
+ * Checks the sh blocks of a page. The blocks that the reader types are one script, because later
+ * blocks use the variables and functions that earlier blocks define. A block that starts with `#!`
+ * is a script file of its own, so ShellCheck checks it alone.
  * @param {string} file
  * @param {Code[]} blocks
  * @param {string[]} problems
  */
 async function checkShell(file, blocks, problems) {
+	const isScript = (/** @type {Code} */ node) => node.value.startsWith('#!');
+
+	await checkScript(
+		file,
+		blocks.filter((node) => !isScript(node)),
+		SHELLCHECK_ARGS,
+		problems,
+	);
+
+	for (const node of blocks.filter(isScript)) {
+		await checkScript(file, [node], SHELLCHECK_SCRIPT_ARGS, problems);
+	}
+}
+
+/**
+ * Checks sh blocks as one script with ShellCheck.
+ * @param {string} file
+ * @param {Code[]} blocks
+ * @param {string[]} args ShellCheck options
+ * @param {string[]} problems
+ */
+async function checkScript(file, blocks, args, problems) {
 	/** @type {string[]} */
 	const script = [];
 	/** @type {number[]} */
@@ -145,11 +176,7 @@ async function checkShell(file, blocks, problems) {
 
 	if (!script.length) return;
 
-	const result = runTool(
-		await toolPath('shellcheck'),
-		[...SHELLCHECK_ARGS, '-'],
-		script.join('\n'),
-	);
+	const result = runTool(await toolPath('shellcheck'), [...args, '-'], script.join('\n'));
 	/** @type {unknown} */
 	const report = parseOutput('shellcheck', result.stdout);
 	const comments =

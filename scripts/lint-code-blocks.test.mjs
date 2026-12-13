@@ -48,6 +48,33 @@ test('a variable set in an earlier block is defined in a later block', async () 
 	assert.deepEqual(await problems(text), []);
 });
 
+test('a block that starts with #! is checked alone, for the shell that it names', async () => {
+	const text = page([
+		'```sh',
+		'name=world',
+		'```',
+		'',
+		'```sh',
+		'#!/bin/sh',
+		'set -u',
+		'[[ -n "$1" ]] && echo "$1"',
+		'cd /tmp',
+		'exec "$@"',
+		'```',
+		'',
+		'```sh',
+		'echo "hello $name"',
+		'```',
+	]);
+	const found = await problems(text);
+
+	assert.deepEqual(
+		found.map((line) => line.replace(/^(\d+: sh: SC\d+) .*/, '$1')),
+		['8: sh: SC3010', '9: sh: SC2164'],
+		found.join('\n'),
+	);
+});
+
 test('an angle bracket placeholder in a shell block is rejected', async () => {
 	const found = await problems(page(['```sh', 'kubectl get pod <job-pod> -n runner', '```']));
 
