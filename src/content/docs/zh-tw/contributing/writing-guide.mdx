@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-`npm run lint:prose` 自動檢查大部分的標點，空格與禁用語規則。數字與單位之間的空格與九項文筆準則由人工判定。
+`npm run lint:prose` 自動檢查大部分的標點，空格與禁用語規則。數字與單位之間的空格 (`%` 以外) 與九項文筆準則由人工判定。
 
 ## 語言與用詞
 
@@ -159,18 +159,19 @@ GitLab Runner 手冊的 `executors/` 是概念頁，說明與比較各種 execut
 
 ```yaml
 lab:
-  env: plain # 執行的環境，決定使用哪些 VM
-  versions: [podman] # 驗證區塊列出的軟體
+  env: gitlab # 執行的環境，決定使用哪些 VM
+  versions: [gitlab, podman] # 驗證區塊列出的軟體
   requires: # 先執行這些頁面，再執行本頁
     - ci/gitlab-runner/guides/rootless-podman
 ```
 
 - `requires` 的頁面在同一個環境依序執行，但略過它們 "清理" 一節的區塊。執行紀錄保存每個前置頁面的程式碼區塊，指示與 `lab` 設定的雜湊。前置頁面的程式碼區塊，指示或 `lab` 設定改了，本頁就要重跑。
+- `requires` 的頁面的 `env` 必須與本頁相同，否則 lab 工具不執行本頁。
 - 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。
 
 ### 區塊指示
 
-區塊的指示寫在區塊之前，縮排相同的一行 MDX 註解。指示與區塊之間可以隔一行空行，隔兩行以上或有其他內容時，指示不屬於這個區塊。讀者看不到這一行。值含空格時以雙引號包住:
+區塊的指示寫在區塊之前，縮排相同的一行 MDX 註解。讀者看不到這一行。指示與區塊之間可以隔一行空行。指示後隔兩行以上的空行，接著其他內容，或縮排與區塊不同時，lab 工具把它記為頁面問題，不執行這一頁。值含空格時以雙引號包住:
 
 ```text
 {/* lab: <鍵>=<值> ... */}
@@ -213,7 +214,7 @@ lab:
 ```yaml title="frontmatter 範例"
 ---
 title: 安裝與註冊 runner
-description: 在 Linux 主機與容器中安裝 GitLab Runner，並以 runner authentication token 註冊。
+description: 在 Linux 主機或容器中安裝 GitLab Runner，在 GitLab 建立 runner，並以 runner authentication token 註冊。
 sidebar:
   label: 安裝與註冊
   order: 1
