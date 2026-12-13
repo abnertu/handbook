@@ -12,6 +12,7 @@
     "preview": "astro preview",
     "astro": "astro",
     "format": "node scripts/format.mjs",
+    "lint": "node scripts/lint.mjs",
     "lint:prose": "node scripts/lint-prose.mjs",
     "test": "node --test scripts/*.test.mjs"
   },
@@ -23,7 +24,12 @@
     "starlight-links-validator": "^0.27.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@eslint/json": "^2.1.2",
     "@prettier/plugin-xml": "^3.4.2",
+    "@stylistic/eslint-plugin": "^6.1.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
     "prettier": "^3.10.2",
     "prettier-plugin-sh": "^0.20.2",
     "prettier-plugin-toml": "^4.1.0",
@@ -33,6 +39,8 @@
     "remark-mdx": "^3.1.1",
     "remark-parse": "^11.0.0",
     "remark-stringify": "^11.0.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.75.0",
     "unified": "^11.0.5",
     "unist-util-visit": "^5.2.0"
   }

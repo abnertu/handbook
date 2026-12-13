@@ -12,6 +12,9 @@ import remarkStringify from 'remark-stringify';
 import { unified } from 'unified';
 import { visit } from 'unist-util-visit';
 
+/** @typedef {import('mdast').Code} Code */
+/** @typedef {import('prettier').Options} Options */
+
 // Readers copy this code: two spaces, and 80 columns, which fit the Starlight content column.
 const BASE = { plugins: [pluginSh, pluginToml], printWidth: 80, tabWidth: 2, useTabs: false };
 
@@ -20,7 +23,10 @@ const BASE = { plugins: [pluginSh, pluginToml], printWidth: 80, tabWidth: 2, use
 // Bash on Debian and Arch Linux.
 const SH = { binaryNextLine: false, spaceRedirects: false, switchCaseIndent: true, variant: 1 };
 
-/** Prettier options for each code block language. Other languages stay as written. */
+/**
+ * Prettier options for each code block language. Other languages stay as written.
+ * @type {Partial<Record<string, Options>>}
+ */
 export const CODE_BLOCK_OPTIONS = {
 	dockerfile: { ...BASE, ...SH, parser: 'dockerfile' },
 	// The repository's own JavaScript uses single quotes.
@@ -41,9 +47,13 @@ export const CODE_BLOCK_OPTIONS = {
 	yaml: { ...BASE, parser: 'yaml' },
 };
 
+/** @type {Partial<Record<string, string>>} */
 const ALIASES = { bash: 'sh', yml: 'yaml' };
 
-/** remark-stringify options. The other options keep their defaults. */
+/**
+ * remark-stringify options. The other options keep their defaults.
+ * @type {import('remark-stringify').Options}
+ */
 export const STRINGIFY_OPTIONS = {
 	bullet: '-',
 	// `_` cannot open emphasis between CJK characters without character references.
@@ -54,14 +64,14 @@ export const STRINGIFY_OPTIONS = {
 	listItemIndent: 'one',
 	rule: '-',
 	strong: '*',
-	// Aligned columns move every row when one CJK cell changes.
-	tablePipeAlign: false,
 };
 
+/** @param {boolean} mdx */
 function processor(mdx) {
 	const result = unified()
 		.use(remarkParse)
 		.use(remarkFrontmatter, ['yaml'])
+		// Aligned columns move every row when one CJK cell changes.
 		.use(remarkGfm, { tablePipeAlign: false })
 		.use(remarkDirective);
 
@@ -70,6 +80,11 @@ function processor(mdx) {
 	return result.use(remarkStringify, STRINGIFY_OPTIONS);
 }
 
+/**
+ * Removes the position data, so that two syntax trees compare by content.
+ * @param {unknown} node
+ * @returns {unknown}
+ */
 function withoutPositions(node) {
 	if (Array.isArray(node)) return node.map(withoutPositions);
 
@@ -84,25 +99,40 @@ function withoutPositions(node) {
 	return node;
 }
 
+/**
+ * @param {boolean} mdx
+ * @param {string} text
+ */
 const syntax = (mdx, text) => JSON.stringify(withoutPositions(processor(mdx).parse(text)));
 
-// remark-gfm writes `| - |`; the prose linter and the lab tools expect `| --- |`.
+const TABLE_DELIMITER = /^[ >]*\|(?: *:?-+:? *\|)+ *$/;
+
+/**
+ * remark-gfm writes `| - |`. The prose linter and the lab tools expect `| --- |`.
+ * @param {string} text
+ */
 function fixTableDelimiters(text) {
-	return text.replace(/^([ >]*)(\|(?: *:?-+:? *\|)+) *$/gm, (_, prefix, row) => {
-		return prefix + row.replace(/(:?)-+(:?)/g, (_match, left, right) => `${left}---${right}`);
-	});
+	return text
+		.split('\n')
+		.map((line) => (TABLE_DELIMITER.test(line) ? line.replace(/-+/g, '---') : line))
+		.join('\n');
 }
 
 // remark-stringify escapes more than it needs to, such as `## \[runners.docker]`. Drop each kind
 // of escape when the syntax tree stays the same without it.
 const ESCAPABLE = '[]*_<>#&`|~!+-.(){}:';
 
+/**
+ * @param {boolean} mdx
+ * @param {string} text
+ */
 function dropEscapes(mdx, text) {
 	const want = syntax(mdx, text);
 	let out = text;
 
 	for (const char of ESCAPABLE) {
 		const escaped = `\\${char}`;
+
 		if (!out.includes(escaped)) continue;
 
 		const candidate = out.replaceAll(escaped, char);
@@ -117,16 +147,25 @@ function dropEscapes(mdx, text) {
 	return out;
 }
 
+/**
+ * @param {string} path
+ * @param {Code} node
+ */
 async function formatCode(path, node) {
+	if (!node.lang) return;
+
 	const lang = ALIASES[node.lang] ?? node.lang;
 	const options = CODE_BLOCK_OPTIONS[lang];
+
 	if (!options) return;
 
 	try {
 		node.value = (await prettier.format(`${node.value}\n`, options)).replace(/\n$/, '');
 	} catch (error) {
-		const line = node.position.start.line;
-		throw new Error(`${path}:${line}: ${lang} block: ${String(error.message).split('\n')[0]}`);
+		const line = String(node.position?.start.line ?? '?');
+		const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
+
+		throw new Error(`${path}:${line}: ${lang} block: ${reason}`, { cause: error });
 	}
 }
 
@@ -139,6 +178,7 @@ async function formatCode(path, node) {
 export async function formatMarkdown(path, text) {
 	const mdx = path.endsWith('.mdx');
 	const tree = processor(mdx).parse(text);
+	/** @type {Promise<void>[]} */
 	const jobs = [];
 
 	visit(tree, 'code', (node) => {

@@ -3,11 +3,18 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { lintConfig, lintJson, lintMarkdown, lintProse } from './lint-prose.mjs';
 
+/** @param {string} name */
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
-const flags = (text) =>
+
+/** @param {string} text */
+const flags = (text) => {
 	assert.notDeepEqual(lintMarkdown(text), [], `expected a problem in: ${text}`);
-const passes = (text) =>
+};
+
+/** @param {string} text */
+const passes = (text) => {
 	assert.deepEqual(lintMarkdown(text), [], `expected no problem in: ${text}`);
+};
 
 test('clean fixture with every skipped construct passes', () => {
 	assert.deepEqual(lintMarkdown(fixture('clean.mdx')), []);
@@ -168,6 +175,7 @@ test('filler phrases are reported with their line and phrase', () => {
 	const found = lintMarkdown(fixture('filler.mdx')).map(
 		({ line, message }) => `${line}: ${message}`,
 	);
+
 	assert.deepEqual(found, [
 		'2: frontmatter title: filler phrase "讓我們"',
 		'3: frontmatter description: filler phrase "本頁將"',

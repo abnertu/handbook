@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Formats every repository file. With --check, lists unformatted files and exits 1.
 // Prettier formats the files that .prettierignore does not list. Markdown and MDX use
-// scripts/format-markdown.mjs. A file with no formatter fails.
+// scripts/format-markdown.mjs. A file with no formatter fails. Without --check, ESLint then adds
+// the blank lines of its @stylistic rules, which Prettier keeps but does not add.
 import { readFile, writeFile } from 'node:fs/promises';
+import { ESLint } from 'eslint';
 import * as prettier from 'prettier';
 import { ROOT, repoFiles } from './files.mjs';
 import { formatMarkdown } from './format-markdown.mjs';
@@ -12,11 +14,18 @@ const ignorePath = `${ROOT}.prettierignore`;
 const problems = [];
 let count = 0;
 
+/**
+ * Returns the formatted text, or undefined for a file that .prettierignore lists.
+ * @param {string} file
+ * @param {string} text
+ * @returns {Promise<string | undefined>}
+ */
 async function format(file, text) {
 	if (/\.mdx?$/.test(file)) return formatMarkdown(file, text);
 
 	const path = `${ROOT}${file}`;
 	const info = await prettier.getFileInfo(path, { ignorePath, resolveConfig: true });
+
 	if (info.ignored) return undefined;
 
 	if (!info.inferredParser) {
@@ -35,7 +44,7 @@ for (const file of repoFiles()) {
 	try {
 		out = await format(file, text);
 	} catch (error) {
-		problems.push(String(error.message));
+		problems.push(error instanceof Error ? error.message : String(error));
 		continue;
 	}
 
@@ -49,6 +58,27 @@ for (const file of repoFiles()) {
 	} else {
 		await writeFile(`${ROOT}${file}`, out);
 		console.log(`formatted ${file}`);
+	}
+}
+
+if (!check) {
+	const linter = new ESLint({
+		cwd: ROOT,
+		fix: true,
+		ruleFilter: ({ ruleId }) => ruleId.startsWith('@stylistic/'),
+	});
+	const files = [];
+
+	for (const file of repoFiles()) {
+		if (!(await linter.isPathIgnored(file))) files.push(file);
+	}
+
+	const results = await linter.lintFiles(files);
+
+	await ESLint.outputFixes(results);
+
+	for (const result of results.filter((item) => item.output !== undefined)) {
+		console.log(`added blank lines to ${result.filePath.slice(ROOT.length)}`);
 	}
 }
 
