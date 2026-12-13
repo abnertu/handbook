@@ -1,0 +1,118 @@
+---
+title: 映像檔與 layer
+description: OCI 映像檔由 index，manifest，config 與 layer 組成，彼此以內容的 sha256 指向。引擎以 overlayfs 把 layer 疊成容器的根檔案系統，容器的寫入只進入最上面的一層。
+sidebar:
+  order: 2
+---
+
+從 Docker Hub 拉取 `alpine:3.25`，下載的不是一個檔案，而是四個以 sha256 命名的物件: 一個 index，一個 manifest，一個 config 與一個 layer。每個物件以 digest 指向下一個，引擎拉取時依序讀取，並以 digest 驗證每一個收到的物件。
+
+## 四種物件
+
+| 物件 | 內容 | `alpine:3.25` (amd64) 的 digest |
+| --- | --- | --- |
+| index | 每個平台的 manifest | `sha256:69447917…` |
+| manifest | 一個 config 與各 layer 的 descriptor | `sha256:9a02d613…` |
+| config | 執行的預設值，layer 的 diff_id 與建置歷史 | `sha256:444018b9…` |
+| layer | 一層檔案系統的 tar，通常以 gzip 壓縮 | `sha256:916b0eb9…` |
+
+物件之間以 descriptor 互相指向。descriptor 有三個必要欄位: 媒體類型，digest 與大小 ([Descriptors](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/descriptor.md))。以 skopeo 讀取 registry 上的 manifest:
+
+```sh
+skopeo inspect --raw docker://docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d
+```
+
+```json
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd",
+    "size": 611
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a3a15ad7f7526b3032a30b",
+      "size": 3870084
+    }
+  ]
+}
+```
+
+節錄省略了 `annotations`。
+
+**index** 讓同一個名稱對應多個平台。`alpine:3.25` 的 index 列出 `amd64`，`arm` (v6 與 v7) 等平台的 manifest，引擎依主機的平台挑選一個 ([Image Index](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/image-index.md))。index 中 `platform` 為 `unknown/unknown` 的項目不是映像檔，是 BuildKit 附加的建置證明 ([Attestation storage](https://docs.docker.com/build/metadata/attestations/attestation-storage/))。
+
+**config** 記錄啟動容器的預設值 (`Env`，`Cmd`，`WorkingDir`，`User`)，以及 `rootfs.diff_ids` 與 `history`。引擎顯示的 image ID 就是 config 的 digest: `podman images` 的 `IMAGE ID` 是 `444018b91268`。
+
+**layer** 是一個 tar 檔，內容是這一層相對於下一層新增，修改與刪除的檔案 ([Image Layer Filesystem Changeset](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/layer.md))。刪除以 whiteout 表示: 一個名為 `.wh.<檔名>` 的空檔案，表示下層的同名檔案在這一層被刪除。
+
+## digest 與 tag
+
+digest 是物件內容的 sha256，所以它同時是名稱也是校驗碼。對 registry 上的 manifest 計算 sha256，結果就是它的 digest:
+
+```sh
+skopeo inspect --raw docker://docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d | sha256sum
+```
+
+```text
+9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d  -
+```
+
+tag 是 registry 中一個可以改寫的名稱。`alpine:3.25` 現在指向 index `sha256:69447917…`，發布者推送新的映像檔到同一個 tag 之後，它就指向另一個 index ([Pull an image by digest](https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier))。以 tag 拉取的結果隨時間改變，以 digest 拉取的結果不變。[撰寫 Containerfile](/handbook/zh-tw/containers/engines/guides/write-a-containerfile/#以-digest-固定基底) 示範在 `FROM` 中固定 digest。
+
+layer 有兩個雜湊。manifest 中的 digest 是壓縮後 blob 的 sha256，用來下載與驗證。config 中的 diff_id 是解壓縮後 tar 的 sha256，代表這一層的內容 ([Layer DiffID](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/config.md#layer-diffid))。`alpine:3.25` 的 layer digest 是 `916b0eb9…`，diff_id 是 `f06a042a…`。同樣的內容以不同的方式壓縮，digest 就不同而 diff_id 相同，[練習 2](/handbook/zh-tw/containers/engines/labs/02-build-and-inspect-image/) 在 Podman 匯出的映像檔中看到這件事。
+
+## overlayfs: 把 layer 疊成根檔案系統
+
+引擎把每個 layer 解開成一個目錄，再以 overlayfs 疊起來: 下面幾層是唯讀的 `lowerdir`，最上面是容器專屬，可寫的 `upperdir`，兩者合併成容器看到的 `merged` 目錄 ([Overlay Filesystem](https://docs.kernel.org/filesystems/overlayfs.html))。Docker 的 `overlay2` 驅動程式在 `docker inspect` 的 `GraphDriver` 中列出這些目錄:
+
+```json
+{
+  "Data": {
+    "LowerDir": "/var/lib/docker/overlay2/09ed6ee3…-init/diff:/var/lib/docker/overlay2/5ddd4517…/diff",
+    "MergedDir": "/var/lib/docker/overlay2/09ed6ee3…/merged",
+    "UpperDir": "/var/lib/docker/overlay2/09ed6ee3…/diff",
+    "WorkDir": "/var/lib/docker/overlay2/09ed6ee3…/work"
+  },
+  "Name": "overlay2"
+}
+```
+
+節錄把 64 位的目錄名稱縮短為 8 位。`LowerDir` 有兩層: Alpine 的 layer，以及 Docker 為每個容器建立的 `-init` 層。在這個容器中新增 `/root/new.txt` 並刪除 `/etc/motd` 之後，`UpperDir` 的內容是:
+
+```text
+d 755 4096 UPPER
+d 755 4096 UPPER/etc
+c 0 0 UPPER/etc/motd
+d 700 4096 UPPER/root
+f 644 6 UPPER/root/new.txt
+```
+
+`UPPER` 代表 `UpperDir` 的路徑，每一行依序是類型，權限，大小與路徑。新檔案直接寫進 `upperdir`。被刪除的 `/etc/motd` 變成一個裝置號碼為 0/0 的字元裝置 (`c`)，這是 overlayfs 的 whiteout，作用與 layer tar 中的 `.wh.` 檔案相同。`docker diff` 列出的變更與這個目錄的內容相同:
+
+```text
+C /root
+A /root/new.txt
+C /etc
+D /etc/motd
+```
+
+修改下層已有的檔案時，overlayfs 先把整個檔案複製到 `upperdir` 再修改 (copy-up)。容器刪除時，`upperdir` 一起刪除。
+
+rootless Podman 同樣以 overlayfs 疊出根檔案系統，儲存在使用者的家目錄: `podman info` 顯示驅動程式是 `overlay`，位置是 `/home/lab/.local/share/containers/storage`，容器的 `LowerDir` 與 `UpperDir` 都在這個目錄下。
+
+## 共用與代價
+
+layer 以 diff_id 識別，所以以 `alpine:3.25` 為基底的映像檔共用同一份 Alpine layer，主機上只存一份。`podman image tree` 顯示一個在 Alpine 之上加了兩個 `RUN` 的映像檔:
+
+```text
+Image Layers
+├── ID: f06a042ab2cd Size: 8.745MB Top Layer of: [docker.io/library/alpine:3.25]
+├── ID: c66ac59f0c87 Size: 3.584kB
+└── ID: 6e0964e07d23 Size:  2.56kB Top Layer of: [localhost/layers:latest]
+```
+
+同樣的結構也帶來兩個代價。第一，layer 只會增加: 在後面一層刪除檔案只新增一個 whiteout，檔案仍在下層，映像檔不會變小，任何拉到映像檔的人都能從下層取出它。建置時產生又刪除的大檔案或密鑰，要在同一個 `RUN` 中刪除，或放在 multi-stage 的 build stage。第二，容器的寫入層不適合放大量寫入的資料: 第一次修改大檔案要先 copy-up 整個檔案，資料也隨容器一起刪除。資料庫與其他要保留的資料要放在 volume。

@@ -1,0 +1,482 @@
+---
+title: 撰寫 Containerfile
+description: 以一個靜態網站為例，用 ignore 檔排除不該進映像檔的檔案，安排指令順序讓建置快取生效，用 multi-stage 只留下建置結果，以非 root 使用者執行，並以 digest 固定基底映像檔。
+sidebar:
+  order: 1
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+:::
+
+以 `node:26-alpine` 為基底直接打包本頁的範例網站，映像檔是 184 MB，其中真正要提供給瀏覽器的 HTML 只有幾百位元組。本頁依序修改同一份 Containerfile，最後的映像檔是 61.6 MB，以非 root 使用者執行。代價是 Containerfile 變長: 每個 `COPY` 要列出這一步讀取的檔案，固定 digest 之後，基底映像檔的安全更新要等你更新 digest 才會進來。
+
+## 先決條件
+
+- 一台裝有 Podman，Docker 與 skopeo 的 Linux 主機。多數步驟以分頁並列兩個引擎，兩個分頁的區塊都要依序執行，因為後面有幾步同時使用兩個引擎建置的映像檔。Docker 的指令以 `sudo` 執行。
+- 讀過 [映像檔與 layer](/handbook/zh-tw/containers/engines/concepts/images-and-layers/)。
+
+## 範例專案
+
+範例是一個沒有相依套件的靜態網站產生器。`build.mjs` 把 `content/` 中的每個文字檔轉成一頁 HTML，`build.test.mjs` 測試轉換結果。建立專案目錄與兩個內容檔:
+
+```sh
+mkdir -p ~/notes/content
+cd ~/notes
+printf 'Hello\n\nThe first note.\n' >content/hello.txt
+printf 'Fish & chips\n\nAmpersands stay text.\n' >content/fish.txt
+```
+
+{/* lab: file=package.json */}
+
+```json title="package.json"
+{
+  "name": "notes",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test"
+  }
+}
+```
+
+{/* lab: file=build.mjs */}
+
+```js title="build.mjs"
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+
+const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+
+/** Escapes text for HTML. */
+const escape = (text) => text.replace(/[&<>"]/g, (c) => ENTITIES[c]);
+
+/** Renders a note: the first line is the title, blank lines separate paragraphs. */
+export function render(text) {
+  const [title, ...rest] = text.trim().split('\n');
+  const paragraphs = rest
+    .join('\n')
+    .split(/\n\s*\n/)
+    .filter((p) => p.trim())
+    .map((p) => `<p>${escape(p.trim())}</p>`);
+
+  return `<!doctype html>\n<title>${escape(title)}</title>\n<h1>${escape(title)}</h1>\n${paragraphs.join('\n')}\n`;
+}
+
+if (import.meta.filename === process.argv[1]) {
+  await mkdir('dist', { recursive: true });
+
+  for (const name of await readdir('content')) {
+    const text = await readFile(`content/${name}`, 'utf8');
+
+    await writeFile(`dist/${name.replace(/\.txt$/, '.html')}`, render(text));
+  }
+}
+```
+
+{/* lab: file=build.test.mjs */}
+
+```js title="build.test.mjs"
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { render } from './build.mjs';
+
+test('the first line is the title and ampersands are escaped', () => {
+  const html = render('Fish & chips\n\nText.\n');
+
+  assert.match(html, /<h1>Fish &amp; chips<\/h1>/);
+  assert.match(html, /<p>Text\.<\/p>/);
+});
+```
+
+專案目錄中再放一個 20 MB 的檔案，代表本機工具留下的快取:
+
+```sh
+mkdir -p .cache
+head -c 20000000 /dev/urandom >.cache/blob
+```
+
+## 第一版: 複製整個目錄
+
+最短的 Containerfile 把整個目錄複製進去，再測試與建置:
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/node:26-alpine
+WORKDIR /src
+COPY . .
+RUN npm test && npm run build
+```
+
+`podman build` 在建置內容中找名為 `Containerfile` 或 `Dockerfile` 的檔案 ([`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html))。`docker build` 預設只讀取 `Dockerfile`，所以要以 `-f` 指定檔名:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -t notes:single .
+    podman run --rm notes:single du -sh .cache
+    ```
+
+    ```text
+    19.1M	.cache
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -f Containerfile -t notes:single .
+    sudo docker run --rm notes:single du -sh .cache
+    ```
+
+    ```text
+    19.1M	.cache
+    ```
+  </TabItem>
+</Tabs>
+
+沒有 `-f` 時，Docker 找不到 `Dockerfile`:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sudo docker build -t notes:single .
+```
+
+```text
+ERROR: failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory
+```
+
+## 以 ignore 檔排除檔案
+
+`COPY . .` 把 `.cache` 也複製進了映像檔。建置時，引擎把目錄中的檔案當作建置內容 (build context)，ignore 檔列出的路徑不在建置內容中，`COPY` 就複製不到它們。Podman 讀取 `.containerignore` 或 `.dockerignore`，兩者都有時只用 `.containerignore` ([`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html))。Docker 讀取 `.dockerignore`。以 `-f Containerfile` 建置時，`Containerfile.dockerignore` 優先於 `.dockerignore` ([Build context](https://docs.docker.com/build/concepts/context/#filename-and-location))。
+
+下面的比較同時使用兩個引擎。先寫 `.containerignore`:
+
+```sh
+printf '%s\n' .cache .containerignore .dockerignore Containerfile dist node_modules >.containerignore
+podman build -t notes:single .
+podman run --rm notes:single ls -a
+sudo docker build -f Containerfile -t notes:single .
+sudo docker run --rm notes:single du -sh .cache
+```
+
+```text
+.
+..
+build.mjs
+build.test.mjs
+content
+dist
+package.json
+19.1M .cache
+```
+
+`dist` 是 `RUN npm run build` 在映像檔中產生的，不是從建置內容複製的。Podman 的映像檔沒有 `.cache`，Docker 的映像檔還有。把同樣的內容寫進 `.dockerignore`:
+
+```sh
+cp .containerignore .dockerignore
+sudo docker build -f Containerfile -t notes:single .
+sudo docker run --rm notes:single ls -a
+```
+
+```text
+.
+..
+build.mjs
+build.test.mjs
+content
+dist
+package.json
+```
+
+ignore 檔列出了它自己與 `Containerfile`。引擎仍然讀取這兩個檔案，但 `COPY` 不會把它們複製進映像檔 ([Build context](https://docs.docker.com/build/concepts/context/#matching))。兩個引擎都要支援時，只寫 `.dockerignore`: Podman 在沒有 `.containerignore` 時也讀取它。
+
+## 指令順序與建置快取
+
+引擎依序執行 Containerfile 的指令，每一步的結果可以快取。一步能使用快取的條件是前一步相同，指令相同，`COPY` 與 `ADD` 還要求複製的檔案相同 (修改時間不算)。一步的快取失效時，它之後的每一步都要重新執行 ([Build cache invalidation](https://docs.docker.com/build/cache/invalidation/#general-rules))。改一個內容檔，再建置一次:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    printf 'Hello\n\nThe first note, edited.\n' >content/hello.txt
+    podman build -t notes:single .
+    ```
+
+    ```text
+    STEP 2/4: WORKDIR /src
+    --> Using cache …
+    STEP 3/4: COPY . .
+    STEP 4/4: RUN npm test && npm run build
+    > node --test
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    printf 'Hello\n\nThe first note, edited twice.\n' >content/hello.txt
+    sudo docker build -f Containerfile -t notes:single .
+    ```
+
+    ```text
+    #… [2/4] WORKDIR /src
+    #… CACHED
+    #… [3/4] COPY . .
+    #… [4/4] RUN npm test && npm run build
+    #… > node --test
+    ```
+  </TabItem>
+</Tabs>
+
+只改了內容，測試也重新執行，因為 `COPY . .` 的檔案變了。把程式與內容分成兩個 `COPY`，不常變的放前面:
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/node:26-alpine
+WORKDIR /src
+COPY package.json build.mjs build.test.mjs ./
+RUN npm test
+COPY content ./content
+RUN npm run build
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -t notes:ordered .
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -f Containerfile -t notes:ordered .
+    ```
+  </TabItem>
+</Tabs>
+
+再改一次內容。這次 `npm test` 使用快取，只有 `COPY content` 與它之後的指令重新執行:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    printf 'Hello\n\nThe first note, edited three times.\n' >content/hello.txt
+    podman build -t notes:ordered .
+    ```
+
+    ```text
+    STEP 3/6: COPY package.json build.mjs build.test.mjs ./
+    --> Using cache …
+    STEP 4/6: RUN npm test
+    --> Using cache …
+    STEP 5/6: COPY content ./content
+    STEP 6/6: RUN npm run build
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    printf 'Hello\n\nThe first note, edited four times.\n' >content/hello.txt
+    sudo docker build -f Containerfile -t notes:ordered .
+    ```
+
+    ```text
+    #… [3/6] COPY package.json build.mjs build.test.mjs ./
+    #… CACHED
+    #… [4/6] RUN npm test
+    #… CACHED
+    #… [5/6] COPY content ./content
+    #… [6/6] RUN npm run build
+    ```
+  </TabItem>
+</Tabs>
+
+## multi-stage: 只留下建置結果
+
+到這裡，映像檔仍然帶著 Node.js，測試與原始碼，而網站只需要 `dist/` 中的 HTML。multi-stage 的 Containerfile 有多個 `FROM`，每個 `FROM` 開始一個 stage，`AS` 為它命名。最後一個 stage 是輸出的映像檔，`COPY --from=<stage>` 從前面的 stage 複製檔案，前面的 stage 不會進入輸出 ([Multi-stage builds](https://docs.docker.com/build/building/multi-stage/))。第二個 stage 以 `nginx-unprivileged` 提供 HTML:
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/node:26-alpine AS build
+WORKDIR /src
+COPY package.json build.mjs build.test.mjs ./
+RUN npm test
+COPY content ./content
+RUN npm run build
+
+FROM docker.io/nginx/nginx-unprivileged:1.30-alpine
+COPY --from=build /src/dist /usr/share/nginx/html
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -t notes:multi .
+    podman images notes
+    ```
+
+    ```text
+    REPOSITORY TAG IMAGE ID CREATED SIZE
+    localhost/notes multi … 61.6 MB
+    localhost/notes ordered … 184 MB
+    localhost/notes single … 184 MB
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -f Containerfile -t notes:multi .
+    sudo docker images notes
+    ```
+
+    ```text
+    REPOSITORY TAG IMAGE ID CREATED SIZE
+    notes multi … 60.2MB
+    notes ordered … 181MB
+    notes single … 181MB
+    ```
+  </TabItem>
+</Tabs>
+
+兩個引擎計算的大小略有不同，但比例相同: 輸出的映像檔只有 `nginx-unprivileged` 加上幾個 HTML 檔。
+
+## 以非 root 使用者執行
+
+映像檔的 config 中的 `User` 是容器主行程的預設使用者 ([OCI image configuration](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/config.md#properties))。`node:26-alpine` 沒有設定，前面三個版本的容器都以 root 執行。`nginx-unprivileged` 設定為 `101`，它的 nginx 監聽 8080 port，1024 以上的 port 不需要特權:
+
+```sh
+podman image inspect docker.io/library/node:26-alpine --format 'user=[{{.Config.User}}]'
+podman image inspect notes:multi --format 'user=[{{.Config.User}}]'
+podman run --rm notes:single id
+podman run --rm notes:multi id
+sudo docker run --rm notes:multi id
+```
+
+```text
+user=[]
+user=[101]
+uid=0(root) gid=0(root) groups=0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+uid=101(nginx) gid=101(nginx) groups=101(nginx)
+uid=101(nginx) gid=101(nginx) groups=101(nginx)
+```
+
+基底映像檔以 root 執行時，在最後一個 stage 加上 `USER <使用者>`，並確認這個使用者讀得到要用的檔案。build stage 以 root 執行沒有關係，它不會進入輸出的映像檔。
+
+## 以 digest 固定基底
+
+`node:26-alpine` 這個 tag 會隨 Node.js 與 Alpine 的更新指向新的映像檔，同一份 Containerfile 在不同的日子建置出不同的結果。digest 是 manifest 內容的雜湊，同一個 digest 永遠是同樣的位元組。查詢兩個基底目前的 digest:
+
+```sh
+skopeo inspect --format '{{.Digest}}' docker://docker.io/library/node:26-alpine
+skopeo inspect --format '{{.Digest}}' docker://docker.io/nginx/nginx-unprivileged:1.30-alpine
+```
+
+```text
+sha256:…
+sha256:…
+```
+
+`…` 是查詢當下的 digest，tag 更新後就不同。在 `FROM` 的 tag 後面加上 `@` 與查到的 digest。tag 留著給人閱讀，引擎以 digest 拉取。下面的 Containerfile 使用撰寫本頁時查到的 digest，換成你查到的值:
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
+WORKDIR /src
+COPY package.json build.mjs build.test.mjs ./
+RUN npm test
+COPY content ./content
+RUN npm run build
+
+FROM docker.io/nginx/nginx-unprivileged:1.30-alpine@sha256:46616058d7d2fc49ef4c690a474cff668ad5a97e161e1e76b71d66a764c24330
+COPY --from=build /src/dist /usr/share/nginx/html
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -t notes:multi .
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -f Containerfile -t notes:multi .
+    ```
+  </TabItem>
+</Tabs>
+
+固定 digest 之後，基底的安全更新不會自動進來。更新的方式是定期重新查詢 digest 並修改 Containerfile，或交給 Renovate 這類工具開 merge request ([Digest pinning](https://docs.renovatebot.com/docker/#digest-pinning))。
+
+## 確認結果
+
+啟動容器，從主機讀取一頁:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name notes -p 127.0.0.1:8080:8080 notes:multi
+    sleep 1
+    curl -s http://127.0.0.1:8080/fish.html
+    ```
+
+    ```text
+    <h1>Fish &amp; chips</h1>
+    <p>Ampersands stay text.</p>
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run -d --name notes -p 127.0.0.1:8081:8080 notes:multi
+    sleep 1
+    curl -s http://127.0.0.1:8081/hello.html
+    ```
+
+    ```text
+    <h1>Hello</h1>
+    <p>The first note, edited four times.</p>
+    ```
+  </TabItem>
+</Tabs>
+
+## 清理
+
+:::caution
+`image prune` 與 `builder prune` 刪除主機上所有這類資料，不只本頁產生的。
+:::
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman rm -f notes
+    podman rmi notes:single notes:ordered notes:multi
+    podman image prune -f
+    podman rmi -i docker.io/library/node:26-alpine docker.io/nginx/nginx-unprivileged:1.30-alpine \
+      docker.io/library/node@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e \
+      docker.io/nginx/nginx-unprivileged@sha256:46616058d7d2fc49ef4c690a474cff668ad5a97e161e1e76b71d66a764c24330
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker rm -f notes
+    sudo docker rmi notes:single notes:ordered notes:multi
+    sudo docker image prune -f
+    sudo docker builder prune -f
+    ```
+  </TabItem>
+</Tabs>
+
+`image prune` 刪除重新建置時被取代的舊映像檔與建置的中間映像檔 ([docker image prune](https://docs.docker.com/reference/cli/docker/image/prune/))，`builder prune` 刪除 Docker 的建置快取 ([docker builder prune](https://docs.docker.com/reference/cli/docker/builder/prune/))。基底映像檔的 tag 更新之後，tag 與 digest 指向不同的映像檔，所以兩種名稱都要刪除。`-i` 讓 `podman rmi` 略過不存在的名稱 ([`podman-rmi(1)`](https://docs.podman.io/en/latest/markdown/podman-rmi.1.html))。
+
+```sh
+cd ~
+rm -rf ~/notes
+```

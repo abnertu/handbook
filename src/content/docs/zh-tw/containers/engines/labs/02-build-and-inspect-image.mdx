@@ -1,0 +1,232 @@
+---
+title: "練習 2: 拆開一個映像檔"
+description: 建置一個三層的映像檔，匯出成 OCI archive，從 index.json 一路找到 manifest，config 與每一層的 tar，並以 sha256sum 驗證 digest。
+sidebar:
+  label: "2. 拆開一個映像檔"
+  order: 2
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-14
+:::
+
+`podman save --format oci-archive` 把映像檔存成一個 tar 檔，內容依 OCI Image Layout 排列: 每個 blob 以自己內容的 sha256 命名，`index.json` 指向 manifest。拆開它，就能從 `index.json` 一步步走到每一層的檔案，並自己驗證每一個 digest。
+
+## 目標
+
+完成後你能:
+
+- 說出 index，manifest，config 與 layer 各自記錄什麼，以及它們如何以 digest 互相指向。
+- 以 `sha256sum` 驗證 manifest 的 digest，layer 的 digest 與 diff_id。
+- 在 layer 的 tar 中找到刪除檔案留下的 whiteout。
+- 比較 Podman 與 Docker 匯出的檔案。
+
+## 先決條件
+
+- 一台裝有 Podman，Docker，skopeo 與 jq 的 Linux VM，你有 sudo 權限。lab 使用 Debian 13。
+- 讀過 [映像檔與 layer](/handbook/zh-tw/containers/engines/concepts/images-and-layers/)。
+
+## 步驟
+
+<Steps>
+  1. 建立建置目錄與 Containerfile。`FROM` 帶來 Alpine 的一層，`COPY` 與 `RUN` 各加一層，`CMD` 只改 config，不產生 layer:
+
+     ```sh
+     mkdir -p ~/inspect
+     cd ~/inspect
+     echo hello >hello.txt
+     ```
+
+     {/* lab: file=Containerfile */}
+
+     ```dockerfile title="Containerfile"
+     FROM docker.io/library/alpine:3.25
+     COPY hello.txt /hello.txt
+     RUN rm /etc/motd
+     CMD ["cat", "/hello.txt"]
+     ```
+
+  2. 建置，匯出成 OCI archive，再解開:
+
+     ```sh
+     podman build -q -t inspect-me .
+     podman save --format oci-archive -o inspect-me.tar inspect-me
+     mkdir oci
+     tar -xf inspect-me.tar -C oci
+     find oci -type f | sort
+     cat oci/oci-layout
+     ```
+
+     ```text
+     oci/index.json
+     oci/oci-layout
+     {"imageLayoutVersion":"1.0.0"}
+     ```
+
+     `oci/blobs/sha256/` 有五個檔案: 一個 manifest，一個 config 與三個 layer。`oci-layout` 標示目錄的格式版本 ([Image Layout](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/image-layout.md))。
+
+  3. 從 `index.json` 找到 manifest 的 digest:
+
+     ```sh
+     jq . oci/index.json
+     MANIFEST=$(jq -r '.manifests[0].digest' oci/index.json)
+     ```
+
+     ```text
+     "mediaType": "application/vnd.oci.image.manifest.v1+json",
+     "org.opencontainers.image.ref.name": "localhost/inspect-me:latest"
+     ```
+
+     `index.json` 的每一筆是一個 descriptor: 媒體類型，digest 與大小。這三個欄位就是 OCI 映像檔中一個物件指向另一個物件的方式 ([Descriptors](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/descriptor.md))。
+
+  4. 讀取 manifest，並確認它的檔名就是內容的 sha256:
+
+     ```sh
+     jq . "oci/blobs/sha256/${MANIFEST#sha256:}"
+     [ "sha256:$(sha256sum <"oci/blobs/sha256/${MANIFEST#sha256:}" | cut -d' ' -f1)" = "$MANIFEST" ] && echo "manifest digest ok"
+     ```
+
+     ```text
+     "mediaType": "application/vnd.oci.image.config.v1+json",
+     "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+     "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+     "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+     manifest digest ok
+     ```
+
+     manifest 以 descriptor 指向一個 config 與三個以 gzip 壓縮的 layer。改動任何一個位元組，雜湊就不同，所以 digest 同時是名稱也是校驗碼。
+
+  5. 讀取 config:
+
+     ```sh
+     CONFIG=$(jq -r .config.digest "oci/blobs/sha256/${MANIFEST#sha256:}")
+     jq '{config: .config, diff_ids: .rootfs.diff_ids, history: [.history[] | {created_by, empty_layer}]}' "oci/blobs/sha256/${CONFIG#sha256:}"
+     ```
+
+     ```text
+     "Cmd": [
+     "cat",
+     "/hello.txt"
+     "created_by": "/bin/sh -c rm /etc/motd",
+     "created_by": "/bin/sh -c #(nop) CMD [\"cat\", \"/hello.txt\"]",
+     "empty_layer": true
+     ```
+
+     config 記錄執行容器的預設值 (`Env`，`Cmd`，`WorkingDir`)，layer 的 `diff_ids` 與建置歷史。`history` 有五筆，`diff_ids` 只有三筆: `empty_layer` 為 `true` 的兩個 `CMD` 沒有產生 layer。
+
+  6. 列出每一層的內容:
+
+     ```sh
+     for LAYER in $(jq -r '.layers[].digest' "oci/blobs/sha256/${MANIFEST#sha256:}"); do
+       echo "== $LAYER"
+       tar -tvf "oci/blobs/sha256/${LAYER#sha256:}" | head -3
+     done
+     ```
+
+     ```text
+     … bin/
+     … hello.txt
+     … etc/
+     ---------- 0/0 0 … etc/.wh.motd
+     ```
+
+     `…` 代表省略的權限，擁有者，大小與日期欄位。第一層是 Alpine 的根檔案系統，第二層只有 `hello.txt`。第三層沒有刪除任何東西，它新增了一個 `etc/.wh.motd`: 名稱以 `.wh.` 開頭的檔案是 whiteout，表示下層的 `etc/motd` 在這一層被刪除 ([Whiteouts](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/layer.md#whiteouts))。`etc/motd` 的內容仍在第一層，映像檔不會因為刪除而變小。
+
+  7. 驗證最後一層的兩個雜湊。manifest 中的 digest 是壓縮後 blob 的 sha256，config 中的 diff_id 是解壓縮後 tar 的 sha256:
+
+     ```sh
+     LAST=$(jq -r '.layers[-1].digest' "oci/blobs/sha256/${MANIFEST#sha256:}")
+     DIFF_ID=$(jq -r '.rootfs.diff_ids[-1]' "oci/blobs/sha256/${CONFIG#sha256:}")
+     [ "sha256:$(sha256sum <"oci/blobs/sha256/${LAST#sha256:}" | cut -d' ' -f1)" = "$LAST" ] && echo "digest ok"
+     [ "sha256:$(gzip -dc "oci/blobs/sha256/${LAST#sha256:}" | sha256sum | cut -d' ' -f1)" = "$DIFF_ID" ] && echo "diff_id ok"
+     ```
+
+     ```text
+     digest ok
+     diff_id ok
+     ```
+
+  8. 比較 Alpine 這一層在 registry 與在 archive 中的雜湊:
+
+     ```sh
+     skopeo inspect --config docker://docker.io/library/alpine:3.25 | jq -r '.rootfs.diff_ids[0]'
+     jq -r '.rootfs.diff_ids[0]' "oci/blobs/sha256/${CONFIG#sha256:}"
+     skopeo inspect docker://docker.io/library/alpine:3.25 | jq -r '.Layers[0]'
+     jq -r '.layers[0].digest' "oci/blobs/sha256/${MANIFEST#sha256:}"
+     ```
+
+     ```text
+     sha256:f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7
+     sha256:f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7
+     sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a3a15ad7f7526b3032a30b
+     sha256:…
+     ```
+
+     最後一行的 `…` 是 Podman 重新壓縮後的 digest，它與第三行 registry 上的 digest 不同。diff_id 相同，因為解壓縮後的檔案完全相同。digest 不同: 步驟 2 的 `podman save` 印出 `Copying blob sha256:f06a042a…`，複製的是以 diff_id 識別的未壓縮 layer，寫入檔案時才重新壓縮，壓縮的結果與 registry 上的 blob 不同。所以比較兩個映像檔的 layer 是否相同時，要比 diff_id。
+
+  9. 以 Docker 建置同一份 Containerfile 並匯出:
+
+     ```sh
+     sudo docker build -q -f Containerfile -t inspect-me .
+     mkdir docker
+     sudo docker save inspect-me | tar -x -C docker
+     find docker -maxdepth 1 | sort
+     jq . docker/manifest.json
+     ```
+
+     ```text
+     docker/blobs
+     docker/index.json
+     docker/manifest.json
+     docker/oci-layout
+     docker/repositories
+     "blobs/sha256/f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7",
+     "mediaType": "application/vnd.oci.image.layer.v1.tar",
+     ```
+
+     Docker 25 起，`docker save` 同樣寫出 OCI Image Layout ([Docker Engine 25.0 release notes](https://docs.docker.com/engine/release-notes/25.0/))，另外加上舊格式的 `manifest.json` 與 `repositories`。它的 layer 不壓縮 (`.tar`，沒有 `+gzip`)，所以 layer 的 digest 就是 diff_id: 第一層的檔名正是上一步的 `f06a042a…`。
+</Steps>
+
+## 確認結果
+
+以 Podman 執行映像檔。沒有指定指令時，執行的是 config 的 `Cmd`:
+
+```sh
+podman run --rm inspect-me
+```
+
+```text
+hello
+```
+
+whiteout 讓 `/etc/motd` 在容器中不存在:
+
+{/* lab: exit=nonzero */}
+
+```sh
+podman run --rm inspect-me ls /etc/motd
+```
+
+```text
+ls: /etc/motd: No such file or directory
+```
+
+## 清理
+
+```sh
+podman rmi inspect-me
+sudo docker rmi inspect-me
+cd ~
+rm -rf ~/inspect
+```
+
+## 延伸挑戰
+
+- 以 `podman save --format docker-archive` 匯出同一個映像檔，比較它與 OCI archive 的檔案。
+- 在 Containerfile 中以一個 `RUN` 產生 10 MB 的檔案，再以下一個 `RUN` 刪除它。比較映像檔的大小，再把兩步合併成一個 `RUN`，說明大小為什麼不同。
+- 以 `skopeo inspect --raw` 讀取 `alpine:3.25` 在 registry 上的 index，找出 `arm64` 的 manifest，並讀取它的 config。
