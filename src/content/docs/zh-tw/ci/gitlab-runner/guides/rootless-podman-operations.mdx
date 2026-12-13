@@ -1,0 +1,384 @@
+---
+title: 操作 rootless Podman runner
+description: 檢查以 rootless Podman 部署的 runner 的狀態與漂移，套用設定變更，重新開機，部署多個 runner，停用與移除 runner。
+sidebar:
+  label: Rootless Podman 的操作
+  order: 7
+lab:
+  env: gitlab
+  versions: [gitlab, podman]
+  requires:
+    - ci/gitlab-runner/guides/rootless-podman
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，Podman 5.4.2，2026-12-14，網頁介面步驟以 API 執行
+:::
+
+手動部署的 runner 沒有工具記住它應有的狀態，帳號，檔案與 user systemd 改了也沒有人比對。本頁的每個檢查都是一組指令，在變更前後與重新開機後各執行一次。
+
+本頁沿用 [以 rootless Podman 部署 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/) 第 1 步的變數與函式，以及部署時建立的檔案。在新的 shell 中，先在部署時的目錄重新執行第 1 步。
+
+## 檢查狀態
+
+下列指令各檢查一項狀態:
+
+{/* lab: id=P18 */}
+```sh
+getent passwd "$RUNNER_USER" >/dev/null && echo "account present"
+grep -cxE "($RUNNER_USER|$RUNNER_UID):$SUBID_START:65536" /etc/subuid /etc/subgid
+as_runner test -S "/run/user/$RUNNER_UID/podman/podman.sock" && echo "socket present"
+as_runner systemctl --user is-active "$RUNNER_USER.service"
+as_runner podman container inspect --format '{{.State.Status}}' "$RUNNER_USER"
+as_runner grep -c '^\[\[runners\]\]' "$RUNNER_HOME/gitlab-runner/config/config.toml"
+```
+
+```text
+account present
+/etc/subuid:1
+/etc/subgid:1
+socket present
+active
+running
+1
+```
+
+| 輸出 | 不符時的意義 |
+| --- | --- |
+| `account present` | 帳號不存在，從部署的第 3 步開始 |
+| 兩個檔案各 `1` | subordinate ID 範圍遺失或被改過，重做部署的第 4 步 |
+| `socket present` | `podman.socket` 沒有啟動，檢查 user manager 與 linger |
+| `active` | manager 服務沒有執行，以 `sudo journalctl _SYSTEMD_USER_UNIT="$RUNNER_USER.service"` 查看原因，欄位見 [systemd.journal-fields](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html#_SYSTEMD_CGROUP=) |
+| `running` | manager 容器不存在或已停止 |
+| `1` | `0` 代表沒有註冊，大於 `1` 代表重複註冊 |
+
+## 檢查 manager 是否漂移
+
+manager 容器應該執行 unit 中固定版本的映像檔，使用主機網路，不是 privileged，並且只掛載兩個目錄與 Podman socket。有人以其他參數手動啟動容器，或拉取了同一個 tag 的新內容時，執行中的容器就不再符合 unit。下列指令從部署時的 unit 檔讀出映像檔，再比對執行中的容器:
+
+{/* lab: id=P10 */}
+```sh
+manager_image="$(grep -o 'docker.io/gitlab/gitlab-runner:[^ ]*' "$RUNNER_USER.service")"
+want_mounts="bind $RUNNER_HOME/gitlab-runner/cache /cache true
+bind $RUNNER_HOME/gitlab-runner/config /etc/gitlab-runner true
+bind /run/user/$RUNNER_UID/podman/podman.sock /run/podman/podman.sock true"
+have_image="$(as_runner podman container inspect --format '{{.Image}}' "$RUNNER_USER")"
+have_state="$(as_runner podman container inspect --format '{{.State.Running}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}}' "$RUNNER_USER")"
+have_mounts="$(as_runner podman container inspect --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{println}}{{end}}' "$RUNNER_USER" | grep . | LC_ALL=C sort)"
+[ "$have_image" = "$(as_runner podman image inspect --format '{{.Id}}' "$manager_image")" ] && echo "image matches" || echo "image drifted: $have_image"
+[ "$have_state" = "true host false" ] && echo "state matches" || echo "state drifted: $have_state"
+[ "$have_mounts" = "$want_mounts" ] && echo "mounts match" || printf 'mounts drifted:\n%s\n' "$have_mounts"
+```
+
+```text
+image matches
+state matches
+mounts match
+```
+
+- `have_state` 依序是容器是否在執行，網路模式與 privileged。
+- 每個掛載一行: 類型，來源，目的地與是否可寫。掛載要剛好是 `want_mounts` 的三行，多出，少了或不同的掛載都印出 `mounts drifted` 與實際的清單。
+
+任何一行印出 `drifted` 時重新啟動服務。unit 的 `ExecStartPre` 先刪除舊的容器，再以 unit 的參數建立新的容器:
+
+```sh
+as_runner systemctl --user restart "$RUNNER_USER.service"
+```
+
+## 套用設定變更
+
+重新執行整份部署指南不會得到相同的結果: 第 3 步的 `useradd` 在帳號已經存在時失敗，第 9 步的註冊會再新增一個 `[[runners]]`。變更設定時，只重寫改過的檔案，並且只在 unit 改過時重新啟動 manager。下列函式只在內容不同時寫入檔案:
+
+```sh
+apply_file() {
+  if as_runner cmp --silent "$2" - < "$1"; then
+    echo "unchanged: $2"
+  else
+    put_file "$1" "$2" && echo "changed: $2"
+  fi
+}
+```
+
+以部署時的檔案再套用一次，manager 不會重新啟動:
+
+{/* lab: id=P15 */}
+```sh
+before="$(as_runner systemctl --user show --property=ActiveEnterTimestampMonotonic "$RUNNER_USER.service")"
+apply_file "$RUNNER_USER.service" "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service"
+apply_file registration-template.toml "$RUNNER_HOME/gitlab-runner/config/registration-template.toml"
+as_runner systemctl --user enable --now podman.socket "$RUNNER_USER.service"
+after="$(as_runner systemctl --user show --property=ActiveEnterTimestampMonotonic "$RUNNER_USER.service")"
+[ "$before" = "$after" ] && echo "manager not restarted"
+```
+
+```text
+unchanged: /home/gitlab-runner-frontend/.config/systemd/user/gitlab-runner-frontend.service
+unchanged: /home/gitlab-runner-frontend/gitlab-runner/config/registration-template.toml
+manager not restarted
+```
+
+輸出 `changed` 時，依檔案決定下一步:
+
+| 檔案 | 下一步 |
+| --- | --- |
+| unit | 執行 `as_runner systemctl --user daemon-reload`，再重新啟動服務 |
+| `registration-template.toml` | 不必重新啟動。範本只在註冊時使用，已註冊的 runner 不受影響 |
+| `config.toml` | 註冊後的 `config.toml` 含有 token，不要以 `apply_file` 覆寫。以 `as_runner` 編輯，runner 會自動重新載入 |
+
+## 中斷後從哪裡重來
+
+部署或變更在中途中斷時，例如 SSH 斷線，先執行 "檢查狀態" 的指令，再依第一個不符的項目決定從哪一步重來:
+
+| 中斷的位置 | 留下的狀態 | 重來的方式 |
+| --- | --- | --- |
+| 部署第 3 步之前 | 沒有變更 | 從第 1 步開始 |
+| 部署第 3 到 6 步 | 帳號存在，部分設定完成 | 跳過 `useradd`，從中斷的步驟繼續 |
+| 部署第 7，8 步或套用變更 | 檔案可能只寫了一部分 | 以 `apply_file` 重寫檔案，執行 `daemon-reload`，再重新啟動服務 |
+| 部署第 9 步 | `config.toml` 可能已經有 `[[runners]]` | 數量是 `0` 時重新註冊，`1` 時不要再註冊 |
+
+## 重新開機
+
+linger 讓主機開機時啟動帳號的 user manager，user manager 再啟動 `default.target` 中的 manager 服務。重新開機後確認服務恢復:
+
+{/* lab: hook=reboot-guest */}
+
+{/* lab: id=P22 */}
+```sh
+for i in $(seq 30); do as_runner systemctl --user is-active --quiet "$RUNNER_USER.service" && break; sleep 2; done
+loginctl show-user "$RUNNER_USER" --property=Linger
+as_runner systemctl --user is-active podman.socket "$RUNNER_USER.service"
+```
+
+```text
+Linger=yes
+active
+active
+```
+
+manager 在開機後需要幾秒才啟動，迴圈最多等 60 秒。
+
+## 在同一台主機部署第二個 runner
+
+每個 runner 使用不同的帳號，UID，subordinate ID 範圍，runner 名稱與 token:
+
+| 項目 | 第一個 runner | 第二個 runner |
+| --- | --- | --- |
+| `RUNNER_USER` 與服務名稱 | `gitlab-runner-frontend` | `gitlab-runner-dotnet` |
+| `RUNNER_UID` | `1001` | `1002` |
+| `SUBID_START` | `165536` | `231072` |
+| runner `name` 與 `--name` | `frontend-podman` | `dotnet-podman` |
+| GitLab 的 tag | `podman` | `dotnet` |
+
+兩個帳號以同一個 token 註冊時，會成為同一個 runner 的兩個 manager，請參考 [Token rotation with the same runner registered in multiple runner managers](https://docs.gitlab.com/ci/runners/new_creation_workflow/#token-rotation-with-the-same-runner-registered-in-multiple-runner-managers)。在 GitLab 刪除這個 runner 時，兩個 manager 一起失效。所以在 GitLab 另外建立一個 runner。
+
+設定第二個 runner 的變數，並從第一個 runner 的檔案產生它的範本與 unit:
+
+```sh
+RUNNER_USER=gitlab-runner-dotnet
+RUNNER_UID=1002
+RUNNER_HOME="/home/$RUNNER_USER"
+SUBID_START=231072
+SUBID_END=$((SUBID_START + 65535))
+sed 's/frontend-podman/dotnet-podman/' registration-template.toml > dotnet-template.toml
+sed -e "s/gitlab-runner-frontend/$RUNNER_USER/g" -e "s/1001/$RUNNER_UID/g" gitlab-runner-frontend.service > "$RUNNER_USER.service"
+```
+
+先確認第二個 runner 的 UID 與 subordinate ID 範圍沒有被使用，與部署指南的第 2 步相同。沒有印出兩行時停下來，換一個 UID 或 `SUBID_START`:
+
+{/* lab: id=P21-check */}
+```sh
+getent passwd "$RUNNER_UID" || echo "UID free"
+awk -F: -v start="$SUBID_START" -v end="$SUBID_END" '$2 <= end && $2 + $3 - 1 >= start { print FILENAME ": " $0; found = 1 } END { if (!found) print "subordinate ID range free" }' /etc/subuid /etc/subgid
+```
+
+```text
+UID free
+subordinate ID range free
+```
+
+下列指令與部署指南的第 3 到 8 步相同:
+
+```sh
+sudo useradd --create-home --home-dir "$RUNNER_HOME" --shell /bin/bash --uid "$RUNNER_UID" --user-group -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "$RUNNER_USER"
+sudo usermod --lock "$RUNNER_USER"
+sudo usermod --add-subuids "$SUBID_START-$SUBID_END" --add-subgids "$SUBID_START-$SUBID_END" "$RUNNER_USER"
+sudo loginctl enable-linger "$RUNNER_USER"
+sudo systemctl start "user@$RUNNER_UID.service"
+as_runner systemctl --user enable --now podman.socket
+as_runner install -d -m 700 "$RUNNER_HOME/gitlab-runner" "$RUNNER_HOME/gitlab-runner/config" "$RUNNER_HOME/gitlab-runner/cache" "$RUNNER_HOME/.config" "$RUNNER_HOME/.config/systemd" "$RUNNER_HOME/.config/systemd/user"
+put_file config.toml "$RUNNER_HOME/gitlab-runner/config/config.toml"
+put_file dotnet-template.toml "$RUNNER_HOME/gitlab-runner/config/registration-template.toml"
+as_runner podman pull docker.io/gitlab/gitlab-runner:v19.5.3
+put_file "$RUNNER_USER.service" "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service"
+as_runner systemctl --user daemon-reload
+as_runner systemctl --user enable --now "$RUNNER_USER.service"
+```
+
+每個帳號有自己的映像檔儲存空間，所以 manager 的映像檔再拉取一次。在 GitLab 建立帶有 `dotnet` tag 的 runner，再以部署指南第 9 步的指令註冊，`--name` 改成 `dotnet-podman`:
+
+{/* lab: hook=create-runner name=dotnet-podman tags=dotnet secret=dotnet-token */}
+
+{/* lab: stdin=@secret:dotnet-token */}
+```sh
+read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+```
+
+```sh
+export REGISTER_NON_INTERACTIVE=true
+
+(cd / && sudo --preserve-env=CI_SERVER_URL,CI_SERVER_TOKEN,REGISTER_NON_INTERACTIVE \
+  runuser --preserve-environment --user "$RUNNER_USER" -- env \
+  HOME="$RUNNER_HOME" \
+  XDG_RUNTIME_DIR="/run/user/$RUNNER_UID" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$RUNNER_UID/bus" \
+  podman exec \
+  --env CI_SERVER_URL \
+  --env CI_SERVER_TOKEN \
+  --env REGISTER_NON_INTERACTIVE \
+  "$RUNNER_USER" \
+  gitlab-runner register --name dotnet-podman --template-config /etc/gitlab-runner/registration-template.toml)
+
+unset CI_SERVER_TOKEN
+```
+
+確認兩個帳號的範圍不重疊，再推送一個 pipeline，讓兩個 runner 各執行一個 job:
+
+```sh
+grep -E '^gitlab-runner-(frontend|dotnet):' /etc/subuid
+```
+
+```text
+gitlab-runner-frontend:165536:65536
+gitlab-runner-dotnet:231072:65536
+```
+
+{/* lab: file=/home/lab/two-runners.gitlab-ci.yml */}
+```yaml title=".gitlab-ci.yml"
+frontend:
+  tags:
+    - podman
+  image: docker.io/library/node:22.22.0-bookworm
+  script:
+    - sleep 60
+
+dotnet:
+  tags:
+    - dotnet
+  image: docker.io/library/node:22.22.0-bookworm
+  script:
+    - sleep 60
+```
+
+{/* lab: hook=pipeline ci=/home/lab/two-runners.gitlab-ci.yml concurrent=yes id=P21 */}
+
+兩個 runner 都設定 `concurrent = 1`，所以兩個 job 同時執行，代表兩個 runner 各自取得了 job。
+
+## 停用 runner 並保留資料
+
+停用會停止 manager 與 socket，並移除 unit 與範本。帳號，subordinate ID，linger，`config.toml` 中的註冊，快取與映像檔都留著，GitLab 中的 runner 也還在。下列指令停用第二個 runner:
+
+{/* lab: id=P19 */}
+```sh
+as_runner systemctl --user disable --now "$RUNNER_USER.service" podman.socket
+as_runner rm "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service" "$RUNNER_HOME/gitlab-runner/config/registration-template.toml"
+as_runner systemctl --user daemon-reload
+as_runner systemctl --user is-active "$RUNNER_USER.service" podman.socket || echo "runner stopped"
+as_runner grep -c '^\[\[runners\]\]' "$RUNNER_HOME/gitlab-runner/config/config.toml"
+```
+
+```text
+runner stopped
+1
+```
+
+要恢復時，以 `put_file` 寫回 unit 與範本，執行 `daemon-reload`，再啟用 `podman.socket` 與服務。`config.toml` 中的註冊還在，所以不必重新註冊。
+
+## 移除 runner
+
+移除會結束這個帳號的所有行程，包括執行中的 job。先在 GitLab 暫停 runner，等待 job 結束。不能等待時，下列步驟仍然會結束 job 的行程。
+
+下列指令移除第一個 runner。先改回它的變數:
+
+```sh
+RUNNER_USER=gitlab-runner-frontend
+RUNNER_UID=1001
+RUNNER_HOME="/home/$RUNNER_USER"
+SUBID_START=165536
+SUBID_END=$((SUBID_START + 65535))
+```
+
+{/* lab: file=/home/lab/long-job.gitlab-ci.yml */}
+```yaml title=".gitlab-ci.yml"
+long-job:
+  tags:
+    - podman
+  image: docker.io/library/node:22.22.0-bookworm
+  script:
+    - sleep 600
+```
+
+{/* lab: hook=pipeline ci=/home/lab/long-job.gitlab-ci.yml until=running job=long-job */}
+
+{/* lab: hook=pause-runner name=frontend-podman */}
+
+停止帳號的 user manager。這會停止 manager，socket 與所有容器:
+
+```sh
+sudo loginctl disable-linger "$RUNNER_USER"
+sudo systemctl stop "user@$RUNNER_UID.service"
+sudo loginctl terminate-user "$RUNNER_USER" 2>/dev/null || echo "no session"
+```
+
+確認沒有殘留的行程。容器內的行程使用 subordinate ID，所以檢查每個執行緒的真實，有效，保存與檔案系統 UID:
+
+{/* lab: id=P20-processes */}
+```sh
+ps -eLo ruid=,euid=,suid=,fsuid=,pid=,comm= | awk -v uid="$RUNNER_UID" -v start="$SUBID_START" -v end="$SUBID_END" '{ for (i = 1; i <= 4; i++) if ($i == uid || ($i >= start && $i <= end)) { print; found = 1; next } } END { if (!found) print "no leftover processes" }'
+```
+
+```text
+no leftover processes
+```
+
+沒有殘留時只印出 `no leftover processes`。有輸出時，執行 `sudo kill <pid>`，30 秒後仍然存在的行程執行 `sudo kill -KILL <pid>`，再檢查一次。
+
+在 GitLab 刪除 runner。token 從 `config.toml` 經由管線傳給 `curl`，不出現在指令參數中。`awk` 以 `printf` 輸出 token，不帶結尾的換行，因為 `--data-urlencode token@-` 會把換行也編碼成 token 的一部分，請參考 [curl 的 --data-urlencode](https://curl.se/docs/manpage.html#--data-urlencode)。輸出 `204` 代表已經刪除:
+
+```sh
+sudo awk -F '"' '/^  token = / { printf "%s", $2; exit }' "$RUNNER_HOME/gitlab-runner/config/config.toml" | curl --silent --show-error --request DELETE --data-urlencode token@- --output /dev/null --write-out '%{http_code}\n' "$CI_SERVER_URL/api/v4/runners"
+```
+
+```text
+204
+```
+
+這個 API 刪除整個 runner，請參考 [Delete a runner by authentication token](https://docs.gitlab.com/api/runners/#delete-a-runner-by-authentication-token)。在 GitLab 介面或以 API 建立的 runner，`gitlab-runner unregister` 只刪除 runner manager，不刪除 runner，請參考 [gitlab-runner unregister](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister)。
+
+確認沒有掛載點留在家目錄下，再移除 subordinate ID 與帳號:
+
+{/* lab: id=P20 */}
+```sh
+findmnt --list --output TARGET | grep "^$RUNNER_HOME" || echo "no mounts"
+sudo usermod --del-subuids "$SUBID_START-$SUBID_END" --del-subgids "$SUBID_START-$SUBID_END" "$RUNNER_USER"
+sudo userdel --remove "$RUNNER_USER"
+getent passwd "$RUNNER_USER" || echo "account removed"
+grep -E "^($RUNNER_USER|$RUNNER_UID):" /etc/subuid /etc/subgid || echo "subordinate IDs removed"
+```
+
+```text
+no mounts
+account removed
+subordinate IDs removed
+```
+
+有掛載點時，先執行 `sudo umount <path>`。
+
+## 常見問題
+
+| 現象 | 原因 | 處理方式 |
+| --- | --- | --- |
+| 登出後 runner 停止 | 沒有啟用 linger | 執行部署第 5 步的 `loginctl enable-linger` |
+| `podman` 回報 subordinate ID 不足 | 帳號沒有分配範圍，或分配前已經執行過 Podman | 完成部署的第 4 步，再執行 `as_runner podman system migrate`。它會停止帳號所有執行中的容器，原因見部署的第 4 步 |
+| job 無法連到 Docker daemon | `host` 寫成主機路徑，或 socket 沒有啟動 | `host` 使用 `unix:///run/podman/podman.sock`，並檢查 `podman.socket` |
+| service 別名偶爾無法解析 | aardvark-dns 版本過舊 | 升級到高於 1.10.0 的版本 |
+| job 回報映像檔不被允許 | 名稱與 `allowed_images` 不符 | 在 job 中使用完整名稱，或調整清單 |
