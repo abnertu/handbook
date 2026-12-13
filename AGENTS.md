@@ -97,6 +97,8 @@
 - Review each sentence over these limits. Split it if it holds more than one instruction or fact.
 - Use a numbered list for three or more instructions in a fixed order, also across sentences.
 - Write a set of full-sentence items, or of more than five items, as a bullet list. Otherwise, the set can stay in one sentence, even when the sentence is over the limits.
+- Write site pages under `src/content/docs/zh-tw/` and `src/content/docs/404.md` directly in Traditional Chinese, to the writing guide.
+- The two-pass rule applies to the other non-English docs.
 - Write a non-English doc in two passes:
   1. Write an English draft to these rules.
   2. Translate the draft:
