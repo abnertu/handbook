@@ -231,11 +231,22 @@ sidebar:
 
 ## 程式碼區塊
 
-- 每個程式碼區塊都標註語言，例如 `sh`，`toml`，`yaml`。指令區塊標成 `sh`。
+- 每個程式碼區塊都標註語言: `sh`，`text`，`yaml`，`toml`，`json`，`js`，`dockerfile` 或 `ini`。`text` 是指令輸出，其他語言都有 formatter 或 linter，remark-lint 拒絕清單外的語言。程式碼區塊要用新的語言時，先加上它的 formatter 與 linter，再把它加入清單。
+- 指令區塊標成 `sh`。
 - 代表檔案內容的區塊加上 `title`，例如 `title="config.toml"`。
 - 指令前不加提示符號 `$`，讓讀者可以直接複製。指令本身包含 `$` 時保留，例如 `$HOME`。
 - 指令輸出放在另一個程式碼區塊，語言標成 `text`。
 - 程式碼區塊與行內程式碼中的內容不受本頁的標點規則限制。
+- `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
+- `sh` 區塊依 shfmt 的規則格式化: `case` 的分支縮排一層，重新導向符號與檔名之間不加空格，`&&` 與 `|` 放在行尾。
+- `dockerfile` 區塊依 dockerfmt 格式化。`RUN` 的指令換行時，`&&` 放在下一行的開頭。
+- `js`，`json`，`toml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。
+- `sh` 區塊必須通過 ShellCheck。ShellCheck 把同一頁的 `sh` 區塊依序串成一個腳本檢查，所以不會把前面區塊設定的變數當成未定義。lab 執行時哪些區塊共用變數，見本頁的區塊指示一節。
+- `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
+- `dockerfile` 區塊必須通過 hadolint。
+- `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
+- `ini` 只用於副檔名為 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target` 的 systemd unit。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
+- `ini` 區塊的 `title` 寫 unit 的檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。
 - `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 佔位。Starlight 把 `...` 顯示成沒有圖示的佔位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
 
 ## 提示框
@@ -255,12 +266,15 @@ sidebar:
 
 ## 檢查
 
-提交前執行下列指令，CI 也會執行相同的檢查:
+提交前執行下列指令。CI 執行後三個:
 
 ```sh
+npm run format
 npm test
-npm run lint:prose
+npm run lint
 npm run build
 ```
 
-`npm run lint:prose` 會列出違反標點，空格與禁用語規則的檔案與行號。
+`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
+
+`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint 與 actionlint。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。

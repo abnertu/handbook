@@ -140,7 +140,7 @@ export default defineConfig({
 
   4. 撰寫頁面。`guides/` 與 `labs/` 的頁面依 [可執行頁面](/handbook/zh-tw/contributing/writing-guide/#可執行頁面) 的規則加上驗證區塊。
 
-  5. 執行 `npm test`，`npm run lint:prose` 與 `npm run build`，確認標點，空格與連結都通過檢查。
+  5. 執行 `npm run format`，`npm test`，`npm run lint` 與 `npm run build`，確認格式，程式碼區塊，標點，空格與連結都通過檢查。
 
   6. 所有頁面都寫完並通過檢查後，在 `astro.config.mjs` 的領域群組下新增手冊子群組並設定 `collapsed: true`，領域群組不存在時一併新增。每個頁面類型是一個子群組，群組的 `items` 中放一個 `autogenerate` 項目。新頁面在這一步之前不在側邊欄中，但網址與站內搜尋都找得到。
 

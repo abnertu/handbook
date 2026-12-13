@@ -6,6 +6,7 @@ import { ESLint } from 'eslint';
 import { ROOT, repoFiles } from './files.mjs';
 import { lintCodeBlockFiles } from './lint-code-blocks.mjs';
 import { lintMarkdownFiles } from './lint-markdown.mjs';
+import { toolPath } from './tools.mjs';
 
 /**
  * Runs a command in the repository root and reports whether it passed.
@@ -63,6 +64,61 @@ async function codeBlocks() {
 	return problems.length === 0;
 }
 
+/** @returns {Promise<boolean>} */
+async function actionlint() {
+	const files = repoFiles().filter((file) => /^\.github\/workflows\/[^/]+\.yml$/.test(file));
+	// actionlint checks the run scripts with the pinned ShellCheck; without it, actionlint skips them.
+	// -pyflakes= turns off the Python check, which would depend on the host's packages.
+	const args = ['-shellcheck', await toolPath('shellcheck'), '-pyflakes=', ...files];
+	const result = spawnSync(await toolPath('actionlint'), args, {
+		cwd: ROOT,
+		// The user's .shellcheckrc must not change the result.
+		env: { ...process.env, SHELLCHECK_OPTS: '--norc' },
+		stdio: 'inherit',
+	});
+
+	console.log(`actionlint: ${String(files.length)} files, exit code ${String(result.status)}`);
+
+	return result.status === 0;
+}
+
+// Each file has a linter, or a reason in UNLINTED. A new language without a linter fails here,
+// because ESLint and the other tools skip a file that they do not know.
+const LINTERS = [
+	{ pattern: /^\.github\/workflows\/[^/]+\.yml$/, linter: 'actionlint' },
+	{ pattern: /\.(mjs|ts|json)$/, linter: 'eslint' },
+	{ pattern: /\.mdx?$/, linter: 'markdown, code-blocks, prose' },
+	// Prettier's XML parser in the format check rejects an SVG that is not well-formed.
+	{ pattern: /\.svg$/, linter: 'format' },
+];
+
+/** @type {Partial<Record<string, string>>} */
+const UNLINTED = {
+	'.editorconfig': 'a list of editor settings',
+	'.gitattributes': 'a list of Git attributes',
+	'.gitignore': 'a list of ignored paths',
+	'.nvmrc': 'a Node.js version',
+	'.prettierignore': 'a list of ignored paths',
+	'package-lock.json': 'written by npm',
+};
+
+// Binary images have no text to lint. .prettierignore lists the same extensions.
+const BINARY_IMAGE = /\.(avif|gif|ico|jpe?g|png|webp)$/;
+
+function coverage() {
+	const missing = repoFiles().filter(
+		(file) =>
+			!UNLINTED[file] &&
+			!BINARY_IMAGE.test(file) &&
+			!LINTERS.some(({ pattern }) => pattern.test(file)),
+	);
+
+	for (const file of missing) console.error(`${file}: no linter. Add one in scripts/lint.mjs`);
+	console.log(`coverage: ${String(missing.length)} files without a linter`);
+
+	return missing.length === 0;
+}
+
 /** @type {Record<string, () => boolean | Promise<boolean>>} */
 const CHECKS = {
 	// ESLint's type-aware rules need the types that astro sync writes to .astro/.
@@ -73,6 +129,9 @@ const CHECKS = {
 	eslint,
 	markdown,
 	'code-blocks': codeBlocks,
+	actionlint,
+	prose: () => run('node', ['scripts/lint-prose.mjs']),
+	coverage,
 };
 
 const names = process.argv.slice(2);
@@ -85,7 +144,14 @@ for (const name of selected) {
 	if (!check) throw new Error(`unknown check: ${name}. Checks: ${Object.keys(CHECKS).join(', ')}`);
 
 	console.log(`== ${name}`);
-	if (!(await check())) failed.push(name);
+
+	try {
+		if (!(await check())) failed.push(name);
+	} catch (error) {
+		// A check that cannot run, such as a failed tool download, fails alone. The others still run.
+		console.error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+		failed.push(name);
+	}
 }
 
 console.log(failed.length ? `lint failed: ${failed.join(', ')}` : 'lint passed');

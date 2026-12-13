@@ -28,11 +28,14 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Download Pinned Linters
+        run: npm run tools
+
       - name: Run Linter Tests
         run: npm test
 
-      - name: Lint Prose
-        run: npm run lint:prose
+      - name: Run Linters
+        run: npm run lint
 
       - name: Build Site
         run: npm run build

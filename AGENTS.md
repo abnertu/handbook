@@ -85,7 +85,8 @@
 
 - Read `src/content/docs/zh-tw/contributing/writing-guide.mdx` before you write or edit a page.
 - Read `src/content/docs/zh-tw/contributing/structure.mdx` before you add a handbook, a section or a language.
-- Run `npm run lint:prose` after each content change.
+- Run `npm run format` and `npm run lint` after each change.
+- Give each new code or markup language a formatter and a linter. `npm run lint` fails on a file or a code block language that has none.
 - Keep each doc concise and plain. Each sentence must carry information.
 - Write only standing rules in `AGENTS.md`. A standing rule changes how an agent does later, unrelated tasks.
 - Record a fact about one place or one failure at its source: a code comment, a test, a commit body, an ADR or an issue.
