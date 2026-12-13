@@ -15,7 +15,7 @@ lab:
 
 Docker executor 預設把 job 交給 root 擁有的 Docker daemon，逃脫容器的 job 會取得 root 權限。本指南改用專用帳號的 rootless Podman: manager 與 job 容器都屬於這個帳號，逃脫的 job 只取得這個帳號的權限。
 
-這個作法的代價是每個 runner 多一個帳號與一份映像檔儲存空間，相同的映像檔每個帳號各拉取一次。部署是一連串手動步驟，漏掉一步時沒有工具提醒，所以每一步都附上檢查。日常操作與移除見 [Rootless Podman runner 的操作](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/)。
+這個作法的代價是每個 runner 多一個帳號與一份映像檔儲存空間，相同的映像檔每個帳號各拉取一次。部署是一連串手動步驟，漏掉一步時沒有工具提醒，所以第 2 到 5 步與第 8，9 步都附上檢查，確認結果一節再檢查整體。日常操作與移除見 [操作 rootless Podman runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/)。gitlab-runnerctl 以每個 runner 一份宣告完成相同的部署，與本指南的逐項對照見 [手動部署與 gitlab-runnerctl 對照](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/)。
 
 ## 架構
 
