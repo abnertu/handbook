@@ -1,0 +1,354 @@
+---
+title: 以 rootless Podman 部署連到私有 CA GitLab 的 runner
+description: GitLab 的憑證由私有 CA 簽發時，讓主機，manager 容器與 job 都信任這個 CA，並以 rootless Podman 部署 runner。
+sidebar:
+  label: Rootless Podman 與私有 CA
+  order: 8
+lab:
+  env: gitlab-tls
+  versions: [gitlab, podman]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，Podman 5.4.2，2026-12-14，網頁介面步驟以 API 執行，取代 2 個讀者自訂值，略過 1 個區塊
+:::
+
+GitLab 的憑證由私有 CA 簽發時，沒有信任這個 CA 的程式都無法以 HTTPS 連到 GitLab。rootless Podman 的 runner 有三處要信任 CA: 主機上的檢查指令，manager 容器中的 `gitlab-runner`，以及 job 中 clone 專案的 Git。
+
+本指南是從建立帳號到 pipeline 成功的完整流程。與 [以 rootless Podman 部署 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/) 相同的步驟只列出指令，說明見該指南。這個作法的代價也相同: 每個 runner 多一個帳號與一份映像檔儲存空間。
+
+## 先決條件
+
+- 部署指南的 [先決條件](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#先決條件)。
+- 簽發 GitLab 憑證的 CA 憑證，PEM 格式。GitLab Runner 要的是 CA 的憑證，不是 GitLab 伺服器自己的憑證。有中繼 CA 時，把中繼與根憑證放在同一個檔案，請參考 [Self-signed certificates](https://docs.gitlab.com/runner/configuration/tls-self-signed/#supported-options-for-self-signed-certificates-targeting-the-gitlab-server)。
+
+## 部署步驟
+
+### 1. 設定變數與輔助函式
+
+向 GitLab 的管理者取得 CA 憑證，存成目前目錄的 `gitlab-ca.crt`。下列變數與部署指南相同。`REGISTRY_HOST` 見第 2 步。`JOB_DNS` 是第 5 步範本中 `dns` 的值，範本沒有 `dns` 時設為空字串。
+
+{/* lab: hook=fetch-ca path=/home/lab/gitlab-ca.crt */}
+
+{/* lab: replace="192.0.2.53 192.168.77.10" */}
+```sh
+RUNNER_USER=gitlab-runner-frontend
+RUNNER_UID=1001
+RUNNER_HOME="/home/$RUNNER_USER"
+SUBID_START=165536
+SUBID_END=$((SUBID_START + 65535))
+GITLAB_HOST=gitlab.example.com
+export CI_SERVER_URL="https://$GITLAB_HOST"
+REGISTRY_HOST=gitlab.example.com:5050
+JOB_DNS=192.0.2.53
+
+as_runner() {
+  (cd / && sudo runuser --user "$RUNNER_USER" -- env \
+    HOME="$RUNNER_HOME" \
+    XDG_RUNTIME_DIR="/run/user/$RUNNER_UID" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$RUNNER_UID/bus" \
+    "$@")
+}
+
+put_file() {
+  as_runner sh -c 'umask 077 && cat > "$1"' sh "$2" < "$1"
+}
+```
+
+### 2. 讓主機信任 CA
+
+主機還沒有信任 CA 時，連到 GitLab 會失敗。`curl` 以結束碼 `60` 結束，錯誤訊息的第一行如下。`…` 代表省略的文字，這些文字在 Debian 與 Arch Linux 上不同:
+
+{/* lab: exit=60 */}
+```sh
+curl --fail --silent --show-error --output /dev/null "$CI_SERVER_URL/users/sign_in"
+```
+
+```text
+curl: (60) SSL certificate … unable to get local issuer certificate…
+```
+
+把 CA 加入主機的信任清單。兩個分頁的指令都在 lab 的 VM 執行過:
+
+<Tabs syncKey="distro">
+<TabItem label="Debian">
+
+{/* lab: distro=debian */}
+```sh
+sudo install -m 644 gitlab-ca.crt /usr/local/share/ca-certificates/gitlab-ca.crt
+sudo update-ca-certificates
+```
+
+</TabItem>
+<TabItem label="Arch Linux">
+
+{/* lab: distro=arch */}
+```sh
+sudo install -m 644 gitlab-ca.crt /etc/ca-certificates/trust-source/anchors/gitlab-ca.crt
+sudo update-ca-trust
+```
+
+</TabItem>
+</Tabs>
+
+再檢查一次 GitLab，再做部署指南第 2 步的版本，UID 與 subordinate ID 範圍檢查:
+
+{/* lab: id=P11-host */}
+```sh
+curl --fail --silent --show-error --output /dev/null --connect-timeout 10 --max-time 30 "$CI_SERVER_URL/users/sign_in" && echo "GitLab reachable"
+printf '%s\n' 4.2.0 "$(podman version --format '{{.Client.Version}}')" | sort -V -C && echo "Podman 4.2.0 or newer"
+printf '%s\n' 1.10.0 "$(podman info --format '{{.Host.NetworkBackendInfo.DNS.Version}}' | awk '{ print $2 }')" | sort -V -C -u && echo "aardvark-dns newer than 1.10.0"
+test -f /sys/fs/cgroup/cgroup.controllers && echo "cgroup v2"
+getent passwd "$RUNNER_UID" || echo "UID free"
+awk -F: -v start="$SUBID_START" -v end="$SUBID_END" '$2 <= end && $2 + $3 - 1 >= start { print FILENAME ": " $0; found = 1 } END { if (!found) print "subordinate ID range free" }' /etc/subuid /etc/subgid
+```
+
+```text
+GitLab reachable
+Podman 4.2.0 or newer
+aardvark-dns newer than 1.10.0
+cgroup v2
+UID free
+subordinate ID range free
+```
+
+使用 GitLab 的 container registry 時，Podman 拉取映像檔也要信任 CA。Podman 在 `certs.d` 下找與映像檔名稱中 registry 部分同名的目錄，有連接埠時名稱包含連接埠，請參考 [containers-certs.d](https://github.com/containers/image/blob/d2c7b0b7521fa3044561464073d770469507fd47/docs/containers-certs.d.5.md) 與 containers/image 的 [原始碼](https://github.com/containers/image/blob/d2c7b0b7521fa3044561464073d770469507fd47/docker/docker_client.go#L226-L259)。第 1 步的 `REGISTRY_HOST` 就是這個部分:
+
+- registry 在 GitLab 的網域時使用另一個連接埠，例如 GitLab 文件的 `gitlab.example.com:5050`，請參考 [Configure Container Registry under an existing GitLab domain](https://docs.gitlab.com/administration/packages/container_registry/#configure-container-registry-under-an-existing-gitlab-domain)。
+- registry 有自己的網域而且使用預設的連接埠時，`REGISTRY_HOST` 只有主機名稱，請參考 [Configure Container Registry under its own domain](https://docs.gitlab.com/administration/packages/container_registry/#configure-container-registry-under-its-own-domain)。
+
+```sh
+sudo install -D -m 644 gitlab-ca.crt "/etc/containers/certs.d/$REGISTRY_HOST/ca.crt"
+```
+
+### 3. 建立專用帳號與 Podman 環境
+
+下列指令完成部署指南第 3 到 6 步的設定，省略其中的檢查:
+
+```sh
+sudo useradd --create-home --home-dir "$RUNNER_HOME" --shell /bin/bash --uid "$RUNNER_UID" --user-group -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "$RUNNER_USER"
+sudo usermod --lock "$RUNNER_USER"
+sudo usermod --add-subuids "$SUBID_START-$SUBID_END" --add-subgids "$SUBID_START-$SUBID_END" "$RUNNER_USER"
+sudo loginctl enable-linger "$RUNNER_USER"
+sudo systemctl start "user@$RUNNER_UID.service"
+as_runner systemctl --user enable --now podman.socket
+as_runner install -d -m 700 "$RUNNER_HOME/gitlab-runner" "$RUNNER_HOME/gitlab-runner/config" "$RUNNER_HOME/gitlab-runner/config/certs" "$RUNNER_HOME/gitlab-runner/cache" "$RUNNER_HOME/.config" "$RUNNER_HOME/.config/systemd" "$RUNNER_HOME/.config/systemd/user"
+as_runner podman info --format '{{.Host.Security.Rootless}} {{.Host.NetworkBackend}} {{.Host.CgroupManager}}'
+```
+
+```text
+true netavark systemd
+```
+
+這裡多建立一個 `config/certs` 目錄，manager 容器在 `/etc/gitlab-runner/certs` 看到它。
+
+### 4. 讓 manager 信任 CA
+
+把 CA 寫入 `config/certs`，檔名是 GitLab 的主機名稱加上 `.crt`:
+
+```sh
+put_file gitlab-ca.crt "$RUNNER_HOME/gitlab-runner/config/certs/$GITLAB_HOST.crt"
+```
+
+以 root 執行的 `gitlab-runner` 預設讀取 `/etc/gitlab-runner/certs/<主機名稱>.crt`，所以註冊時不必另外指定 CA。下一步的範本另外以 `tls-ca-file` 明確指定同一個檔案，讓 `config.toml` 寫明 runner 信任哪個 CA。
+
+### 5. 撰寫 runner 設定
+
+{/* lab: file=config.toml */}
+```toml title="config.toml"
+concurrent = 1
+check_interval = 3
+shutdown_timeout = 30
+```
+
+{/* lab: file=registration-template.toml replace="192.0.2.53 192.168.77.10" */}
+```toml title="registration-template.toml"
+[[runners]]
+  name = "frontend-podman"
+  executor = "docker"
+  tls-ca-file = "/etc/gitlab-runner/certs/gitlab.example.com.crt"
+
+  [runners.feature_flags]
+    FF_NETWORK_PER_BUILD = true
+
+  [runners.docker]
+    host = "unix:///run/podman/podman.sock"
+    image = "docker.io/library/node:22.22.0-bookworm"
+    privileged = false
+    cpus = "2"
+    memory = "4g"
+    shm_size = 1073741824
+    pull_policy = "if-not-present"
+    volumes = ["/cache"]
+    allowed_images = ["docker.io/library/node:*"]
+    allowed_services = ["docker.io/library/postgres:*"]
+    dns = ["192.0.2.53"]
+```
+
+- `tls-ca-file` 是 manager 容器內的路徑。`gitlab.example.com` 換成 GitLab 的主機名稱。
+- `dns` 是 job 容器使用的 DNS 伺服器。主機的 DNS 能解析 GitLab 時刪除這一行，否則把 `192.0.2.53` 換成能解析 GitLab 的 DNS 伺服器。job 容器不讀主機的 `/etc/hosts`，只寫在那裡的名稱解析不到，請參考 Podman 相容 API 的 [原始碼](https://github.com/containers/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/pkg/api/handlers/compat/containers_create.go#L123-L124)。
+
+```sh
+put_file config.toml "$RUNNER_HOME/gitlab-runner/config/config.toml"
+put_file registration-template.toml "$RUNNER_HOME/gitlab-runner/config/registration-template.toml"
+```
+
+### 6. 建立 manager 服務
+
+unit 與部署指南第 8 步相同:
+
+{/* lab: file=gitlab-runner-frontend.service */}
+```ini title="gitlab-runner-frontend.service"
+[Unit]
+Description=GitLab Runner manager for gitlab-runner-frontend
+After=podman.socket
+Requires=podman.socket
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/1001
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus
+ExecStartPre=-/usr/bin/podman rm --force gitlab-runner-frontend
+ExecStart=/usr/bin/podman run \
+  --rm \
+  --name gitlab-runner-frontend \
+  --network host \
+  --image-volume=ignore \
+  --security-opt label=disable \
+  --stop-signal SIGQUIT \
+  --volume /home/gitlab-runner-frontend/gitlab-runner/config:/etc/gitlab-runner:rw \
+  --volume /home/gitlab-runner-frontend/gitlab-runner/cache:/cache:rw \
+  --volume /run/user/1001/podman/podman.sock:/run/podman/podman.sock:rw \
+  --env DOCKER_HOST=unix:///run/podman/podman.sock \
+  docker.io/gitlab/gitlab-runner:v19.5.3 \
+  run \
+  --user=gitlab-runner \
+  --working-directory=/home/gitlab-runner
+ExecStop=-/usr/bin/podman stop --time 30 gitlab-runner-frontend
+ExecStopPost=-/usr/bin/podman rm --force gitlab-runner-frontend
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=45
+Delegate=yes
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+as_runner podman pull docker.io/gitlab/gitlab-runner:v19.5.3
+put_file "$RUNNER_USER.service" "$RUNNER_HOME/.config/systemd/user/$RUNNER_USER.service"
+as_runner systemctl --user daemon-reload
+as_runner systemctl --user enable --now "$RUNNER_USER.service"
+as_runner systemctl --user is-active "$RUNNER_USER.service"
+```
+
+```text
+active
+```
+
+### 7. 註冊 runner
+
+{/* lab: hook=create-runner name=frontend-podman tags=podman */}
+
+{/* lab: stdin=@secret:runner-token */}
+```sh
+read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+```
+
+```sh
+export REGISTER_NON_INTERACTIVE=true
+
+(cd / && sudo --preserve-env=CI_SERVER_URL,CI_SERVER_TOKEN,REGISTER_NON_INTERACTIVE \
+  runuser --preserve-environment --user "$RUNNER_USER" -- env \
+  HOME="$RUNNER_HOME" \
+  XDG_RUNTIME_DIR="/run/user/$RUNNER_UID" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$RUNNER_UID/bus" \
+  podman exec \
+  --env CI_SERVER_URL \
+  --env CI_SERVER_TOKEN \
+  --env REGISTER_NON_INTERACTIVE \
+  "$RUNNER_USER" \
+  gitlab-runner register --name frontend-podman --template-config /etc/gitlab-runner/registration-template.toml)
+
+unset CI_SERVER_TOKEN
+```
+
+## 確認結果
+
+確認 runner 以 HTTPS 連到 GitLab，而且 `config.toml` 寫入了 CA 的路徑。`…` 代表省略的文字:
+
+{/* lab: id=P11-runner */}
+```sh
+as_runner podman exec "$RUNNER_USER" gitlab-runner verify
+as_runner grep -c '^  tls-ca-file = "/etc/gitlab-runner/certs/' "$RUNNER_HOME/gitlab-runner/config/config.toml"
+```
+
+```text
+Verifying runner... is valid …
+1
+```
+
+使用 container registry 時，確認 runner 帳號的 Podman 從 `certs.d` 讀取 registry 的 CA。下列指令以 debug 記錄拉取一個不存在的映像檔，拉取本身會失敗，只檢查記錄中的 CA 路徑:
+
+{/* lab: id=P11-registry */}
+```sh
+as_runner podman --log-level=debug pull "$REGISTRY_HOST/certs-check/none:none" 2>&1 | grep -q -F " crt: /etc/containers/certs.d/$REGISTRY_HOST/ca.crt" && echo "registry CA found"
+```
+
+```text
+registry CA found
+```
+
+job 容器不使用主機的信任清單。下列檢查把 CA 掛載到暫時的容器，確認 job 網路可以解析並以 HTTPS 連到 GitLab。`--no-hosts` 與 `--dns` 讓這個容器與 job 容器一樣，不讀主機的 `/etc/hosts`，並使用範本的 `dns`。`JOB_DNS` 是空字串時，`--dns` 不會出現在指令中。CA 檔只有 runner 帳號能讀，所以容器以 `--user 0` 執行: rootless 容器中的 root 就是 runner 帳號。輸出 `curl exit code: 0` 代表通過:
+
+{/* lab: id=P11-network */}
+```sh
+as_runner podman network create runner-network-check
+as_runner podman run --rm --network runner-network-check --user 0 \
+  --no-hosts \
+  ${JOB_DNS:+--dns="$JOB_DNS"} \
+  --volume "$RUNNER_HOME/gitlab-runner/config/certs/$GITLAB_HOST.crt:/tmp/gitlab-ca.crt:ro" \
+  docker.io/curlimages/curl:8.12.1 \
+  --cacert /tmp/gitlab-ca.crt --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  --output /dev/null "$CI_SERVER_URL/users/sign_in"
+echo "curl exit code: $?"
+as_runner podman network rm --force runner-network-check
+```
+
+```text
+curl exit code: 0
+```
+
+最後推送一個 pipeline。job 的 helper 以 HTTPS clone 專案，runner 透過 `CI_SERVER_TLS_CA_FILE` 把 CA 交給它，所以 job 成功代表 job 也信任 CA ([Git cloning](https://docs.gitlab.com/runner/configuration/tls-self-signed/#git-cloning))。job 的 script 另外印出這個檔案的第一行:
+
+{/* lab: file=/home/lab/.gitlab-ci.yml */}
+```yaml title=".gitlab-ci.yml"
+https-clone:
+  tags:
+    - podman
+  image: docker.io/library/node:22.22.0-bookworm
+  script:
+    - head -n 1 "$CI_SERVER_TLS_CA_FILE"
+```
+
+{/* lab: hook=pipeline ci=/home/lab/.gitlab-ci.yml trace="-----BEGIN CERTIFICATE-----" id=P11 */}
+
+job 的 log 中有 `-----BEGIN CERTIFICATE-----`。job 的 script 需要以 HTTPS 連到 GitLab 時，例如呼叫 API，使用 `CI_SERVER_TLS_CA_FILE` 指向的檔案，請參考 [Trusting the certificate for user scripts](https://docs.gitlab.com/runner/configuration/tls-self-signed/#trusting-the-certificate-for-user-scripts)。
+
+## 更換 CA
+
+CA 或中繼憑證更換時，依序更新三處:
+
+1. 主機的信任清單: 重做第 2 步。
+2. manager: 以 `put_file` 重寫 `config/certs` 中的檔案，再重新啟動服務 (`as_runner systemctl --user restart "$RUNNER_USER.service"`)。官方文件要求更新憑證後重新啟動 runner。
+3. registry: 有設定 `certs.d` 時，重寫其中的 `ca.crt`。
+
+job 每次執行時都從 runner 取得 CA，所以不必另外更新。
+
+## 下一步
+
+- 日常操作與移除見 [操作 rootless Podman runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/)。移除時另外刪除第 2 步加入的兩個 CA 檔案 (信任清單與 `certs.d`)，再更新信任清單。

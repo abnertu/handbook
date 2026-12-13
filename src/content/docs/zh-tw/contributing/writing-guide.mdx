@@ -189,6 +189,7 @@ lab:
 | `parse=expr`，`parse=attrs`，`parse=let` | 不是檔案的 `nix` 區塊以哪一種包裝交給 `nix-instantiate --parse` |
 | `stdin=@secret:<名稱>` | 互動輸入的內容，例如 `read -rs` 讀取的 token，來自 VM 內的值檔案，不經過主機 |
 | `replace="<頁面的值> <VM 中的值> ..."` | 區塊中的讀者自訂值，例如 GitLab 的網址。值成對列出，每個值都不含空格。lab 工具執行前在區塊與它的預期輸出中把每對的前者換成後者。只用於指令與 `file=` 區塊，`show=` 區塊不能含讀者自訂值 |
+| `distro=debian`，`distro=arch` | 只在這個發行版的 VM 執行。在其他發行版的 VM 中略過，原因記為 `other-distro` |
 | `skip=<原因>` | 不執行。原因只能是 `other-distro`，`external-service`，`destructive` 或 `alternative` |
 | `hook=<名稱>` | 獨立一行，不接區塊。lab 工具執行一個動作，例如以 API 完成網頁介面的步驟，重新開機或等待 pipeline |
 | `counterexample` | 獨立一行，放在含連結的段落之前。下一段連到的外部設定檔是反例，不必符合本站規則 |
@@ -202,7 +203,7 @@ lab:
 - 以 `file=` 寫入的檔案必須在頁面結束前被讀過，或帶有 `check=`。
 - 標 `nix` 的區塊必須能解析: 檔案用 `check=nix-parse`，片段用 `parse=`。不是 Nix 語法的結構示意標成 `text`，例如 `packages.<system>.<name>`。
 - 略過的區塊不得超過該頁指令區塊的 30%。超過時這一頁改列為未實機執行。
-- `<Steps>`，`<Tabs>` 與清單內的區塊與頂層的區塊同樣處理。分頁中不屬於 VM 發行版的區塊標 `skip=other-distro`。
+- `<Steps>`，`<Tabs>` 與清單內的區塊與頂層的區塊同樣處理。分頁中屬於 lab 有 VM 的發行版 (Debian 與 Arch Linux) 的區塊標 `distro=`，屬於其他發行版的區塊標 `skip=other-distro`。
 - 指令中的讀者自訂值集中在一個變數區塊，放在第一個使用它們的步驟之前，並以 `replace=` 標出 VM 中使用的值。`file=` 區塊不能引用變數，其中的讀者自訂值直接以 `replace=` 標出。
 
 ## Frontmatter

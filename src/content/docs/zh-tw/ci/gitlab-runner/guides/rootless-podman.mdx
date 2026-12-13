@@ -44,6 +44,7 @@ Docker executor 預設把 job 交給 root 擁有的 Docker daemon，逃脫容器
 - rootless Podman 只在 cgroup v2 搭配 systemd cgroup manager 時套用 `cpus` 與 `memory` 限制。在 cgroup v1 主機上，job 不受資源限制。
 - aardvark-dns 1.10.0 以下會造成偶發的 DNS 失敗。
 - service 需要網路別名時，官方文件要求安裝 `podman-plugins` 套件。
+- GitLab 的憑證由私有 CA 簽發時，改用 [以 rootless Podman 部署連到私有 CA GitLab 的 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/)。它包含本指南的全部設定步驟，另外讓主機，manager 容器與 job 信任 CA。
 
 版本需求與限制請參考 [Use Podman to run Docker commands](https://docs.gitlab.com/runner/executors/docker/#use-podman-to-run-docker-commands)。
 
