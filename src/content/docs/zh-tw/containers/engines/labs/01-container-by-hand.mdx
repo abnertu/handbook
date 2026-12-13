@@ -1,0 +1,220 @@
+---
+title: "練習 1: 徒手做一個容器"
+description: 不用容器引擎，只用 unshare，pivot_root 與 cgroup v2 的檔案，把 Alpine 的根檔案系統變成一個隔離的行程，再看它被記憶體上限結束。
+sidebar:
+  label: "1. 徒手做一個容器"
+  order: 1
+lab:
+  env: containers
+  versions: [kernel, util-linux, podman]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Linux 6.12.121，util-linux 2.41.5，Podman 5.4.2，2026-12-14
+:::
+
+容器引擎做的事，kernel 都以系統呼叫與檔案提供: namespaces 由 `unshare` 建立，根目錄由 `pivot_root` 切換，資源上限寫在 cgroup 的檔案裡。這個練習不用 Docker 也不用 Podman，只用這三樣東西做出一個 "容器"，所以每一個隔離都是你親手加上的。
+
+## 目標
+
+完成後你能:
+
+- 讓一個行程有自己的 PID，mount，UTS，IPC 與 network namespace。
+- 用 `pivot_root` 把映像檔的根檔案系統換成行程的 `/`。
+- 用 cgroup v2 的 `memory.max` 限制行程的記憶體，並看 kernel 結束超過上限的行程。
+- 從主機找到這個 "容器" 的行程，看出它只是一個普通的行程。
+
+## 先決條件
+
+- 一台可以拋棄的 Linux VM，使用 cgroup v2，有 `sudo` 權限，裝有 util-linux 與 Podman。lab 使用 Debian 13。
+- 讀過 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)。
+
+## 步驟
+
+<Steps>
+  1. 取得一個根檔案系統。Podman 在這裡只用來下載 Alpine 映像檔並匯出它的檔案，之後的步驟不再使用它:
+
+     ```sh
+     mkdir -p ~/byhand/rootfs
+     cd ~/byhand
+     CID=$(podman create docker.io/library/alpine:3.25)
+     podman export "$CID" | tar -x -C rootfs
+     podman rm "$CID" >/dev/null
+     cat rootfs/etc/alpine-release
+     find rootfs/dev -mindepth 1 | wc -l
+     ```
+
+     ```text
+     3.25.0
+     0
+     ```
+
+     `rootfs` 是一個普通的目錄。`rootfs/dev` 是空的。`/dev/null` 這類裝置檔由 runtime 在啟動容器時提供，不在映像檔裡 ([Default Devices](https://github.com/opencontainers/runtime-spec/blob/36852b0d072a4b5da675300a9e73bc4b0853f5c6/config-linux.md#default-devices))。
+
+  2. 建立一個 cgroup，記憶體上限 20 MiB，不允許使用 swap:
+
+     ```sh
+     grep -o -w memory /sys/fs/cgroup/cgroup.subtree_control
+     sudo mkdir /sys/fs/cgroup/byhand
+     echo 20M | sudo tee /sys/fs/cgroup/byhand/memory.max >/dev/null
+     echo 0 | sudo tee /sys/fs/cgroup/byhand/memory.swap.max >/dev/null
+     cat /sys/fs/cgroup/byhand/memory.max
+     ```
+
+     ```text
+     memory
+     20971520
+     ```
+
+     cgroup v2 的每個 cgroup 都是 `/sys/fs/cgroup` 下的一個目錄。上層的 `cgroup.subtree_control` 列出子 cgroup 可以使用的控制器。第一行指令確認其中有 `memory`，所以 `byhand` 有 `memory.max`。kernel 把 `20M` 換算成位元組 ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files))。
+
+  3. 寫主機端的啟動腳本。它把自己移進 `byhand` cgroup，再以 `unshare` 建立新的 namespaces 並執行下一步的腳本。子行程會繼承 cgroup 與 namespaces:
+
+     {/* lab: file=start.sh mode=755 */}
+
+     ```sh title="start.sh"
+     #!/bin/sh
+     set -eu
+     echo $$ >/sys/fs/cgroup/byhand/cgroup.procs
+     exec unshare --pid --fork --mount --uts --ipc --net ./enter.sh "$PWD/rootfs" "$@"
+     ```
+
+     `--fork` 讓 `unshare` 先 fork 再執行指令，所以 `enter.sh` 是新的 PID namespace 的第一個行程，也就是 PID 1。沒有 `--fork` 時，`unshare` 自己不會進入新的 PID namespace，只有它的子行程會 ([`unshare(1)`](https://man7.org/linux/man-pages/man1/unshare.1.html))。
+
+  4. 寫容器內的腳本。它在新的 namespaces 中執行，設定 hostname，把 `rootfs` 換成根目錄，最後執行指定的指令:
+
+     {/* lab: file=enter.sh mode=755 */}
+
+     ```sh title="enter.sh"
+     #!/bin/sh
+     set -eu
+     ROOT=$1
+     shift
+     hostname byhand
+     mount --bind "$ROOT" "$ROOT"
+     cd "$ROOT"
+     mount -t proc proc proc
+     mkdir -p oldroot
+     pivot_root . oldroot
+     cd /
+     umount -l /oldroot
+     rmdir /oldroot
+     exec "$@"
+     ```
+
+     `pivot_root` 要求新的根目錄是一個掛載點，所以先把 `rootfs` bind mount 到它自己 ([`pivot_root(2)`](https://man7.org/linux/man-pages/man2/pivot_root.2.html))。`/proc` 在切換前以主機的 `mount` 掛載。新的 `/proc` 屬於新的 PID namespace，所以容器內的 `ps` 只看到自己的行程。最後卸載舊的根目錄，容器內就沒有路徑能回到主機的檔案。`unshare --mount` 預設把新 mount namespace 的掛載設為 private，這些掛載不會傳回主機。
+
+  5. 啟動容器，執行幾個指令看它看到的世界:
+
+     ```sh
+     sudo ./start.sh /bin/sh -c 'hostname; id; ps; ip link; cat /proc/self/cgroup'
+     ```
+
+     ```text
+     byhand
+     uid=0(root) gid=0(root) groups=0(root)
+     PID USER TIME COMMAND
+     1 root 0:00 /bin/sh -c hostname; id; ps; ip link; cat /proc/self/cgroup
+     1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN qlen 1000
+     0::/byhand
+     ```
+
+     hostname 是 `byhand`，shell 是 PID 1，網路只有一個沒有啟用的 `lo`，行程在 `byhand` cgroup。`uid=0` 是主機上真正的 root: 這個容器沒有 user namespace，容器內的 root 能做的事，就是主機的 root 經過這些 namespaces 限制之後還能做的事。
+
+  6. 在背景啟動一個長時間執行的容器，從主機觀察它:
+
+     ```sh
+     sudo ./start.sh /bin/sleep 600 >/dev/null 2>&1 &
+     sleep 2
+     PID=$(pgrep -x -f '/bin/sleep 600')
+     ps -o pid,user,args -p "$PID"
+     sudo lsns -p "$PID"
+     cat /proc/"$PID"/cgroup
+     ```
+
+     ```text
+     PID USER COMMAND
+     … root /bin/sleep 600
+     NS TYPE NPROCS PID USER COMMAND
+     … time … 1 root /sbin/init
+     … cgroup … 1 root /sbin/init
+     … user … 1 root /sbin/init
+     … mnt 2 … root unshare --pid --fork --mount --uts --ipc --net ./enter.sh /home/lab/byhand/rootfs /bin/sleep 600
+     … uts 2 … root unshare --pid --fork --mount --uts --ipc --net ./enter.sh /home/lab/byhand/rootfs /bin/sleep 600
+     … ipc 2 … root unshare --pid --fork --mount --uts --ipc --net ./enter.sh /home/lab/byhand/rootfs /bin/sleep 600
+     … pid 1 … root └─/bin/sleep 600
+     … net 2 … root unshare --pid --fork --mount --uts --ipc --net ./enter.sh /home/lab/byhand/rootfs /bin/sleep 600
+     0::/byhand
+     ```
+
+     `…` 是每次執行都不同的 namespace 編號，行程數與 PID。主機上的 `ps` 看到一個普通的 `sleep` 行程，PID 是主機的編號。`lsns` 列出它所在的每一個 namespace，以及其中 PID 最小的行程。`pid` namespace 只有 `sleep`，`mnt`，`uts`，`ipc` 與 `net` 還多了它的父行程 `unshare`: `unshare` 自己先進入這些 namespaces 再 fork，PID namespace 則只對 fork 出來的子行程生效。`time`，`cgroup` 與 `user` 的代表行程是主機的 `/sbin/init`，因為 `start.sh` 沒有建立這三種 namespace。
+
+  7. 送 `SIGTERM` 給它，再確認它還在:
+
+     ```sh
+     sudo kill "$PID"
+     sleep 1
+     ps -o pid,args -p "$PID"
+     ```
+
+     ```text
+     PID COMMAND
+     … /bin/sleep 600
+     ```
+
+     `sleep` 沒有處理 `SIGTERM` 的 handler。kernel 不把沒有 handler 的信號送給 PID namespace 的 init 行程，只有從上層 namespace 送出的 `SIGKILL` 與 `SIGSTOP` 例外 ([`pid_namespaces(7)`](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html))。`docker stop` 先送出 `SIGTERM`，等待一段時間後才送出 `SIGKILL` ([docker container stop](https://docs.docker.com/reference/cli/docker/container/stop/))，所以容器的主行程不處理 `SIGTERM` 時，要等到逾時才停得下來，原因就在這裡。改送 `SIGKILL`:
+
+     ```sh
+     sudo kill -KILL "$PID"
+     sleep 1
+     pgrep -x -f '/bin/sleep 600' || echo stopped
+     ```
+
+     ```text
+     stopped
+     ```
+
+  8. 在容器中執行一個不斷加倍字串的 `awk`，讓它超過 20 MiB:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     sudo ./start.sh awk 'BEGIN { s = "x"; while (1) s = s s }'
+     ```
+
+     shell 印出 `Killed`，結束碼是 137，也就是 128 加上 `SIGKILL` 的編號 9。
+</Steps>
+
+## 確認結果
+
+`memory.events` 記錄 cgroup 的記憶體事件。`oom_kill` 是 OOM killer 在這個 cgroup 中結束的行程數:
+
+```sh
+grep -E '^(max|oom_kill) ' /sys/fs/cgroup/byhand/memory.events
+sudo dmesg | grep -o 'Memory cgroup out of memory: Killed process [0-9]* (awk)'
+```
+
+```text
+oom_kill 1
+Memory cgroup out of memory: Killed process … (awk)
+```
+
+`max` 是用量碰到 `memory.max` 的次數。kernel 先嘗試回收記憶體，回收不夠時才在這個 cgroup 中挑一個行程結束，主機的其他行程不受影響 ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files))。
+
+## 清理
+
+```sh
+sudo rmdir /sys/fs/cgroup/byhand
+cd ~
+rm -rf ~/byhand
+```
+
+cgroup 中還有行程時 `rmdir` 會失敗。上面的容器都已經結束，所以可以直接刪除。
+
+## 延伸挑戰
+
+- 在 `start.sh` 的 `unshare` 加上 `--user --map-root-user`，不用 `sudo` 執行。找出哪一步失敗，並說明原因。
+- 在 `byhand` cgroup 設定 `pids.max`，在容器中啟動多個背景的 `sleep`，看第幾個失敗，錯誤訊息是什麼。
+- 用 `ip link add` 建立一對 veth，把一端移進容器的 network namespace，讓容器能 `ping` 主機。

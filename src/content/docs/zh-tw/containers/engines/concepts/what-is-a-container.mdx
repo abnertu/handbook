@@ -1,0 +1,171 @@
+---
+title: 容器是什麼
+description: 容器是主機 kernel 上一個受限制的行程。namespaces 決定它看得到什麼，cgroups 決定它能用多少資源，capabilities 與 seccomp 決定它能做什麼。
+sidebar:
+  order: 1
+---
+
+在 Debian 13 的 VM 上以 Podman 啟動 `alpine:3.25`，容器內與主機上的 `uname -r` 都是 `6.12.121+deb13-cloud-amd64`。容器沒有自己的 kernel: 它是主機 kernel 上的一個行程，kernel 對這個行程加上下列限制。
+
+| 機制 | 限制什麼 |
+| --- | --- |
+| namespaces | 行程看得到哪些 PID，掛載，網路介面，hostname 與使用者 ID |
+| cgroups | 行程能用多少記憶體，CPU，I/O 與行程數 |
+| capabilities | 行程的 root 權限中，哪些部分有效 |
+| seccomp | 行程能呼叫哪些系統呼叫 |
+| AppArmor | 行程能存取哪些檔案與資源，由 profile 決定 |
+
+AppArmor 是一種 Linux Security Module (LSM)，使用哪一種 LSM 依發行版與引擎而不同。在本手冊的 Debian 13 VM 上，Docker 的容器套用 `docker-default` AppArmor profile ([AppArmor security profiles for Docker](https://docs.docker.com/engine/security/apparmor/))，rootless Podman 的容器是 `unconfined`。本頁說明前四種。容器引擎的工作是在啟動行程時設定好這些限制，再準備它的根檔案系統。[練習 1](/handbook/zh-tw/containers/engines/labs/01-container-by-hand/) 不用引擎，親手完成前兩種。
+
+## 同一個行程的兩種視角
+
+以 Podman 啟動一個名為 `obs` 的容器，先從容器內列出行程:
+
+```sh
+podman run -d --name obs docker.io/library/alpine:3.25 sleep 600
+podman exec obs ps
+```
+
+```text
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 600
+    3 root      0:00 ps
+```
+
+再從主機找同一個行程:
+
+```sh
+PID=$(podman inspect --format '{{.State.Pid}}' obs)
+ps -o pid,user,comm -p "$PID"
+```
+
+```text
+    PID USER     COMMAND
+   1035 lab      sleep
+```
+
+容器內的 `sleep` 是 PID 1，使用者是 `root`。主機看到的是 PID 1035，使用者是啟動 Podman 的 `lab`。兩邊都對: PID 與使用者 ID 都是相對於某個 namespace 的編號，同一個行程在不同的 namespace 中有不同的編號。
+
+## namespaces: 行程看得到什麼
+
+Linux 有八種 namespace，每一種隔離一類全域資源 ([`namespaces(7)`](https://man7.org/linux/man-pages/man7/namespaces.7.html)):
+
+| 類型 | 隔離的資源 |
+| --- | --- |
+| `mnt` | 掛載點，也就是檔案系統的樣子 |
+| `pid` | 行程 ID |
+| `net` | 網路介面，路由，防火牆規則與 port |
+| `uts` | hostname 與 NIS domain name |
+| `ipc` | System V IPC 與 POSIX message queue |
+| `user` | 使用者與群組 ID |
+| `cgroup` | 行程看到的 cgroup 根目錄 |
+| `time` | 開機時間與 monotonic 時鐘 |
+
+`lsns -p "$PID"` 列出一個行程所在的每一個 namespace。`NPROCS` 是其中的行程數，`PID` 與 `COMMAND` 是其中 PID 最小的行程。Podman 以 `lab` 帳號 (rootless) 啟動的容器如下，節錄時省略了 `time` 一行:
+
+```text
+        NS TYPE   NPROCS   PID USER COMMAND
+4026532279 user        4   997 lab  podman
+4026532282 net         1  1035 lab  sleep 600
+4026532344 mnt         1  1035 lab  sleep 600
+4026532345 uts         1  1035 lab  sleep 600
+4026532346 ipc         1  1035 lab  sleep 600
+4026532347 pid         1  1035 lab  sleep 600
+4026532348 cgroup      1  1035 lab  sleep 600
+```
+
+Docker 以 root 啟動的同一個容器:
+
+```text
+        NS TYPE   NPROCS   PID USER COMMAND
+4026531834 time      153     1 root /sbin/init
+4026531837 user      152     1 root /sbin/init
+4026532284 mnt         1  1227 root sleep 600
+4026532285 uts         1  1227 root sleep 600
+4026532286 ipc         1  1227 root sleep 600
+4026532287 pid         1  1227 root sleep 600
+4026532288 net         1  1227 root sleep 600
+4026532345 cgroup      1  1227 root sleep 600
+```
+
+兩個引擎都為容器建立 `mnt`，`uts`，`ipc`，`pid`，`net` 與 `cgroup` 六個 namespace，`time` 都留在主機的 namespace。差別在 `user`: Docker 的容器的 `user` 一行的代表行程是主機的 `/sbin/init`，也就是主機的 user namespace。Podman 的容器在一個屬於 `lab` 的 user namespace，這一行的代表行程是 `lab` 的 pause 行程 `podman` (PID 997)。
+
+`/proc/<pid>/uid_map` 的每一行是 "namespace 內的起始 ID，namespace 外的起始 ID，範圍長度" ([`user_namespaces(7)`](https://man7.org/linux/man-pages/man7/user_namespaces.7.html))。Docker 的容器是一整段不轉換的對應，容器內的 UID 0 就是主機的 root:
+
+```text
+         0          0 4294967295
+```
+
+Podman rootless 的容器把 UID 0 對應到 `lab` (1000)，UID 1 起的 65536 個 ID 對應到主機上 100000 起的 subordinate ID:
+
+```text
+         0       1000          1
+         1     100000      65536
+```
+
+所以 Docker 容器內的 root 逃出容器時是主機的 root，Podman rootless 容器內的 root 逃出時只是 `lab`。
+
+## cgroups: 行程能用多少
+
+cgroup v2 把行程組成一棵樹，樹的每個節點是 `/sys/fs/cgroup` 下的一個目錄，目錄中的檔案是這組行程的資源上限與統計。行程所在的 cgroup 記錄在 `/proc/<pid>/cgroup`，cgroup v2 的格式是 `0::<路徑>` ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#processes))。
+
+兩個引擎都以 `--memory 64m` 啟動容器時，容器的 cgroup 位置不同:
+
+| 引擎 | `/proc/<pid>/cgroup` |
+| --- | --- |
+| Podman (rootless) | `0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-<容器 ID>.scope/container` |
+| Docker | `0::/system.slice/docker-<容器 ID>.scope` |
+
+兩者都是 systemd 的 scope unit，`memory.max` 都是 `67108864` (64 MiB)。rootless Podman 的容器在 `lab` 的 `user@1000.service` 之下，systemd 把這個子樹委派給 `lab`，`lab` 的行程才能在其中建立 cgroup ([Control Group APIs and Delegation](https://systemd.io/CGROUP_DELEGATION/))。Docker 的容器在系統的 `system.slice`，由以 root 執行的 Docker 建立。
+
+用量碰到 `memory.max` 且無法回收時，kernel 在這個 cgroup 中執行 OOM killer，結束其中的行程，cgroup 外的行程不受影響 ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files))。容器 "被 OOM kill" 指的就是這件事，它不是整台主機的記憶體用完。
+
+## capabilities: root 被拆開的權限
+
+kernel 把 root 的權限拆成一組 capability，系統呼叫只檢查它需要的那一個。例如 `chown(2)` 需要 `CAP_CHOWN`，`mount(2)` 與 `sethostname(2)` 需要 `CAP_SYS_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))。容器引擎只保留一部分 capability 給容器內的 root。以 `capsh --decode` 解讀 `/proc/<pid>/status` 的 `CapEff`:
+
+| 引擎 | 容器內的 root 有的 capability |
+| --- | --- |
+| Docker 26.1 | `chown`，`dac_override`，`fowner`，`fsetid`，`kill`，`setgid`，`setuid`，`setpcap`，`net_bind_service`，`net_raw`，`sys_chroot`，`mknod`，`audit_write`，`setfcap` |
+| Podman 5.4 | 與 Docker 相同，但沒有 `net_raw`，`mknod` 與 `audit_write` |
+
+Docker 的清單見 [Runtime privilege and Linux capabilities](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities)。Podman 的預設值是 `containers.conf` 的 `default_capabilities`。兩者都沒有 `CAP_SYS_ADMIN`，所以容器內的 root 不能掛載檔案系統，也不能改 hostname:
+
+```sh
+podman run --rm docker.io/library/alpine:3.25 mount -t tmpfs none /mnt
+podman run --rm docker.io/library/alpine:3.25 hostname changed
+```
+
+```text
+mount: permission denied (are you root?)
+hostname: sethostname: Operation not permitted
+```
+
+`--cap-drop ALL` 再拿掉剩下的 capability。這時容器內的 root 連 `chown` 都不能執行:
+
+```sh
+sudo docker run --rm --cap-drop ALL docker.io/library/alpine:3.25 chown 1 /tmp
+```
+
+```text
+chown: /tmp: Operation not permitted
+```
+
+## seccomp: 行程能呼叫哪些系統呼叫
+
+capability 檢查的是權限，seccomp 直接過濾系統呼叫: 行程載入一個 BPF 過濾器，kernel 在每次系統呼叫前依它決定允許或拒絕 ([`seccomp(2)`](https://man7.org/linux/man-pages/man2/seccomp.2.html))。`/proc/<pid>/status` 的 `Seccomp` 欄位是 `0` (沒有)，`1` (strict) 或 `2` (過濾器) ([`proc_pid_status(5)`](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html))。兩個引擎的容器預設都是 `2`。Docker 的預設 profile 停用 300 多個系統呼叫中的約 44 個 ([Seccomp security profiles for Docker](https://docs.docker.com/engine/security/seccomp/))。以 `--security-opt seccomp=unconfined` 啟動時，欄位變成 `0`:
+
+```sh
+sudo docker run --rm --security-opt seccomp=unconfined \
+  docker.io/library/alpine:3.25 grep Seccomp: /proc/self/status
+```
+
+```text
+Seccomp:	0
+```
+
+## 共享 kernel 的代價
+
+這些限制都由主機的 kernel 執行，所以容器的隔離不會比這個 kernel 更強。容器內的行程直接對主機的 kernel 發出系統呼叫，kernel 的漏洞因此能從容器內觸發，而 Docker 容器內的 root 逃出後就是主機的 root。容器也不能選擇 kernel: 容器內看到的是主機的 `6.12.121+deb13-cloud-amd64`，需要其他 kernel 版本，kernel module 或其他作業系統的工作，不能放進容器。
+
+換來的是速度與密度。容器的行程直接由主機 kernel 排程，不經過虛擬硬體，啟動只是建立 namespace 與 cgroup 再執行一個程式。要執行不信任的程式碼，或需要不同的 kernel 時，改用 VM，並把容器放在 VM 裡面。
