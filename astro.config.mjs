@@ -30,6 +30,7 @@ export default defineConfig({
 					items: [
 						{
 							label: 'GitLab Runner 與 Executor',
+							collapsed: true,
 							items: [
 								{ slug: 'ci/gitlab-runner' },
 								{ label: '概念', items: [{ autogenerate: { directory: 'ci/gitlab-runner/concepts' } }] },
