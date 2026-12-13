@@ -49,6 +49,7 @@
 - A tag pipeline uses the CI config of the tagged commit. Merge a CI change to the default branch before you tag.
 - After you change these rules, audit the repo against them.
 - Validate changes locally. Then verify the required CI on the pushed commit.
+- Set a time limit for each job, such as `timeout-minutes` or `timeout`.
 - Report each uncovered contract and each unavailable check.
 - Name CI files in kebab-case by purpose, such as `deploy-production.yml`.
 - Keep reserved host filenames, including `.gitlab-ci.yml`.
