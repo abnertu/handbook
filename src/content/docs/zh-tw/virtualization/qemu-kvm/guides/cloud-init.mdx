@@ -1,0 +1,226 @@
+---
+title: 用 cloud-init 設定 VM
+description: 以 NoCloud seed 在第一次開機時建立帳號，安裝套件，寫入檔案與執行指令。修改設定後以新的 instance-id 重新套用，並在 VM 登不進去時從 serial console 找出原因。
+sidebar:
+  order: 2
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+:::
+
+cloud-init 在第一次開機時讀取資料來源，依其中的 user-data 設定 guest。[開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) 的 user-data 只放了一把 SSH 公鑰。本頁加上帳號，套件，檔案與指令。代價是多數設定只在一個 instance 的第一次開機套用，之後改了 user-data 要換 instance-id 或換一個新的 overlay。user-data 有錯時 VM 照樣開機，登不進去時，錯誤只看得到 serial console 上的訊息。
+
+## 先決條件
+
+- 完成 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)，或至少有它的主機與指令。
+- guest 安裝套件時需要連上 Debian 的套件庫。
+
+## 準備磁碟與金鑰
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+mkdir -p ~/vm/ci/seed && cd ~/vm/ci
+qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+ssh-keygen -q -t ed25519 -N '' -C ci -f vm_key
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+## 撰寫 user-data
+
+user-data 有好幾種格式，由第一行的標頭區分 ([User-data formats](https://docs.cloud-init.io/en/latest/explanation/format.html))。`#cloud-config` 開頭的是 cloud-config，以 YAML 描述 guest 該有的狀態。把下面的內容存成 `user-data.in`。`PUBKEY` 是公鑰的位置，下一步再換成實際的公鑰:
+
+{/* lab: file=user-data.in */}
+
+```yaml title="user-data.in"
+#cloud-config
+users:
+  - default
+  - name: alice
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - PUBKEY
+ssh_authorized_keys:
+  - PUBKEY
+packages:
+  - tree
+write_files:
+  - path: /etc/motd
+    content: |
+      This VM is configured by cloud-init.
+runcmd:
+  - echo "runcmd ran on $(hostname)" >/var/tmp/runcmd.txt
+```
+
+| 鍵 | 作用 |
+| --- | --- |
+| `users` | 要建立的帳號。`default` 是發行版的預設帳號，Debian 是 `debian`。列出 `users` 卻沒有 `default` 時，cloud-init 不建立預設帳號 ([Users and Groups](https://docs.cloud-init.io/en/latest/reference/modules.html#users-and-groups)) |
+| `sudo` | 寫進 sudoers 的規則，這裡讓 `alice` 不需要密碼就能使用 `sudo`。cloud-init 不檢查規則的語法 ([Users and Groups](https://docs.cloud-init.io/en/latest/reference/modules.html#users-and-groups)) |
+| 最上層的 `ssh_authorized_keys` | 預設帳號的公鑰 ([SSH](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh)) |
+| `packages` | 要安裝的套件。安裝前 cloud-init 先更新套件索引 ([Package Update Upgrade Install](https://docs.cloud-init.io/en/latest/reference/modules.html#package-update-upgrade-install)) |
+| `write_files` | 要寫入的檔案，不存在的上層目錄會一起建立 ([Write Files](https://docs.cloud-init.io/en/latest/reference/modules.html#write-files)) |
+| `runcmd` | 開機最後階段執行的指令。字串交給 `sh` 執行，清單則直接執行，不經過 shell ([Runcmd](https://docs.cloud-init.io/en/latest/reference/modules.html#runcmd)) |
+
+產生 seed 的兩個檔案。`sed` 把 `PUBKEY` 換成公鑰:
+
+```sh
+printf 'instance-id: ci-1\nlocal-hostname: ci\n' >seed/meta-data
+sed "s|PUBKEY|$(cat vm_key.pub)|" user-data.in >seed/user-data
+```
+
+## 開機
+
+本頁要開機好幾次，所以把開機與登入寫成 shell 函式。函式只存在於目前的 shell:
+
+```sh
+vm_start() {
+  xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+  qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+    -drive if=virtio,file=disk.qcow2,format=qcow2 \
+    -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+    -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -display none -serial file:serial.log -daemonize -pidfile vm.pid
+  timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+}
+vm_ssh() {
+  ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts "$@"
+}
+vm_stop() {
+  vm_ssh debian@127.0.0.1 'sudo poweroff'
+  timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+}
+```
+
+`vm_start` 每次都重新產生 `seed.iso`，所以修改 `seed` 目錄後直接開機就好。指令的說明見 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)。
+
+{/* lab: hook=guest-apt-cache dir=vm/ci/seed */}
+
+```sh
+vm_start
+```
+
+## 確認設定
+
+SSH 可以登入時，cloud-init 可能還在安裝套件。`cloud-init status --wait` 等到 cloud-init 結束:
+
+```sh
+vm_ssh debian@127.0.0.1 'cloud-init status --wait >/dev/null; cloud-init status --long'
+```
+
+```text
+status: done
+extended_status: done
+detail: DataSourceNoCloud [seed=/dev/vdb]
+errors: []
+```
+
+`detail` 是 cloud-init 使用的資料來源，`/dev/vdb` 是 seed 的磁碟。cloud-init 執行完但有可以復原的錯誤時，`cloud-init status` 的結束碼是 2 ([CLI](https://docs.cloud-init.io/en/latest/reference/cli.html#status))。以 `alice` 登入，確認每一個鍵的結果:
+
+```sh
+vm_ssh alice@127.0.0.1 'id -un; sudo -n whoami; command -v tree; cat /etc/motd /var/tmp/runcmd.txt'
+```
+
+```text
+alice
+root
+/usr/bin/tree
+This VM is configured by cloud-init.
+runcmd ran on ci
+```
+
+cloud-init 也能依 schema 檢查它收到的 user-data:
+
+```sh
+vm_ssh debian@127.0.0.1 'sudo cloud-init schema --system'
+```
+
+```text
+1. user-data at /var/lib/cloud/instances/ci-1/cloud-config.txt:
+  Valid schema user-data
+```
+
+## 修改設定
+
+在 `tree` 之後加上 `jq`，以同一個 instance-id 重新開機:
+
+```sh
+vm_stop
+sed -i 's/^  - tree$/&\n  - jq/' seed/user-data
+vm_start
+vm_ssh debian@127.0.0.1 'cloud-init status --wait >/dev/null; command -v jq || echo "jq is not installed"'
+```
+
+```text
+jq is not installed
+```
+
+cloud-init 在磁碟上保留上次執行的快取。快取中的 instance-id 與資料來源的 `instance-id` 相同時，這次不是第一次開機 ([First boot determination](https://docs.cloud-init.io/en/latest/explanation/first_boot.html))。安裝套件，建立帳號與 `runcmd` 的模組每個 instance 只執行一次。instance-id 沒有改變，所以 cloud-init 略過它們:
+
+```sh
+vm_ssh debian@127.0.0.1 'sudo grep -o -m 1 "config-package.* already ran.*" /var/log/cloud-init.log'
+```
+
+```text
+config-package-update-upgrade-install already ran (freq=once-per-instance)
+```
+
+換一個 instance-id 再開機。cloud-init 把這次當成新的 instance，再執行一次這些模組，也產生新的 SSH 主機金鑰，所以先刪除這台 VM 的 `known_hosts`:
+
+```sh
+vm_stop
+printf 'instance-id: ci-2\nlocal-hostname: ci\n' >seed/meta-data
+rm known_hosts
+vm_start
+vm_ssh debian@127.0.0.1 'cloud-init status --wait >/dev/null; cloud-init query instance_id; command -v jq'
+```
+
+```text
+ci-2
+/usr/bin/jq
+```
+
+帳號已經存在時，cloud-init 只套用少數幾個鍵，例如 `sudo` 與 `ssh_authorized_keys` ([Users and Groups](https://docs.cloud-init.io/en/latest/reference/modules.html#users-and-groups))。要讓設定從頭套用一次，換一個新的 overlay 比換 instance-id 可靠。
+
+## 找出 user-data 的錯誤
+
+開機前先檢查 user-data，可以省下一次失敗的開機。下面把 `packages` 誤寫成 `package`，交給已經開機的 VM 中的 `cloud-init schema` 檢查:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sed 's/^packages:/package:/' seed/user-data | vm_ssh debian@127.0.0.1 'cat >typo.yaml; sudo cloud-init schema -c typo.yaml'
+```
+
+```text
+Error: Cloud config schema errors: package: Additional properties are not allowed ('package' was unexpected)
+```
+
+user-data 有錯誤時，VM 照樣開機，結果視錯誤而定。登不進去時，`serial.log` 是唯一的線索，因為 cloud-init 把警告印在 serial console。以 `grep -a 'cloud-init.*WARNING' serial.log` 找出它們:
+
+| user-data 的問題 | 結果 | `serial.log` 中的訊息 |
+| --- | --- | --- |
+| 沒有 seed | cloud-init 停用，sshd 沒有主機金鑰，SSH 逾時 | 沒有 `cloud-init` 的訊息。見 [練習 1](/handbook/zh-tw/virtualization/qemu-kvm/labs/01-first-vm/) |
+| 第一行不是 `#cloud-config` | user-data 被略過，沒有公鑰，`Permission denied (publickey)` | `Unhandled non-multipart (text/x-not-multipart) userdata` |
+| YAML 語法錯誤，例如縮排錯誤 | 整份 user-data 無效，沒有公鑰，`Permission denied (publickey)` | `Failed loading yaml blob` |
+| 不認得的鍵，例如 `package` | 可以登入，只有那個鍵沒有作用。`cloud-init status` 結束碼 2 | `cloud-config failed schema validation!` |
+
+## 關機與清理
+
+```sh
+vm_stop
+rm -rf ~/vm/ci
+```

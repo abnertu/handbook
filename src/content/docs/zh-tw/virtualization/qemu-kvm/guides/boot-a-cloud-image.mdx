@@ -18,7 +18,7 @@ Debian 的 cloud image 是裝好系統的磁碟映像檔，沒有可以登入的
 
 - 一台 x86_64 的 Linux 主機，CPU 有虛擬化擴充，你的帳號可以讀寫 `/dev/kvm`。見 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/)。
 - 指令 `qemu-system-x86_64`，`qemu-img`，`xorriso`，`ssh`，`ssh-keygen` 與 `curl`。
-- 約 2 GiB 可用記憶體與 1 GB 磁碟空間。
+- 可用記憶體至少 1 GiB。一台 `-m 1G` 的 VM 開機並安裝一個套件後，QEMU 行程約占 766 MiB ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#vm-與容器的隔離邊界))。
 
 ## 下載並核對映像檔
 
@@ -37,7 +37,7 @@ sha512sum --ignore-missing -c SHA512SUMS
 debian-13-genericcloud-amd64.qcow2: OK
 ```
 
-`latest` 目錄是 Debian 13 最新的一次建置。`SHA512SUMS` 列出目錄中每個檔案的雜湊，`--ignore-missing` 只核對已經下載的檔案。已經下載過映像檔時，第二行不再下載，但仍核對它與最新的 `SHA512SUMS` 相符。`genericcloud` 與 `generic` 映像檔相同，只是 kernel 的硬體驅動程式較少 ([Debian Official Cloud Images](https://cloud.debian.org/images/cloud/))。VM 用到的 virtio 驅動程式都在其中。
+`latest` 目錄是 Debian 13 最新的一次建置。`SHA512SUMS` 列出目錄中每個檔案的雜湊，`--ignore-missing` 只核對已經下載的檔案。已經下載過映像檔時，第二行不再下載，但仍核對它與最新的 `SHA512SUMS` 相符。Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。`genericcloud` 與 `generic` 映像檔相同，只是 kernel 的硬體驅動程式較少 ([Debian Official Cloud Images](https://cloud.debian.org/images/cloud/))。VM 用到的 virtio 驅動程式都在其中。
 
 ## 建立 overlay
 
@@ -55,7 +55,7 @@ backing file: ../images/debian-13-genericcloud-amd64.qcow2
 backing file format: qcow2
 ```
 
-`disk.qcow2` 是一個 overlay: guest 寫入的資料存在它裡面，讀取沒有寫過的區塊時，QEMU 從 backing file 讀取。原始映像檔因此不會改變，下一台 VM 仍從同一個狀態開始。相對路徑的 backing file 以 overlay 所在的目錄為準 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html))。`10G` 是 guest 看到的磁碟大小。第一次開機時，cloud-init 把根分割區擴大到磁碟的大小 ([Growpart](https://docs.cloud-init.io/en/latest/reference/modules.html#growpart))。
+`disk.qcow2` 是一個 overlay: guest 寫入的資料存在它裡面，讀取沒有寫過的區塊時，QEMU 從 backing file 讀取。原始映像檔因此不會改變，下一台 VM 仍從同一個狀態開始，見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。相對路徑的 backing file 以 overlay 所在的目錄為準 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html))。`10G` 是 guest 看到的磁碟大小。第一次開機時，cloud-init 把根分割區擴大到磁碟的大小 ([Growpart](https://docs.cloud-init.io/en/latest/reference/modules.html#growpart))。
 
 ## 建立 seed
 
@@ -83,7 +83,7 @@ ssh_authorized_keys:
 xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
 ```
 
-`-V` 設定檔案系統的標籤，`-J` 與 `-r` 加上 Joliet 與 Rock Ridge 延伸，保留 `meta-data` 這類檔名。
+`-V` 設定檔案系統的標籤，NoCloud 依標籤 `cidata` 找到 seed。`-J` 加上 Joliet 目錄樹。`-r` 啟用 Rock Ridge，並把所有檔案的擁有者設為 0，讓所有人可讀 ([xorrisofs](https://www.gnu.org/software/xorriso/man_1_xorrisofs.html))。
 
 ## 開機
 
@@ -110,7 +110,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 
 `-nic` 一次設定 guest 的網卡與主機端的網路後端 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。user-mode 網路中，guest 的位址預設是 `10.0.2.15`，主機是 `10.0.2.2`。
 
-要在終端機直接操作 serial console 時，把最後一行換成 `-nographic`。serial port 與 QEMU monitor 共用終端機，`Ctrl+a x` 結束 QEMU，`Ctrl+a h` 列出其他按鍵:
+要在終端機直接操作 serial console 時，把最後一行換成 `-nographic`。serial port 與 QEMU monitor 共用終端機，`Ctrl+a x` 結束 QEMU，`Ctrl+a h` 列出其他按鍵 ([Keys in the character backend multiplexer](https://www.qemu.org/docs/master/system/mux-chardev.html)):
 
 {/* lab: skip=alternative */}
 
@@ -148,7 +148,7 @@ LISTEN 0 1 127.0.0.1:2222 0.0.0.0:*
 
 ## 登入
 
-sshd 啟動後，cloud-init 才寫入公鑰，所以先重試到可以登入為止:
+QEMU 一啟動就在主機上接受 port 2222 的連線，guest 的 sshd 要到開機後段才回應，在那之前 SSH 會逾時。所以先重試到可以登入為止:
 
 ```sh
 timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
@@ -162,7 +162,7 @@ kvm
 enp0s2 UP 10.0.2.15/24 …
 ```
 
-guest 的帳號是 `debian`。`UserKnownHostsFile=known_hosts` 把這台 VM 的主機金鑰記在 VM 的目錄，不寫進 `~/.ssh/known_hosts`。`accept-new` 自動記下第一次看到的金鑰，但拒絕連到金鑰改變的主機 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking))。每台新 VM 都產生新的主機金鑰，它們若都記在 `~/.ssh/known_hosts` 中 `127.0.0.1` 的 port 2222，下一台 VM 就會被拒絕。
+`…` 省略位址後面的 `metric` 欄位。guest 的帳號是 `debian`。`UserKnownHostsFile=known_hosts` 把這台 VM 的主機金鑰記在 VM 的目錄，不寫進 `~/.ssh/known_hosts`。`accept-new` 自動記下第一次看到的金鑰，但拒絕連到金鑰改變的主機 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking))。cloud-init 在每台新 VM 的第一次開機產生新的主機金鑰，它們若都記在 `~/.ssh/known_hosts` 中 `127.0.0.1` 的 port 2222，下一台 VM 就會被拒絕。
 
 ## port 已被占用
 
@@ -187,7 +187,7 @@ ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo p
 timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
 ```
 
-`debian` 帳號執行 `sudo` 不需要密碼。QEMU 在 guest 關機後結束，並刪除 `vm.pid`。`kill "$(cat vm.pid)"` 也會結束 QEMU，但 guest 沒有機會關機，等於拔掉電源。
+`debian` 帳號執行 `sudo` 不需要密碼。QEMU 在 guest 關機後結束，並刪除 `vm.pid`。`kill "$(cat vm.pid)"` 讓 QEMU 立刻結束，guest 沒有機會關機。
 
 ## 清理
 

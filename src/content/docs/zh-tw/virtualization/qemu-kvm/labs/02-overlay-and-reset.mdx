@@ -1,0 +1,218 @@
+---
+title: "練習 2: overlay 與重置"
+description: 在 overlay 上刪除 guest 的 kernel，讓 VM 開不了機，確認原始映像檔沒有改變，再換一個新的 overlay 把 VM 還原。
+sidebar:
+  label: "2. overlay 與重置"
+  order: 2
+lab:
+  env: host
+  versions: [qemu]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+:::
+
+guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 VM 壞掉時，丟掉 overlay 再建一個新的，就回到原始映像檔的狀態。這個練習故意刪除 guest 的 kernel，讓 VM 停在 GRUB 的錯誤，再以新的 overlay 還原。
+
+## 目標
+
+完成後你能:
+
+- 確認 guest 的寫入不會改變 backing file。
+- 從 serial console 的紀錄看出 VM 為什麼開不了機。
+- 以新的 overlay 重置一台 VM，並處理重置後改變的 SSH 主機金鑰。
+
+## 先決條件
+
+- 完成 [練習 1](/handbook/zh-tw/virtualization/qemu-kvm/labs/01-first-vm/)。
+- 讀過 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
+
+## 步驟
+
+<Steps>
+  1. 下載並核對映像檔。已經下載過時，第二行不再下載:
+
+     {/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+     ```sh
+     mkdir -p ~/vm/images && cd ~/vm/images
+     [ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+     curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+     sha512sum --ignore-missing -c SHA512SUMS
+     ```
+
+     ```text
+     debian-13-genericcloud-amd64.qcow2: OK
+     ```
+
+     Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+  2. 記下原始映像檔的雜湊，再建立 overlay，金鑰與 seed 的內容:
+
+     ```sh
+     mkdir -p ~/vm/lab2/seed && cd ~/vm/lab2
+     sha256sum ../images/debian-13-genericcloud-amd64.qcow2 >base.sha256
+     qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+     ssh-keygen -q -t ed25519 -N '' -C lab2 -f vm_key
+     printf 'instance-id: lab2-1\nlocal-hostname: lab2\n' >seed/meta-data
+     printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+     ```
+
+  3. 建立 seed 並開機，等到可以登入:
+
+     {/* lab: hook=guest-apt-cache dir=vm/lab2/seed */}
+
+     ```sh
+     xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=disk.qcow2,format=qcow2 \
+       -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+       -display none -serial file:serial.log -daemonize -pidfile vm.pid
+     timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+     ```
+
+  4. 在 guest 中留下一個檔案，再看 `/boot` 中的 kernel:
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'echo "written in the overlay" >note.txt; sync; ls /boot'
+     ```
+
+     ```text
+     System.map-6.12.121+deb13-cloud-amd64
+     config-6.12.121+deb13-cloud-amd64
+     efi
+     grub
+     initrd.img-6.12.121+deb13-cloud-amd64
+     vmlinuz-6.12.121+deb13-cloud-amd64
+     ```
+
+  5. VM 執行時，`qemu-img` 不能開啟它的 overlay:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     qemu-img info disk.qcow2
+     ```
+
+     ```text
+     qemu-img: Could not open 'disk.qcow2': Failed to get shared "write" lock
+     Is another process using the image [disk.qcow2]?
+     ```
+
+     QEMU 鎖住它開啟的映像檔，其他行程以衝突的方式開啟時會失敗 ([Disk image file locking](https://www.qemu.org/docs/master/system/images.html#disk-image-file-locking))。`-U` 讓 `qemu-img` 以共用模式唯讀開啟映像檔，執行中的 QEMU 仍可寫入。映像檔正在被寫入，所以讀到的內容可能不一致 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html)):
+
+     ```sh
+     qemu-img info -U disk.qcow2 | grep 'backing file:'
+     ```
+
+     ```text
+     backing file: ../images/debian-13-genericcloud-amd64.qcow2
+     ```
+
+  6. 刪除 guest 的 kernel 並重新開機，再看 serial console 的紀錄:
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo rm /boot/vmlinuz-*; sudo reboot'
+     timeout 60 sh -c 'until grep -a -q "you need to load the kernel first" serial.log; do sleep 1; done'
+     sed 's/\x1b\[[0-9;]*m//g' serial.log | grep -a -o -E "error: .*|Press any key to continue\.\.\." | head -n 3
+     ```
+
+     ```text
+     error: file `/boot/vmlinuz-6.12.121+deb13-cloud-amd64' not found.
+     error: you need to load the kernel first.
+     Press any key to continue...
+     ```
+
+     GRUB 找不到它設定中的 kernel，VM 開不了機。guest 中已經沒有 shell 可以登入，只能從主機結束 QEMU。
+
+  7. 結束 QEMU，確認原始映像檔沒有改變:
+
+     ```sh
+     kill "$(cat vm.pid)"
+     timeout 30 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+     sha256sum -c base.sha256
+     ```
+
+     ```text
+     ../images/debian-13-genericcloud-amd64.qcow2: OK
+     ```
+
+     刪除 kernel 的寫入都在 `disk.qcow2` 中。`kill` 讓 QEMU 立刻結束，guest 沒有機會關機。這個 overlay 接下來就要丟掉，所以不必關機。
+
+  8. 丟掉 overlay，以同一個 seed 建一個新的 overlay 開機。等 cloud-init 在 serial console 印出完成訊息:
+
+     ```sh
+     rm disk.qcow2 serial.log
+     qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=disk.qcow2,format=qcow2 \
+       -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+       -display none -serial file:serial.log -daemonize -pidfile vm.pid
+     timeout 120 sh -c 'until grep -a -q "Cloud-init v\. .* finished" serial.log; do sleep 1; done'
+     ```
+
+  9. 以原本的 `known_hosts` 登入:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 true
+     ```
+
+     ```text
+     @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+     Host key verification failed.
+     ```
+
+     新的 overlay 中沒有 cloud-init 上次執行留下的快取，所以 cloud-init 把這次當成第一次開機 ([First boot determination](https://docs.cloud-init.io/en/latest/explanation/first_boot.html))，產生了新的 SSH 主機金鑰。對 SSH 而言，這是 `127.0.0.1` 的 port 2222 上換了一台主機。主機金鑰記在這台 VM 自己的 `known_hosts`，刪除它就好，不會影響其他主機。
+
+  10. 刪除 `known_hosts` 再登入，確認 kernel 回來了，留下的檔案不見了:
+
+      ```sh
+      rm known_hosts
+      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new debian@127.0.0.1 'ls /boot | grep vmlinuz; test -e note.txt || echo "note.txt is gone"'
+      ```
+
+      ```text
+      vmlinuz-6.12.121+deb13-cloud-amd64
+      note.txt is gone
+      ```
+
+  11. 關機:
+
+      ```sh
+      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+      timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+      ```
+</Steps>
+
+## 確認結果
+
+VM 關機後，`qemu-img` 可以開啟 overlay，它的 backing file 仍是原始映像檔，原始映像檔的雜湊也沒有改變:
+
+```sh
+qemu-img info disk.qcow2 | grep 'backing file:'
+sha256sum -c base.sha256
+```
+
+```text
+backing file: ../images/debian-13-genericcloud-amd64.qcow2
+../images/debian-13-genericcloud-amd64.qcow2: OK
+```
+
+## 清理
+
+```sh
+rm -rf ~/vm/lab2
+```
+
+## 延伸挑戰
+
+- 在步驟 6 之前關機，以 `qemu-img snapshot -c before disk.qcow2` 建立快照。刪除 kernel 後關機，以 `qemu-img snapshot -a before disk.qcow2` 還原，比較這個方法與換一個新 overlay 的差別。
+- 在 `disk.qcow2` 上再建一層 overlay，把它當成檢查點。以 `qemu-img commit` 把上層的變更寫回 `disk.qcow2`。
+- 以 `-snapshot` 開機，在 guest 中寫入檔案，關機後確認 `disk.qcow2` 沒有改變。

@@ -1,0 +1,116 @@
+---
+title: 磁碟與映像檔
+description: guest 的磁碟在主機上是一個檔案。本頁說明 raw 與 qcow2 的差別，backing file 與 overlay，快照，以及 cache 與 discard 選項對空間，效能與資料安全的影響。
+sidebar:
+  order: 3
+---
+
+guest 看到的磁碟，在主機上通常是一個檔案，稱為磁碟映像檔。檔案的格式決定它在主機上占多少空間，能不能有 backing file 與快照。`-drive` 的選項則決定 QEMU 怎麼讀寫這個檔案。
+
+## raw 與 qcow2
+
+在本手冊的主機上，各建立一個 10 GiB 的 raw 與 qcow2 映像檔，再看檔案的大小與實際占用的空間:
+
+```sh
+qemu-img create -q -f raw raw.img 10G
+qemu-img create -q -f qcow2 empty.qcow2 10G
+du -h --apparent-size raw.img empty.qcow2
+du -h raw.img empty.qcow2
+```
+
+```text
+10G     raw.img
+193K    empty.qcow2
+4.0K    raw.img
+196K    empty.qcow2
+```
+
+| 格式 | 內容 | 空間 | 功能 |
+| --- | --- | --- | --- |
+| raw | guest 磁碟的每一個位元組，依序存放 | 檔案系統支援空洞 (hole) 時，只有寫過的區塊占用空間。所以 10 GiB 的 `raw.img` 只占 4 KiB | 格式最簡單，其他模擬器都能使用 |
+| qcow2 | 標頭，對照表與資料區塊 (cluster，預設 64 KiB) | 檔案隨寫入成長，不依賴檔案系統的空洞 | backing file，zlib 壓縮與多個快照 |
+
+([Disk image file formats](https://www.qemu.org/docs/master/system/images.html#disk-image-file-formats)，[qcow2 的格式](https://www.qemu.org/docs/master/interop/qcow2.html))
+
+Debian 的 cloud image 是 qcow2: guest 看到 3 GiB 的磁碟，檔案只有 328 MiB。`qemu-img check` 顯示它的資料區塊有 94.85% 是壓縮的。
+
+開機時以 `format=` 寫明格式。沒有寫明時，QEMU 從檔案的內容判斷格式。QEMU 的文件建議以 `format=raw` 避免解讀不可信任的格式標頭 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1))。guest 能寫入 raw 磁碟的每一個位元組，包括開頭，所以它可以在那裡寫入看起來像 qcow2 標頭的資料。
+
+## backing file 與 overlay
+
+建立 qcow2 映像檔時以 `-b` 指定 backing file，新的映像檔只記錄與 backing file 的差異。guest 讀取沒有寫過的區塊時，QEMU 從 backing file 讀取。除非使用 QEMU monitor 的 `commit` 或 `qemu-img commit`，backing file 不會被修改 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html#cmdoption-qemu-img-commands-arg-create))。這個只記錄差異的映像檔稱為 overlay。
+
+本手冊的主機上，一個以 Debian 映像檔為 backing file 的 overlay，在主機上的大小變化如下:
+
+| 時點 | overlay 的大小 |
+| --- | --- |
+| 建立後 | 196 KiB |
+| 第一次開機，cloud-init 完成後 | 約 26 MiB |
+| guest 寫入 200 MiB 的檔案後 | 約 226 MiB |
+| guest 刪除這個檔案並執行 `fstrim` 後 | 約 226 MiB |
+
+這段期間 Debian 映像檔的 SHA-256 沒有改變。guest 刪除檔案後 overlay 沒有變小，原因見下方的 [discard](#discard)。
+
+overlay 也可以當成另一個 overlay 的 backing file，形成一條鏈。`qemu-img info --backing-chain` 列出鏈上的每一層。backing file 改變後，overlay 中的差異就不再對應它，guest 看到的磁碟會混合新舊內容。所以有 overlay 時，不要修改或覆蓋它的 backing file。`qemu-img commit` 也會改變 backing file，只在沒有其他 overlay 使用它時執行。
+
+`qemu-img convert` 把一條鏈合成一個沒有 backing file 的映像檔 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html#cmdoption-qemu-img-commands-arg-convert))。合成上表 226 MiB 的 overlay 與 328 MiB 的 Debian 映像檔，結果是 1.04 GiB。結果比兩個檔案的總和大，因為 `convert` 沒有 `-c` 時寫入不壓縮的資料。overlay 中被 guest 刪除的 200 MiB 也一起複製，因為 QEMU 不知道 guest 的檔案系統已經不用它們。另一個 368 MiB 的 overlay 以 `-c` 合成後是 400 MiB，其中 95.78% 的資料區塊是壓縮的。[拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) 以這個方法做黃金映像檔。
+
+## 快照
+
+| 種類 | 內容 | 怎麼建立 |
+| --- | --- | --- |
+| 磁碟快照 | 一個 qcow2 映像檔在某個時點的內容，存在同一個檔案中 | VM 關機時執行 `qemu-img snapshot -c <名稱> <映像檔>`，以 `-a` 還原 |
+| VM 快照 | CPU，記憶體與裝置的狀態，加上每個可寫入磁碟的快照 | VM 執行時在 QEMU monitor 執行 `savevm`，以 `loadvm` 還原 |
+| 新的 overlay | 以目前的映像檔為 backing file，之後的寫入都在新的 overlay 中 | VM 關機時執行 `qemu-img create -b` |
+
+([VM snapshots](https://www.qemu.org/docs/master/system/images.html#vm-snapshots))
+
+`qemu-img snapshot -l` 列出磁碟快照。以 `qemu-img` 建立的快照沒有 VM 的狀態，所以 `VM_SIZE` 是 0:
+
+```text
+Snapshot list:
+ID      TAG               VM_SIZE                DATE        VM_CLOCK     ICOUNT
+1       clean                 0 B 2026-12-15 05:22:39  0000:00:00.000          0
+```
+
+VM 執行時，QEMU 鎖住它開啟的映像檔，所以 `qemu-img snapshot -c` 會失敗:
+
+```text
+qemu-img: Could not open 'trim.qcow2': Failed to get "write" lock
+Is another process using the image [trim.qcow2]?
+```
+
+QEMU 的文件警告，不要以 `qemu-img` 修改執行中的 VM 正在使用的映像檔，這可能毀損映像檔 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html))。
+
+## cache
+
+`-drive` 的 `cache` 選項決定 QEMU 是否使用主機的 page cache，以及寫入何時算完成 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)):
+
+| `cache=` | `cache.writeback` | `cache.direct` | `cache.no-flush` |
+| --- | --- | --- | --- |
+| `writeback` (預設) | on | off | off |
+| `none` | on | on | off |
+| `writethrough` | off | off | off |
+| `directsync` | off | on | off |
+| `unsafe` | on | off | on |
+
+- `cache.writeback=on`: 資料進入主機的 page cache 時，QEMU 就回報 guest 寫入完成。guest 要 flush 才保證資料寫到磁碟。`off` 時，QEMU 確定每次寫入都已 flush 到磁碟才回報完成，對效能的影響很大。
+- `cache.direct=on`: 讀寫不經過主機的 page cache。
+- `cache.no-flush=on`: QEMU 忽略 flush，資料可以一直留在 cache 中。
+
+只要 guest 在需要時正確地 flush，預設的 `writeback` 就是安全的。guest 沒有正確處理磁碟的寫入快取時，主機當機或斷電可能讓 guest 的資料毀損。
+
+`unsafe` 在主機當機或斷電時，映像檔多半會無法使用。`-snapshot` 一律使用 `unsafe`。它的寫入在 QEMU 結束時本來就會丟掉，所以不受影響。其他情況只在映像檔用完就刪除時才考慮 `unsafe`，例如 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/)。
+
+## discard
+
+guest 刪除檔案後，可以對磁碟送出 discard (也稱為 trim)，告訴磁碟這些區塊不再使用。`-drive` 的 `discard` 選項決定 QEMU 忽略這些請求，或把它們交給主機的檔案系統 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1))。
+
+在本手冊的主機上，兩個 overlay 經歷上表的步驟，一個以 `discard=unmap` 接上，另一個不指定 `discard`:
+
+| 選項 | 寫入 200 MiB 後 | 刪除檔案並執行 `fstrim` 後 |
+| --- | --- | --- |
+| 不指定 `discard` | 約 226 MiB | 約 226 MiB |
+| `discard=unmap` | 約 227 MiB | 約 28 MiB |
+
+兩個 guest 的 `fstrim` 都回報釋放了 300 MiB 以上，guest 看不出 QEMU 是否忽略了請求。所以 overlay 會長期使用時，以 `discard=unmap` 接上，並讓 guest 定期執行 `fstrim`。

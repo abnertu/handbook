@@ -1,0 +1,275 @@
+---
+title: 拋棄式 VM
+description: 做一個裝好工具的黃金映像檔，每台 VM 在它上面建立自己的 overlay。用一個小腳本開機，登入與刪除 VM，壞掉時刪除重開，並說明大型檔案該放在哪裡。
+sidebar:
+  order: 3
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15，略過 1 個區塊
+:::
+
+拋棄式 VM 用完就刪除，需要時再從同一個狀態開一台新的。做法是一個不再改變的黃金映像檔，加上每台 VM 自己的 overlay 與 seed。代價是重置會丟掉 guest 中所有的改變，更新工具要重做一個黃金映像檔，而 overlay 隨 guest 的寫入變大。
+
+## 先決條件
+
+- 完成 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) 與 [用 cloud-init 設定 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/cloud-init/)。
+- 指令 `socat`，用來連到 QEMU monitor。
+- 每台同時執行的 VM 約 1 GiB 可用記憶體。`-m 1G` 的 VM 安裝一個套件後，QEMU 行程約占 766 MiB ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#vm-與容器的隔離邊界))。
+
+## 目錄配置
+
+| 目錄 | 內容 | 生命週期 |
+| --- | --- | --- |
+| `~/vm/images` | 從 Debian 下載的映像檔 | 只在下載新版時改變 |
+| `~/vm/golden` | 自己做的黃金映像檔，唯讀 | 要更新工具時重做一個新檔案 |
+| `~/vm/<名稱>` | 一台 VM 的 overlay，seed，金鑰，`known_hosts` 與紀錄檔 | 刪除這個目錄就刪除這台 VM |
+
+一台 VM 的所有檔案都在它自己的目錄中，所以刪除目錄不會留下其他東西，例如 `~/.ssh/known_hosts` 中的主機金鑰。
+
+## 下載映像檔
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+## 做黃金映像檔
+
+在一台暫時的 VM 中裝好工具，再把它的磁碟轉成黃金映像檔。這台 VM 以 cloud-init 安裝 `tree` 與 `jq`:
+
+```sh
+mkdir -p ~/vm/golden/build/seed && cd ~/vm/golden/build
+qemu-img create -q -f qcow2 -F qcow2 -b ../../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+ssh-keygen -q -t ed25519 -N '' -C build -f vm_key
+printf 'instance-id: build-1\nlocal-hostname: build\n' >seed/meta-data
+printf '#cloud-config\nssh_authorized_keys:\n  - %s\npackages:\n  - tree\n  - jq\n' "$(cat vm_key.pub)" >seed/user-data
+```
+
+{/* lab: hook=guest-apt-cache dir=vm/golden/build/seed */}
+
+```sh
+xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=disk.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:serial.log -daemonize -pidfile vm.pid
+timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'cloud-init status --wait >/dev/null; command -v tree jq'
+```
+
+```text
+/usr/bin/tree
+/usr/bin/jq
+```
+
+關機前清掉這台 VM 自己的身分:
+
+```sh
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'rm ~/.ssh/authorized_keys; sudo cloud-init clean --logs --machine-id; sudo poweroff'
+timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+```
+
+- `cloud-init clean` 刪除 `/var/lib/cloud` 中的紀錄，下次開機時 cloud-init 從頭執行 ([CLI](https://docs.cloud-init.io/en/latest/reference/cli.html#clean))，所以每台 VM 都產生自己的 SSH 主機金鑰。它不刪除已經建立的帳號與公鑰，所以先刪除 `authorized_keys`，否則這把暫時的金鑰可以登入每一台 VM。
+- `--machine-id` 把 `/etc/machine-id` 改成 `uninitialized`，下次開機時 systemd 產生新的值。改 instance-id 不會改變 machine-id，所以沒有這一步時，每台 VM 的 machine-id 都相同。
+
+把 overlay 與它的 backing file 合成一個壓縮的映像檔，改成唯讀，再刪除暫時的 VM:
+
+```sh
+cd ~/vm/golden
+qemu-img convert -c -O qcow2 build/disk.qcow2 debian-13-tools.qcow2
+chmod a-w debian-13-tools.qcow2
+rm -rf build
+qemu-img info debian-13-tools.qcow2
+```
+
+```text
+file format: qcow2
+virtual size: 10 GiB (10737418240 bytes)
+```
+
+輸出中沒有 `backing file`: 黃金映像檔不依賴 `~/vm/images` 中的檔案，所以之後下載新版的 Debian 映像檔也不影響它。`-c` 壓縮資料，本手冊的主機上結果約 416 MiB。overlay 只記錄與 backing file 的差異，backing file 改變後，overlay 中的資料就不再對應。所以黃金映像檔要唯讀，要更新時做一個新檔案，舊的留給還在使用它的 VM。
+
+## 管理 VM 的腳本
+
+`vm` 腳本有三個指令: `vm up <名稱> <port>` 建立並開機一台 VM，`vm ssh <名稱> <指令>` 登入，`vm down <名稱>` 關機並刪除它:
+
+```sh
+mkdir -p ~/vm/bin && cd ~/vm/bin
+```
+
+{/* lab: file=vm mode=755 */}
+
+```sh title="vm"
+#!/bin/sh
+# Disposable VMs on a golden image: vm up NAME PORT, vm ssh NAME [COMMAND], vm down NAME.
+set -eu
+golden=$HOME/vm/golden/debian-13-tools.qcow2
+cmd=${1:?usage: vm up|ssh|down NAME}
+name=${2:?usage: vm up|ssh|down NAME}
+case $name in
+  images | golden | bin | */* | .*)
+    echo "vm: bad name: $name" >&2
+    exit 2
+    ;;
+esac
+dir=$HOME/vm/$name
+
+vm_ssh() {
+  ssh -i "$dir/vm_key" -p "$(cat "$dir/port")" -o UserKnownHostsFile="$dir/known_hosts" \
+    -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 debian@127.0.0.1 "$@"
+}
+
+case $cmd in
+  up)
+    port=${3:?usage: vm up NAME PORT}
+    mkdir "$dir" "$dir/seed"
+    cd "$dir"
+    echo "$port" >port
+    qemu-img create -q -f qcow2 -F qcow2 -b "$golden" disk.qcow2
+    ssh-keygen -q -t ed25519 -N '' -C "$name" -f vm_key
+    printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$name" "$(date +%s)" "$name" >seed/meta-data
+    printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+    xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+    qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+      -drive if=virtio,file=disk.qcow2,format=qcow2 \
+      -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+      -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:"$port"-:22 \
+      -display none -serial file:serial.log \
+      -monitor unix:monitor.sock,server=on,wait=off \
+      -daemonize -pidfile vm.pid
+    deadline=$(($(date +%s) + 120))
+    until vm_ssh true </dev/null 2>/dev/null; do
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "vm: $name: no SSH login after 120 seconds" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    ;;
+  ssh)
+    shift 2
+    vm_ssh "$@"
+    ;;
+  down)
+    cd "$dir"
+    if [ -e vm.pid ]; then
+      echo system_powerdown | socat - unix-connect:monitor.sock >/dev/null
+      timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done' || kill "$(cat vm.pid)"
+      timeout 10 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+    fi
+    cd ..
+    rm -rf "$dir"
+    ;;
+  *)
+    echo "vm: unknown command: $cmd" >&2
+    exit 2
+    ;;
+esac
+```
+
+- 每台 VM 的 instance-id 含建立的時間，所以重建同名的 VM 也是新的 instance。
+- overlay 沒有指定大小，與黃金映像檔同樣是 10 GiB ([qemu-img create](https://www.qemu.org/docs/master/tools/qemu-img.html#cmdoption-qemu-img-commands-arg-create))。
+- `-monitor unix:monitor.sock,server=on,wait=off` 讓 QEMU monitor 在一個 UNIX socket 上等待連線。`vm down` 從這裡送出 `system_powerdown`，要求 guest 關機 ([QMP Reference Manual](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-QMP-machine.system_powerdown))。這不需要 SSH，所以 guest 的 SSH 壞了也能正常關機。60 秒內沒有關機才 `kill`。
+- `vm down` 刪除整個目錄。名稱檢查擋下 `images`，`golden`，`bin` 與含 `/` 的名稱，避免刪掉其他目錄。
+
+## 開兩台 VM
+
+```sh
+~/vm/bin/vm up a 2222
+~/vm/bin/vm up b 2223
+~/vm/bin/vm ssh a 'hostname; command -v tree jq'
+```
+
+```text
+a
+/usr/bin/tree
+/usr/bin/jq
+```
+
+兩台 VM 共用同一個黃金映像檔，各自寫入自己的 overlay。它們的 machine-id 不同:
+
+```sh
+[ "$(~/vm/bin/vm ssh a cat /etc/machine-id)" != "$(~/vm/bin/vm ssh b cat /etc/machine-id)" ] && echo 'machine-id differs'
+```
+
+```text
+machine-id differs
+```
+
+QEMU monitor 也能查詢 VM 的狀態:
+
+```sh
+echo 'info status' | socat - unix-connect:"$HOME/vm/b/monitor.sock" | grep -a 'VM status'
+```
+
+```text
+VM status: running
+```
+
+## 重置
+
+在 VM `a` 中刪除 `jq` 並留下一個檔案，再刪除並重建它:
+
+```sh
+~/vm/bin/vm ssh a 'sudo rm /usr/bin/jq; echo broken >note.txt'
+~/vm/bin/vm down a
+~/vm/bin/vm up a 2222
+~/vm/bin/vm ssh a 'command -v jq; test -e note.txt || echo "note.txt is gone"'
+```
+
+```text
+/usr/bin/jq
+note.txt is gone
+```
+
+新的 VM 有新的 SSH 主機金鑰，舊的 `known_hosts` 已經隨目錄刪除，所以不會出現主機金鑰改變的警告。重置一台 VM 只需要刪除目錄與一次開機。
+
+## 不留下 overlay: `-snapshot`
+
+只開一次的 VM 可以不建 overlay，改在 QEMU 的指令加上 `-snapshot`。QEMU 把所有磁碟都當成唯讀，寫入存進暫時的檔案，QEMU 結束時丟掉 ([Disk Images](https://www.qemu.org/docs/master/system/images.html#snapshot-mode))。例如在一台 VM 的目錄中，直接以黃金映像檔開機:
+
+{/* lab: skip=alternative */}
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 -snapshot \
+  -drive if=virtio,file="$HOME/vm/golden/debian-13-tools.qcow2",format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2224-:22 \
+  -display none -serial file:serial.log -daemonize -pidfile vm.pid
+```
+
+暫時的檔案放在環境變數 `TMPDIR` 指定的目錄。沒有設定 `TMPDIR` 時，QEMU 使用 `/var/tmp` 而不是 `/tmp`，因為 `/tmp` 常是放在記憶體中的 tmpfs ([block.c](https://gitlab.com/qemu-project/qemu/-/blob/master/block.c))。檔案建立後就被刪除，所以 `ls` 看不到，但它占用的空間要到 QEMU 結束才釋放。`-snapshot` 一律使用 `cache=unsafe`，見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
+
+## 大型檔案放在哪裡
+
+```sh
+du -sh ~/vm/images ~/vm/golden ~/vm/a
+```
+
+- 映像檔，黃金映像檔與 overlay 都可能有數百 MB 到數 GB，放在有空間的磁碟上，不要放在 tmpfs，例如許多發行版的 `/tmp`。
+- overlay 隨 guest 的寫入成長，guest 刪除檔案後也不會自動變小，除非以 `discard=unmap` 接上磁碟，見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
+- `-snapshot` 的暫時檔案在 `/var/tmp` 或 `TMPDIR`，大小與 guest 的寫入相同。
+- VM 的記憶體不在這些檔案中，而是算在主機的記憶體上。一台 `-m 1G` 的 VM 開機並安裝一個套件後，QEMU 行程的常駐記憶體約 766 MiB，見 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/)。
+
+## 清理
+
+```sh
+~/vm/bin/vm down a
+~/vm/bin/vm down b
+rm -rf ~/vm/golden ~/vm/bin
+```
