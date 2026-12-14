@@ -1,0 +1,343 @@
+---
+title: 以 libvirt 管理 VM
+description: 在 Debian 13 安裝 libvirt，以 virt-install 匯入 cloud image，用 virsh 開關機，設定自動啟動與快照，對照 domain XML 與 libvirt 產生的 QEMU 旗標，並量測巢狀 VM 的代價。
+sidebar:
+  order: 5
+lab:
+  env: plain
+  versions: [qemu, libvirt]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，QEMU 10.0.13，libvirt 11.3.0，2026-12-15
+:::
+
+前面的指南都直接執行 `qemu-system-x86_64`。本頁改由 libvirt 開機，再對照它產生的 QEMU 命令列，看前面學到的旗標在 libvirt 中的位置。libvirt 做了哪些事，見 [libvirt](/handbook/zh-tw/virtualization/qemu-kvm/concepts/libvirt/)。代價是 libvirt 的系統 daemon 以 root 執行，本頁的每個 `virsh` 都要加上 `sudo`。映像檔要讓 `libvirt-qemu` 帳號讀得到 ([POSIX users/groups](https://libvirt.org/drvqemu.html#posix-users-groups))，所以本頁把它們放在預設的目錄 `/var/lib/libvirt/images/`。
+
+本頁在一台 Debian 13 VM 中實測，所以 libvirt 開出的 guest 是巢狀 VM。
+
+## 先決條件
+
+- 一台 Debian 13 的主機或 VM，可以使用 `sudo`，CPU 有虛擬化擴充。在 VM 中執行時，外層的主機要啟用巢狀虛擬化，見下一節。
+- 可以連到 Debian 的套件庫與 `cloud.debian.org`。
+- 可用記憶體至少 1 GiB。本頁的 VM 有 1 GiB 記憶體 (`<memory unit='KiB'>1048576</memory>`)。
+
+## 確認 KVM
+
+以 KVM 加速 (`<domain type='kvm'>`) 需要 `/dev/kvm` ([QEMU driver](https://libvirt.org/drvqemu.html#deployment-pre-requisites))。在 VM 中執行時，外層的主機要啟用巢狀虛擬化，並把 CPU 的虛擬化功能 (`vmx` 或 `svm`) 交給這台 VM:
+
+```sh
+ls /dev/kvm
+grep -q -w -E 'vmx|svm' /proc/cpuinfo && echo "hardware virtualization: yes"
+```
+
+```text
+/dev/kvm
+hardware virtualization: yes
+```
+
+外層主機上的 `/sys/module/kvm_intel/parameters/nested` 或 `/sys/module/kvm_amd/parameters/nested` 是 `Y` 或 `1` 時，巢狀虛擬化已經啟用。外層的 VM 以 `-cpu host` 開機，把主機 CPU 的功能原樣交給 guest ([Running nested guests with KVM](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html))。本手冊的主機是 AMD，`kvm_amd` 的 `nested` 是 `1`。
+
+## 安裝 libvirt
+
+```sh
+sudo apt-get install -y -q --no-install-recommends libvirt-daemon-system libvirt-clients virtinst qemu-system-x86 qemu-utils dnsmasq-base xorriso >/dev/null
+virsh uri
+sudo virsh uri
+```
+
+```text
+qemu:///session
+qemu:///system
+```
+
+一般帳號的 `virsh` 預設連到 `qemu:///session`，以 `sudo` 執行時連到 `qemu:///system`。本頁的 VM 都在 `qemu:///system`，所以 `virsh` 都加上 `sudo`。
+
+Debian 13 安裝後，libvirt 的預設網路 `default` 沒有啟動。啟動它，並讓它在開機時自動啟動:
+
+```sh
+sudo virsh net-start default
+sudo virsh net-autostart default
+sudo virsh net-list
+```
+
+```text
+Network default started
+Network default marked as autostarted
+ Name      State    Autostart   Persistent
+--------------------------------------------
+ default   active   yes         yes
+```
+
+`default` 網路的閘道是 `192.168.122.1`，以 DHCP 分配同一個網段的位址:
+
+```sh
+sudo virsh net-dumpxml default | grep -o -E "<(ip|range) [^>]*>"
+```
+
+```text
+<ip address='192.168.122.1' netmask='255.255.255.0'>
+<range start='192.168.122.2' end='192.168.122.254'/>
+```
+
+## 匯入 cloud image
+
+libvirt 的 VM 預設放在 `/var/lib/libvirt/images/`。下載並核對映像檔，在該目錄建立 overlay，再做一個 NoCloud seed:
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+mkdir -p ~/vm/libvirt/seed && cd ~/vm/libvirt
+sudo install -m 644 ../images/debian-13-genericcloud-amd64.qcow2 /var/lib/libvirt/images/debian-13-base.qcow2
+sudo qemu-img create -q -f qcow2 -F qcow2 -b /var/lib/libvirt/images/debian-13-base.qcow2 /var/lib/libvirt/images/vm1.qcow2 10G
+ssh-keygen -q -t ed25519 -N '' -C vm1 -f vm_key
+printf 'instance-id: vm1-1\nlocal-hostname: vm1\n' >seed/meta-data
+printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+sudo install -m 644 seed.iso /var/lib/libvirt/images/vm1-seed.iso
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+`virt-install --import` 以現有的磁碟建立 VM，不執行安裝程式:
+
+```sh
+sudo virt-install --name vm1 --memory 1024 --vcpus 2 --import --osinfo debian13 \
+  --disk /var/lib/libvirt/images/vm1.qcow2 \
+  --disk /var/lib/libvirt/images/vm1-seed.iso,device=cdrom \
+  --network network=default --graphics none --video vga --noautoconsole
+sudo virsh pool-dumpxml images | awk -F '[<>]' '$2 == "path" {print $3}'
+```
+
+```text
+/var/lib/libvirt/images
+```
+
+`virt-install` 為磁碟所在的目錄建立了儲存池 `images`。
+
+| 選項 | 作用 |
+| --- | --- |
+| `--import` | 從第一個磁碟開機，跳過安裝 |
+| `--osinfo debian13` | 依作業系統選擇預設的裝置，例如 virtio |
+| `--disk ...,device=cdrom` | 把 seed 掛成光碟 |
+| `--network network=default` | 接到 libvirt 的 `default` 網路 |
+| `--graphics none --video vga` | 不開圖形視窗，但加上一張 VGA 顯示卡 |
+| `--noautoconsole` | 建立 VM 後不連到它的 console |
+
+([virt-install](https://manpages.debian.org/trixie/virt-install/virt-install.1.en.html))
+
+在本手冊的實測中，對這個映像檔與 QEMU 10.0，`--video vga` 是必要的。沒有加上它的 VM 沒有任何顯示裝置，serial port 在 60 秒內印出 63 行 `Booting`，kernel 一次也沒有啟動。
+
+## 連線到 VM
+
+`virsh domifaddr` 讀取 DHCP 的租約，取得 VM 的位址。`wait_ssh` 等到 VM 的 SSH 可以登入，後面的步驟也會用到它:
+
+```sh
+wait_ssh() {
+  for _ in $(seq 90); do
+    ip=$(sudo virsh domifaddr vm1 | awk '/ipv4/ {sub("/.*", "", $4); print $4}')
+    [ -n "$ip" ] && ssh -n -i vm_key -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 "debian@$ip" true 2>/dev/null && return
+    sleep 1
+  done
+  return 1
+}
+wait_ssh
+ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'cloud-init status --wait; systemd-detect-virt'
+```
+
+```text
+…status: done
+kvm
+```
+
+`…` 是 `cloud-init status --wait` 等待時印出的點。這個 VM 不需要 `hostfwd`。libvirt 的網路是主機上的 bridge `virbr0`，主機直接連到 VM 的位址。
+
+## 日常操作
+
+| 指令 | 作用 |
+| --- | --- |
+| `virsh list --all` | 列出所有 VM，含已關機的 |
+| `virsh dominfo vm1` | VM 的狀態，記憶體，vCPU，是否自動啟動 |
+| `virsh shutdown vm1` | 請 guest 的作業系統關機 |
+| `virsh destroy vm1` | 立刻停止 VM，等同拔掉電源。不刪除 VM 的定義與磁碟 |
+| `virsh start vm1` | 開機 |
+| `virsh autostart vm1` | 主機開機時自動啟動 VM |
+| `virsh console vm1` | 連到 serial console，以 `Ctrl+]` 離開 |
+| `virsh edit vm1` | 編輯 domain XML，下次開機生效 |
+
+([virsh](https://www.libvirt.org/manpages/virsh.html))
+
+關機再開機，VM 的定義仍在:
+
+```sh
+sudo virsh shutdown vm1
+timeout 90 sh -c 'until sudo virsh domstate vm1 | grep -q "shut off"; do sleep 1; done'
+sudo virsh list --all
+sudo virsh start vm1
+sudo virsh autostart vm1
+sudo virsh dominfo vm1 | grep -E '^(State|Persistent|Autostart):'
+```
+
+```text
+Domain 'vm1' is being shutdown
+ Id   Name   State
+-----------------------
+ -    vm1    shut off
+Domain 'vm1' started
+Domain 'vm1' marked as autostarted
+State:          running
+Persistent:     yes
+Autostart:      enable
+```
+
+## 快照
+
+`virsh snapshot-create-as` 在 VM 執行中建立快照。磁碟是 qcow2 時，快照存在 qcow2 檔案中，也包含記憶體的內容 ([Snapshot XML format](https://libvirt.org/formatsnapshot.html)):
+
+```sh
+wait_ssh
+ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'echo before >note.txt'
+sudo virsh snapshot-create-as vm1 clean
+ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'rm note.txt'
+sudo virsh snapshot-revert vm1 clean
+wait_ssh
+ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'cat note.txt'
+sudo virsh snapshot-dumpxml vm1 clean | grep -o "<memory snapshot=[^>]*>"
+sudo qemu-img snapshot -l -U /var/lib/libvirt/images/vm1.qcow2 | awk '$2 == "clean" {print "snapshot in vm1.qcow2: " $2}'
+sudo virsh snapshot-delete vm1 clean
+```
+
+```text
+Domain snapshot clean created
+Domain snapshot clean reverted
+before
+<memory snapshot='internal'/>
+snapshot in vm1.qcow2: clean
+Domain snapshot clean deleted
+```
+
+回復後 VM 從建立快照的那一刻繼續執行，所以 `note.txt` 回來了。`<memory snapshot='internal'/>` 表示記憶體的內容存在磁碟映像檔中，`qemu-img snapshot -l` 也在 `vm1.qcow2` 中列出這個快照。回復後 VM 的網路不一定立刻回應，本手冊試跑時，回復後立刻 SSH 得到 `No route to host`，所以再以 `wait_ssh` 等待。
+
+## domain XML 與 QEMU 旗標
+
+libvirt 把 VM 的設定存成 domain XML，開機時依它產生 QEMU 的命令列。比較兩者:
+
+```sh
+sudo virsh dumpxml vm1 | grep -E "<domain |<type |<cpu |<memory |<vcpu |<driver name='qemu' type='qcow2'|<interface |<model type='vga'"
+pid=$(pgrep -f 'guest=vm1')
+stat -c %U "/proc/$pid"
+sudo stat -c '%U %n' /var/lib/libvirt/images/vm1.qcow2
+tr '\0' '\n' <"/proc/$pid/cmdline" | awk '/^-(machine|accel|cpu|m|smp)$/ {f = $0; getline; print f, $0} /^-nodefaults$/'
+tr '\0' '\n' <"/proc/$pid/cmdline" | awk '/^-(blockdev|netdev|device)$/ {f = $0; getline; if (match($0, /"(driver|type)":"(qcow2|tap|virtio-blk-pci|virtio-net-pci|VGA)"/)) print f, substr($0, RSTART, RLENGTH)}' | LC_ALL=C sort -u
+```
+
+```text
+<domain type='kvm' …>
+<memory unit='KiB'>1048576</memory>
+<vcpu placement='static'>2</vcpu>
+<type arch='x86_64' machine='pc-q35-10.0'>hvm</type>
+<cpu mode='host-passthrough' check='none' migratable='on'/>
+<driver name='qemu' type='qcow2'/>
+<interface type='network'>
+<model type='vga' …/>
+libvirt-qemu
+libvirt-qemu /var/lib/libvirt/images/vm1.qcow2
+-machine pc-q35-10.0,usb=off,dump-guest-core=off,memory-backend=pc.ram,hpet=off,acpi=on
+-accel kvm
+-cpu host,migratable=on
+-m size=1048576k
+-smp 2,sockets=2,cores=1,threads=1
+-nodefaults
+-blockdev "driver":"qcow2"
+-device "driver":"VGA"
+-device "driver":"virtio-blk-pci"
+-device "driver":"virtio-net-pci"
+-netdev "type":"tap"
+```
+
+| domain XML | QEMU 旗標 |
+| --- | --- |
+| `<type machine='pc-q35-10.0'>` | `-machine pc-q35-10.0` |
+| `<domain type='kvm'>` | `-accel kvm` |
+| `<cpu mode='host-passthrough'>` | `-cpu host` |
+| `<memory unit='KiB'>1048576</memory>` | `-m size=1048576k` |
+| `<vcpu>2</vcpu>` | `-smp 2,sockets=2,cores=1,threads=1` |
+| `<disk>` 與其中的 `<driver type='qcow2'/>` | `-blockdev` 與 `-device virtio-blk-pci` |
+| `<interface type='network'>` | `-netdev tap` 與 `-device virtio-net-pci` |
+
+`…` 省略了 domain 的執行編號與顯示卡的記憶體大小等屬性。domain XML 記錄的是帶版本的機器類型 `pc-q35-10.0`，不是別名 `q35` ([虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/))。QEMU 以 `libvirt-qemu` 帳號執行，磁碟的擁有者也改成這個帳號。libvirt 加上 `-nodefaults`，QEMU 不建立預設的裝置 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-9))，裝置都以 `-device` 明確列出，例如 VGA 對應 XML 中的 `<video>`。各元素的說明見 [domain XML 速查](/handbook/zh-tw/virtualization/qemu-kvm/reference/libvirt-xml/)。
+
+## 巢狀 VM 的代價
+
+在外層 VM (L1) 與巢狀 VM (L2) 執行同一個腳本，比較所需的時間。腳本以三次執行的中位數為結果:
+
+{/* lab: file=bench.sh */}
+
+```sh title="bench.sh"
+#!/bin/bash
+# Prints the median of three runs of each workload, in seconds.
+TIMEFORMAT=%R
+
+median() {
+  for _ in 1 2 3; do
+    { time "$@" >/dev/null; } 2>&1
+  done | sort -n | sed -n 2p
+}
+
+hash_2g() { head -c 2G /dev/zero | sha256sum; }
+
+exec_2000() { for _ in $(seq 2000); do /bin/true; done; }
+
+echo "sha256 2G: $(median hash_2g)"
+echo "2000 execs: $(median exec_2000)"
+```
+
+{/* lab: id=nested */}
+
+```sh
+bash bench.sh >l1.txt
+ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'bash -s' <bench.sh >l2.txt
+paste l1.txt l2.txt | awk -F '\t' '{split($1, a, ": "); split($2, b, ": "); printf "%s: L1 %s s, L2 %s s, L2/L1 %.2f\n", a[1], a[2], b[2], b[2] / a[2]}'
+```
+
+```text
+sha256 2G: L1 … s, L2 … s, L2/L1 …
+2000 execs: L1 … s, L2 … s, L2/L1 …
+```
+
+本手冊實測時的結果。主機是 AMD Ryzen 7 7700，L1 有 4 個 vCPU，L2 有 2 個:
+
+{/* lab: numbers=nested */}
+
+| 工作 | L1 | L2 | L2/L1 |
+| --- | --- | --- | --- |
+| `sha256 2G` | 1.315 s | 2.036 s | 1.55 |
+| `2000 execs` | 0.888 s | 1.632 s | 1.84 |
+
+兩個工作在 L2 都比 L1 慢，`2000 execs` 慢得較多。本頁沒有量測造成差距的原因。
+
+## 清理
+
+`virsh undefine --remove-all-storage` 刪除 VM 的定義，以及 VM 列出的磁碟，含 seed。overlay 的 backing file 不在列表中，要另外刪除:
+
+```sh
+sudo virsh destroy vm1
+sudo virsh undefine vm1 --remove-all-storage
+sudo rm /var/lib/libvirt/images/debian-13-base.qcow2
+rm -rf ~/vm/libvirt
+```
+
+```text
+Domain 'vm1' destroyed
+Domain 'vm1' has been undefined
+Volume 'vda'(/var/lib/libvirt/images/vm1.qcow2) removed.
+Volume 'sda'(/var/lib/libvirt/images/vm1-seed.iso) removed.
+```

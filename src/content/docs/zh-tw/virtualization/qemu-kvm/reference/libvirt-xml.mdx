@@ -1,0 +1,125 @@
+---
+title: domain XML 速查
+description: libvirt domain XML 的常用元素，它們對應的 QEMU 旗標與 virt-install 選項，以及 virsh 的常用指令。
+sidebar:
+  order: 1
+---
+
+libvirt 以 domain XML 描述一台 VM。本頁列出常用的元素，以及本手冊在 Debian 13 VM 中實測時，libvirt 把它們轉成哪些 QEMU 旗標。操作步驟見 [以 libvirt 管理 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/manage-with-libvirt/)。完整的格式見 [Domain XML format](https://libvirt.org/formatdomain.html)。
+
+## 範例
+
+以 `virt-install --import` 匯入 Debian 13 cloud image 後，`virsh dumpxml` 印出的內容的簡化版本。省略的元素例如 UUID，metadata，`<features>`，`<clock>`，控制器，PCI 位址，MAC 位址，`<backingStore>`，guest agent 的 `<channel>`，`<memballoon>`，`<rng>` 與 `<seclabel>`，保留的元素也省略了部分屬性，例如 `index` 與 `portid`:
+
+```xml
+<domain type='kvm'>
+  <name>vm1</name>
+  <memory unit='KiB'>1048576</memory>
+  <vcpu placement='static'>2</vcpu>
+  <os>
+    <type arch='x86_64' machine='pc-q35-10.0'>hvm</type>
+  </os>
+  <cpu mode='host-passthrough' check='none' migratable='on' />
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' />
+      <source file='/var/lib/libvirt/images/vm1.qcow2' />
+      <target dev='vda' bus='virtio' />
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw' />
+      <source file='/var/lib/libvirt/images/vm1-seed.iso' />
+      <target dev='sda' bus='sata' />
+    </disk>
+    <interface type='network'>
+      <source network='default' />
+      <model type='virtio' />
+    </interface>
+    <serial type='pty'>
+      <target type='isa-serial' port='0' />
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0' />
+    </console>
+    <video>
+      <model type='vga' />
+    </video>
+  </devices>
+</domain>
+```
+
+## 元素與 QEMU 旗標
+
+下表的 QEMU 旗標取自上面這台 VM 執行時的命令列 (Debian 13，libvirt 11.3.0，QEMU 10.0)。
+
+| 元素 | 作用 | QEMU 旗標 | virt-install 選項 |
+| --- | --- | --- | --- |
+| `<domain type='kvm'>` | 以 KVM 加速 | `-accel kvm` | `--virt-type kvm` |
+| `<name>` | VM 的名稱 | `-name guest=vm1` | `--name` |
+| `<memory unit='KiB'>` | 記憶體 | `-m size=1048576k` | `--memory`，單位 MiB |
+| `<vcpu>` | vCPU 的數量 | `-smp 2,sockets=2,cores=1,threads=1` | `--vcpus` |
+| `<os><type machine='...'>` | 機器類型 | `-machine pc-q35-10.0,...` | `--machine` |
+| `<cpu mode='host-passthrough'>` | 把主機 CPU 原樣交給 guest | `-cpu host,migratable=on` | `--cpu host-passthrough` |
+| `<disk device='disk'>` 與 `<target bus='virtio'>` | virtio 磁碟 | `-blockdev` 與 `-device virtio-blk-pci` | `--disk <路徑>` |
+| `<disk device='cdrom'>` | 唯讀光碟 | `-blockdev` 與 `-device ide-cd` | `--disk <路徑>,device=cdrom` |
+| `<interface type='network'>` | 接到 libvirt 的虛擬網路 | `-netdev tap,fd=...` 與 `-device virtio-net-pci` | `--network network=default` |
+| `<serial type='pty'>` | serial port，`virsh console` 連到它 | `-chardev pty` 與 `-device isa-serial` | 預設 |
+| `<video><model type='vga'>` | VGA 顯示卡 | `-device VGA` | `--video vga` |
+
+## 其他常用元素
+
+| 元素或屬性 | 作用 | virt-install 選項 |
+| --- | --- | --- |
+| `<os firmware='efi'>` | 以 UEFI 開機，libvirt 自動選擇韌體檔案 | `--boot uefi` |
+| `<cpu mode='host-model'>` | 盡量提供主機 CPU 的功能，遷移前仍能檢查目的主機是否相容 ([Migration CPU model compatibility](https://libvirt.org/drvqemu.html#migration-cpu-model-compatibility)) | `--cpu host-model` |
+| `<driver cache='...'>` | 磁碟的 cache 模式: `none`，`writethrough`，`writeback`，`directsync`，`unsafe` | `--disk <路徑>,cache=none` |
+| `<driver discard='unmap'>` | 把 guest 的 discard 傳給映像檔 | `--disk <路徑>,driver.discard=unmap` |
+| `<interface type='bridge'>` | 接到主機上現有的 bridge | `--network bridge=br0` |
+| `<interface type='user'>` | user-mode 網路，加上 `<backend type='passt'/>` 時改用 passt | `--network user` |
+| `<on_poweroff>`，`<on_reboot>`，`<on_crash>` | guest 關機，重新開機或當機時，libvirt 的動作 | `--events` |
+| `<graphics type='vnc'>` | 以 VNC 存取顯示畫面 | `--graphics vnc` |
+
+([Domain XML format](https://libvirt.org/formatdomain.html)，[virt-install](https://manpages.debian.org/trixie/virt-install/virt-install.1.en.html))
+
+`cache` 的各模式與 QEMU 的 `-drive cache=` 相同，差異見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
+
+## virsh 指令
+
+以 `sudo` 執行時，`virsh` 連到 `qemu:///system`。
+
+| 指令 | 作用 |
+| --- | --- |
+| `virsh list --all` | 列出所有 VM，含已關機的 |
+| `virsh dominfo <名稱>` | 狀態，記憶體，vCPU，是否自動啟動，安全標籤 |
+| `virsh domstate <名稱>` | 只印出狀態，例如 `running` 或 `shut off` |
+| `virsh domifaddr <名稱>` | VM 的網卡與位址，預設讀取 DHCP 租約 |
+| `virsh domblklist <名稱>` | VM 的磁碟與檔案 |
+| `virsh start <名稱>` | 開機 |
+| `virsh shutdown <名稱>` | 請 guest 關機 |
+| `virsh reboot <名稱>` | 請 guest 重新開機 |
+| `virsh destroy <名稱>` | 立刻停止 VM，不刪除定義與磁碟 |
+| `virsh suspend <名稱>`，`virsh resume <名稱>` | 暫停與繼續執行 |
+| `virsh autostart <名稱>` | 主機開機時自動啟動，`--disable` 取消 |
+| `virsh console <名稱>` | 連到 serial console，以 `Ctrl+]` 離開 |
+| `virsh dumpxml <名稱>` | 印出 domain XML |
+| `virsh edit <名稱>` | 編輯 domain XML，下次開機生效 |
+| `virsh define <檔案>` | 從 XML 檔案登錄 VM，不開機 |
+| `virsh undefine <名稱>` | 刪除定義。`--remove-all-storage` 一併刪除 VM 列出的磁碟 |
+| `virsh setmem <名稱> <大小> --config` | 修改記憶體，下次開機生效 |
+| `virsh setvcpus <名稱> <數量> --config` | 修改 vCPU 數量，下次開機生效 |
+| `virsh snapshot-create-as <名稱> <快照>` | 建立快照 |
+| `virsh snapshot-list <名稱>` | 列出快照 |
+| `virsh snapshot-revert <名稱> <快照>` | 回復到快照 |
+| `virsh snapshot-delete <名稱> <快照>` | 刪除快照 |
+| `virsh net-list --all` | 列出虛擬網路 |
+| `virsh net-start <網路>` | 啟動虛擬網路 |
+| `virsh net-autostart <網路>` | 主機開機時啟動虛擬網路 |
+| `virsh net-dumpxml <網路>` | 印出網路的 XML |
+| `virsh pool-list --all` | 列出儲存池 |
+| `virsh vol-list <儲存池>` | 列出儲存池中的 volume |
+
+([virsh](https://www.libvirt.org/manpages/virsh.html))

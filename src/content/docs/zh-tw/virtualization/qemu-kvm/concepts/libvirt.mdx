@@ -1,0 +1,107 @@
+---
+title: libvirt
+description: libvirt 在 QEMU 之上加了一個常駐的管理服務，以 domain XML 保存 VM 的定義，並管理儲存池與虛擬網路。本頁說明 qemu:///system 與 qemu:///session 的差別，以及什麼時候不需要 libvirt。
+sidebar:
+  order: 5
+---
+
+libvirt 是管理 VM 的 API 與常駐服務。`virsh`，`virt-install` 與 virt-manager 都經由它操作 QEMU。前面的頁面直接執行 `qemu-system-x86_64`，VM 的設定只存在命令列中，QEMU 結束後就沒有了。libvirt 把設定存下來，代替你啟動 QEMU，並在主機上準備 QEMU 需要的資源。
+
+## libvirt 加了什麼
+
+| 功能 | 直接執行 QEMU | libvirt |
+| --- | --- | --- |
+| VM 的設定 | 命令列或自己的腳本 | domain XML，`qemu:///system` 存在 `/etc/libvirt/qemu/<名稱>.xml` |
+| 開機與關機 | 自己啟動行程，以 monitor 或 `kill` 停止 | `virsh start`，`virsh shutdown`，`virsh destroy` |
+| 主機開機時啟動 | 自己寫 systemd unit | `virsh autostart` |
+| 磁碟 | 自己管理檔案 | 儲存池與 volume |
+| 網路 | user-mode，或自己以 root 建立 bridge 與 tap | 虛擬網路，含 bridge，DHCP，DNS 與 NAT |
+| 隔離 | QEMU 以你的帳號執行 | QEMU 以專用帳號執行，每台 VM 一個 AppArmor 或 SELinux 標籤 |
+
+在 [以 libvirt 管理 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/manage-with-libvirt/) 的實測中，libvirt 產生的 QEMU 命令列有 `-nodefaults` 與 `-no-user-config`，裝置全部以 `-device` 與 `-blockdev` 逐一列出。網路以 `-netdev tap` 接到 libvirt 預先開好的 tap，傳給 QEMU 的是檔案描述元 (`fd=33`)。QEMU 以 `libvirt-qemu` 帳號執行，AppArmor 標籤是 `libvirt-<VM 的 UUID>`。
+
+`virsh domxml-to-native` 可以把 domain XML 轉成 QEMU 的參數，但這些參數依賴 libvirt 預先開好的檔案描述元與 monitor 上的設定，不能直接拿來執行 QEMU ([QEMU driver](https://libvirt.org/drvqemu.html#converting-from-domain-xml-to-qemu-args))。
+
+## domain XML
+
+libvirt 稱 VM 為 domain。domain XML 描述 VM 的一切: 名稱，記憶體，vCPU，CPU 模型，機器類型，磁碟，網卡，console 與顯示裝置 ([Domain XML format](https://libvirt.org/formatdomain.html))。
+
+| 指令 | 作用 |
+| --- | --- |
+| `virsh dumpxml <名稱>` | 印出 domain XML |
+| `virsh edit <名稱>` | 等同 `dumpxml`，編輯，再 `define`，但會檢查錯誤。下次開機生效 |
+| `virsh define <檔案>` | 從檔案登錄一台 VM，不開機 |
+| `virsh create <檔案>` | 從檔案開出一台 VM。沒有登錄過的 VM 是 transient，`destroy` 後就消失 |
+| `virsh undefine <名稱>` | 刪除 VM 的定義 |
+
+([virsh](https://www.libvirt.org/manpages/virsh.html))
+
+登錄過的 domain 是 persistent，關機後定義仍在。常用元素見 [domain XML 速查](/handbook/zh-tw/virtualization/qemu-kvm/reference/libvirt-xml/)。
+
+## qemu:///system 與 qemu:///session
+
+`virsh` 以一個 URI 選擇連到哪個 libvirt ([QEMU driver](https://libvirt.org/drvqemu.html#connections-to-qemu-driver))。
+
+| | `qemu:///system` | `qemu:///session` |
+| --- | --- | --- |
+| libvirt 以誰執行 | root | 你的帳號 |
+| QEMU 的權限 | 可以比用戶端高，存取主機的區塊裝置，PCI，USB 與網路裝置 | 與你的帳號相同 |
+| 用途 | 伺服器，需要主機資源的 VM | 桌面，磁碟放在家目錄的 VM |
+| 設定檔 | `/etc/libvirt/qemu.conf` | `$XDG_CONFIG_HOME/libvirt/qemu.conf` |
+| 網路 | libvirt 的虛擬網路與 bridge | 沒有 root，不能建立 bridge 或 tap |
+
+([Driver instances](https://libvirt.org/drvqemu.html#driver-instances)，[Location of configuration files](https://libvirt.org/drvqemu.html#location-of-configuration-files))
+
+在 Debian 13 上，一般帳號的 `virsh uri` 是 `qemu:///session`，`sudo virsh uri` 是 `qemu:///system`。兩者的 VM 互相看不到，所以 `virsh list` 找不到一台 VM 時，先確認 URI。`qemu:///system` 的主要 socket 給連線者等同 root shell 的權限 ([Monolithic sockets](https://libvirt.org/daemons.html#monolithic-sockets))。能連到這個 socket 的帳號，就有 root 的權限。
+
+## 服務
+
+libvirt 有兩種服務架構 ([libvirt daemons](https://libvirt.org/daemons.html#monolithic-vs-modular-daemons)):
+
+- monolithic: 一個 `libvirtd` 處理所有的 driver。
+- modular: 每個 driver 一個服務，例如 QEMU 的 `virtqemud`。libvirt 的文件說它在未來會成為預設。
+
+Debian 13 的 libvirt 11.3.0 使用 `libvirtd`，並以 systemd 的 socket activation 啟動它 ([Monolithic systemd integration](https://libvirt.org/daemons.html#monolithic-systemd-integration))。在本手冊的實測中，安裝後 `libvirtd.socket` 在等待連線，`libvirtd.service` 還沒有執行。
+
+## 儲存池
+
+儲存池是 libvirt 管理的一個磁碟位置，其中的檔案是 volume。最常見的是 `dir` 類型，對應一個目錄，volume 可以是 raw 或 qcow2 這類 `qemu-img` 支援的格式 ([Directory pool](https://libvirt.org/storage.html#directory-pool))。
+
+在本手冊的實測中，`virt-install` 為 `/var/lib/libvirt/images/` 建立了名為 `images` 的儲存池。VM 開機後，該目錄中的映像檔擁有者改為 `libvirt-qemu`，所以 QEMU 讀得到它們。`virsh undefine --remove-all-storage` 刪除 VM 列出的 volume，但不刪除 overlay 的基底。
+
+## 虛擬網路
+
+libvirt 的虛擬網路是主機上的一個 bridge，加上 libvirt 啟動的 dnsmasq，提供 DHCP 與 DNS。預設網路 `default` 的主要設定如下:
+
+```xml
+<network>
+  <name>default</name>
+  <forward mode="nat" />
+  <bridge name="virbr0" stp="on" delay="0" />
+  <ip address="192.168.122.1" netmask="255.255.255.0">
+    <dhcp>
+      <range start="192.168.122.2" end="192.168.122.254" />
+    </dhcp>
+  </ip>
+</network>
+```
+
+`<forward mode="nat">` 讓 guest 經由主機的路由連到外部網路，位址轉換成主機的位址 ([Network XML format](https://libvirt.org/formatnetwork.html))。主機直接連得到 `192.168.122.0/24` 中的 guest，不需要 port forwarding。外部的電腦不能主動連到 guest ([Virtual Networking](https://wiki.libvirt.org/VirtualNetworking.html))。網路的定義存在 `/etc/libvirt/qemu/networks/`。
+
+在 Debian 13 上，安裝 libvirt 後 `default` 網路沒有啟動，也沒有設定自動啟動。以 `virsh net-start default` 與 `virsh net-autostart default` 啟用它。
+
+## 什麼時候不需要 libvirt
+
+直接執行 QEMU 的情況:
+
+- VM 只活一次，例如 CI 中的測試。[Nacre](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/scripts/tests/test_iso_vm.py) 的安裝測試在 GitHub Actions 中直接以 `qemu-system-x86_64` 開機並安裝 Arch Linux。
+- 沒有 root，或不想在主機上執行系統服務。user-mode 網路與 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) 不需要 libvirt。
+- 要完全掌握 QEMU 的旗標。
+
+改用 libvirt 的情況:
+
+- VM 要長期存在，跟著主機開機啟動。
+- VM 要接到 bridge，或需要 DHCP，DNS 與 NAT 都由主機管理的網路。
+- 以 virt-manager 操作，或從另一台機器以 `qemu+ssh://` 管理。
+
+一台工作站上兩者可以並存。Nacre 的 [virtualization 模組](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/virtualization/module.nix) 把部署的帳號加進 `kvm` 群組，讓直接執行的 QEMU 能使用 KVM。啟用 virt-manager 時，它也啟用 `libvirtd.socket`。它的防火牆規則允許 `virbr*` bridge 上的 DHCP 與 DNS。
