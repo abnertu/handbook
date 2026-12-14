@@ -1,0 +1,99 @@
+---
+title: QEMU 旗標速查
+description: 本手冊用到的 qemu-system-x86_64 旗標與 qemu-img 子指令，各附上說明它的頁面與官方文件。
+sidebar:
+  order: 2
+---
+
+`qemu-system-x86_64` 沒有 `-accel` 時以 TCG 執行，不使用 KVM ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#沒有-kvm-時-tcg))，所以下面的組合寫上 `-accel kvm`。下表列出本手冊用到的 QEMU 旗標與 `qemu-img` 子指令。完整的清單見 [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html) 與 [qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html)。本手冊實測的版本是 QEMU 11.1.4。
+
+## 一個常用的組合
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=vm.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:serial.log -daemonize -pidfile vm.pid
+```
+
+每個旗標的說明見 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)。
+
+## 機器與 CPU
+
+| 旗標 | 作用 | 說明 |
+| --- | --- | --- |
+| `-machine q35` | 機器類型。`q35` 是目前版本的別名 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-accel kvm` | 以 KVM 執行 guest 的指令。`-accel tcg` 以軟體翻譯 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
+| `-enable-kvm` | 與 `-accel kvm` 相同 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
+| `-cpu host` | 把主機 CPU 的功能交給 guest。需要 KVM，以 TCG 開機時 QEMU 拒絕這個模型 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-cpu max` | 加速器能提供的所有 CPU 功能。TCG 不能使用 `-cpu host`，改用它 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-cpu EPYC-Genoa`，`-cpu qemu64` | 具名的 CPU 模型 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-m 1G` | 記憶體 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-smp 2` | vCPU 的數量 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-name bench,debug-threads=on` | VM 的名稱。`debug-threads=on` 以用途命名 QEMU 的執行緒，例如 `CPU 0/KVM` | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+
+([Standard options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))
+
+## 磁碟
+
+| 旗標或選項 | 作用 | 說明 |
+| --- | --- | --- |
+| `-drive if=virtio,file=<檔案>,format=qcow2` | 以 virtio 磁碟接上映像檔。寫明 `format` 時，QEMU 不從檔案內容判斷格式 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-drive ...,readonly=on` | 唯讀 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-drive ...,cache=none` | cache 模式: `writeback` (預設)，`none`，`writethrough`，`directsync`，`unsafe` | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `-drive ...,aio=io_uring` | 非同步 I/O 的方式: `threads` (預設)，`native`，`io_uring`。`native` 要搭配 `cache=none` 或 `directsync` | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-drive ...,discard=unmap` | 把 guest 的 discard 交給主機的檔案系統，overlay 才會變小 | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `-drive if=none,id=<名稱>,...` | 只建立後端，由 `-device` 接上 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-device virtio-blk-pci,drive=<名稱>` | virtio 磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-device ide-hd,drive=<名稱>` | 接到 q35 的 AHCI 控制器的 SATA 磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-device ...,bootindex=0` | 開機順序，數字小的先試 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-device ...,serial=<字串>` | 磁碟的序號，guest 以它找到這顆磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-drive if=pflash,format=raw,file=<檔案>` | UEFI 韌體 (OVMF) 的程式碼與變數 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-snapshot` | 所有磁碟的寫入存到暫時的檔案，QEMU 結束時丟掉 | [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) |
+
+([Block device options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)，[bootindex](https://www.qemu.org/docs/master/system/bootindex.html))
+
+## 網路
+
+| 旗標或選項 | 作用 | 說明 |
+| --- | --- | --- |
+| `-nic user,model=virtio-net-pci` | user-mode 網路與 virtio 網卡 | [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) |
+| `-nic user,...,hostfwd=tcp:127.0.0.1:2222-:22` | 把主機 `127.0.0.1` 的 port 2222 轉到 guest 的 port 22 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-nic user,...,restrict=on` | guest 連不到主機與外部網路，`hostfwd` 不受影響 | [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) |
+| `-nic passt,...,tcp-ports=127.0.0.1/2222:22` | 以 passt 取代 user-mode 網路 | [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) |
+| `-nic none` | 不建立網卡 | [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) |
+| `-netdev dgram,id=<名稱>,local.*=...,remote.*=...` | 以 UDP 與另一個 QEMU 交換封包 | [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) |
+| `-device virtio-net-pci,netdev=<名稱>,mac=<位址>` | 把網卡接到 `-netdev` 建立的後端 | [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) |
+
+([Network options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))
+
+## 顯示，console 與行程
+
+| 旗標 | 作用 | 說明 |
+| --- | --- | --- |
+| `-display none` | 不開視窗 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-nographic` | 不開視窗，serial port 與 monitor 共用終端機。`Ctrl+a x` 結束 QEMU | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-serial file:serial.log` | 把 serial port 的輸出寫到檔案 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-monitor stdio` | QEMU monitor 在終端機 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
+| `-monitor unix:monitor.sock,server=on,wait=off` | QEMU monitor 在一個 UNIX socket 上等待連線 | [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) |
+| `-nodefaults` | 不建立預設裝置，例如 VGA 與 CD-ROM | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-daemonize` | 初始化完成後轉到背景執行 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+| `-pidfile vm.pid` | 把 QEMU 的 PID 寫到檔案，QEMU 結束時刪除它 | [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) |
+
+([Display options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-3)，[Debug/Expert options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-9))
+
+## qemu-img
+
+| 指令 | 作用 | 說明 |
+| --- | --- | --- |
+| `qemu-img create -f qcow2 -F qcow2 -b <基底> <overlay> 10G` | 建立以 `<基底>` 為 backing file 的 overlay | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `qemu-img create -f raw -o preallocation=full <檔案> 1G` | 建立 raw 映像檔，並寫入整個檔案 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `qemu-img info <檔案>` | 格式，虛擬大小，實際大小與 backing file | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `qemu-img info -U <檔案>` | 讀取執行中的 VM 正在使用的映像檔，不取得鎖 | [練習 2](/handbook/zh-tw/virtualization/qemu-kvm/labs/02-overlay-and-reset/) |
+| `qemu-img convert -c -O qcow2 <來源> <目的>` | 轉換格式，`-c` 壓縮，並合併 backing chain | [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) |
+| `qemu-img snapshot -c <名稱> <檔案>` | 建立內部快照，`-l` 列出，`-a` 回復，`-d` 刪除 | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `qemu-img commit <overlay>` | 把 overlay 的內容寫回 backing file | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `qemu-img check <檔案>` | 檢查 qcow2 的一致性 | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+
+([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html))

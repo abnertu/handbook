@@ -34,7 +34,7 @@ du -h raw.img empty.qcow2
 
 Debian 的 cloud image 是 qcow2: guest 看到 3 GiB 的磁碟，檔案只有 328 MiB。`qemu-img check` 顯示它的資料區塊有 94.85% 是壓縮的。
 
-開機時以 `format=` 寫明格式。沒有寫明時，QEMU 從檔案的內容判斷格式。QEMU 的文件建議以 `format=raw` 避免解讀不可信任的格式標頭 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1))。guest 能寫入 raw 磁碟的每一個位元組，包括開頭，所以它可以在那裡寫入看起來像 qcow2 標頭的資料。
+開機時以 `format=` 寫明格式。沒有寫明時，QEMU 從檔案的內容判斷格式。QEMU 的文件說 `format=raw` 可以避免解讀不可信任的格式標頭 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1))。guest 能寫入 raw 磁碟的每一個位元組，包括開頭，所以它可以在那裡寫入看起來像 qcow2 標頭的資料。
 
 ## backing file 與 overlay
 
@@ -98,9 +98,9 @@ QEMU 的文件警告，不要以 `qemu-img` 修改執行中的 VM 正在使用�
 - `cache.direct=on`: 讀寫不經過主機的 page cache。
 - `cache.no-flush=on`: QEMU 忽略 flush，資料可以一直留在 cache 中。
 
-只要 guest 在需要時正確地 flush，預設的 `writeback` 就是安全的。guest 沒有正確處理磁碟的寫入快取時，主機當機或斷電可能讓 guest 的資料毀損。
+只要 guest 在需要時正確地 flush，預設的 `writeback` 就是安全的。guest 沒有正確處理磁碟的寫入 cache 時，主機當機或斷電可能讓 guest 的資料毀損。
 
-`unsafe` 在主機當機或斷電時，映像檔多半會無法使用。`-snapshot` 一律使用 `unsafe`。它的寫入在 QEMU 結束時本來就會丟掉，所以不受影響。其他情況只在映像檔用完就刪除時才考慮 `unsafe`，例如 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/)。
+`unsafe` 在主機當機或斷電時，映像檔多半會無法使用。`-snapshot` 一律使用 `unsafe`。它的寫入在 QEMU 結束時本來就會丟掉，所以不受影響。其他情況只在映像檔用完就刪除時才考慮 `unsafe`，例如 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/)。各模式在本手冊主機上的量測見 [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/#磁碟控制器與-cache-模式)。
 
 ## discard
 

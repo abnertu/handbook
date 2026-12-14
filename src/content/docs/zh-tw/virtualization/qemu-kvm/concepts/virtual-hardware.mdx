@@ -18,7 +18,7 @@ sidebar:
 00:1f.3 SMBus: Intel Corporation 82801I (ICH9 Family) SMBus Controller (rev 02)
 ```
 
-這些裝置都由 QEMU 模擬，沒有一個是主機的硬體。主機橋接器，LPC，SATA 與 SMBus 控制器屬於 `q35` 的 Q35 與 ICH9 晶片組，網卡與兩個磁碟來自 `-nic` 與兩個 `-drive`。VGA 則是 QEMU 的預設裝置: 沒有 `-nodefaults` 時，QEMU 加上 VGA，CD-ROM 等預設裝置 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-9))，guest 也因此在 SATA 控制器上看到一台 1024 MiB 的光碟機 `sr0`。
+這些裝置都由 QEMU 模擬，沒有一個是主機的硬體。主機橋接器，LPC，SATA 與 SMBus 控制器屬於 `q35` 的 Q35 與 ICH9 晶片組，網卡與兩個磁碟來自 `-nic` 與兩個 `-drive`。VGA 則是 QEMU 的預設裝置: 沒有 `-nodefaults` 時，QEMU 加上 VGA，CD-ROM 等預設裝置 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-9))，guest 也因此看到一台沒有光碟的光碟機 `sr0`。
 
 ## 機器類型
 
@@ -29,7 +29,7 @@ sidebar:
 | `pc` | i440FX 與 PIIX3 | QEMU 11.1 的預設類型，是 `pc-i440fx-11.1` 的別名 |
 | `q35` | Q35 與 ICH9 | `pc-q35-11.1` 的別名 |
 
-`pc` 模擬 1996 年的 i440FX 主機橋接器與 PIIX3 PCI 至 ISA 橋接器 ([i440fx PC](https://www.qemu.org/docs/master/system/i386/pc.html))。QEMU 的 PCI Express 功能只在 `q35` 上可用，其他機器類型不使用 PCIe ([PCI EXPRESS GUIDELINES](https://github.com/qemu/qemu/blob/master/docs/pcie.txt))。所以本手冊寫 `-machine q35`，沒有寫時 QEMU 使用 `pc`。
+`pc` 模擬 1996 年的 i440FX 主機橋接器與 PIIX3 PCI 至 ISA 橋接器 ([i440fx PC](https://www.qemu.org/docs/master/system/i386/pc.html))。QEMU 的 PCI Express 功能只在 `q35` 上可用，其他機器類型不使用 PCIe ([PCI EXPRESS GUIDELINES](https://github.com/qemu/qemu/blob/73962cc5f06a3f946fe58fb227600c113cb9c90d/docs/pcie.txt))。所以本手冊寫 `-machine q35`，沒有寫時 QEMU 使用 `pc`。
 
 `pc-q35-11.1` 這類帶版本的名稱是為了 live migration: QEMU 的每個版本都加入一個新的帶版本機器類型，新版本也支援舊版本的類型，VM 才能遷移到升級後的主機 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))。QEMU 11.1.4 支援 18 個 `pc-q35-` 版本，最舊的是已棄用的 `pc-q35-5.2`。不做 live migration 的 VM 直接寫 `q35`，每次都取得目前版本的類型。
 
@@ -52,19 +52,19 @@ qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=0
 qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=07h,ecx=00h].ECX.la57 [bit 16]
 ```
 
-不寫 `-cpu` 時，x86_64 的 guest 使用 `qemu64`。QEMU 的文件強烈建議不要使用它，因為 guest 會暴露在多種 CPU 硬體漏洞之下 ([Default x86 CPU models](https://www.qemu.org/docs/master/system/i386/cpu.html#default-x86-cpu-models))。另一個名稱 `max` 啟用加速器在這台主機上支援的所有功能。只在一台主機上執行的 VM 用 `-cpu host`，要遷移的 VM 選一個每台主機都支援的具名模型。
+不寫 `-cpu` 時，x86_64 的 guest 使用 `qemu64`。QEMU 的文件強烈建議不要使用它，因為 guest 會暴露在多種 CPU 硬體漏洞之下 ([Default x86 CPU models](https://www.qemu.org/docs/master/system/i386/cpu.html#default-x86-cpu-models))。另一個名稱 `max` 啟用加速器在這台主機上支援的所有功能。只在一台主機上執行的 VM 用 `-cpu host`，要遷移的 VM 選一個每台主機都支援的具名模型。CPU 模型對加密速度的影響見 [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/#cpu-模型)。
 
 ## virtio
 
 上面的 `lspci` 中，網卡與磁碟是 `Virtio network device` 與 `Virtio block device`。QEMU 也能模擬真實的硬體，例如 Intel 的 `e1000` 網卡或 IDE 磁碟，`qemu-system-x86_64 -device help` 列出所有裝置。
 
-模擬真實硬體時，guest 使用該硬體的驅動程式，依照硬體的規格讀寫裝置的暫存器。這些暫存器在 I/O port 或 MMIO 位址上，KVM 無法處理的每次存取都讓 `KVM_RUN` 返回，由 QEMU 模擬，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO` ([The Definitive KVM API Documentation](https://docs.kernel.org/virt/kvm/api.html))。virtio 是為虛擬環境訂的標準裝置介面。驅動程式把請求放進 guest 記憶體中的 virtqueue，再通知裝置有新的請求。裝置可以要求驅動程式暫時不要通知，例如在它還在處理先前的請求時 ([Virtual I/O Device (VIRTIO) Version 1.3](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html))。所以驅動程式不必為每個請求通知一次。guest 需要 virtio 的驅動程式。Debian 13 的 cloud kernel 有 `virtio_blk` 與 `virtio_net`。
+模擬真實硬體時，guest 使用該硬體的驅動程式，依照硬體的規格讀寫裝置的暫存器。這些暫存器在 I/O port 或 MMIO 位址上，KVM 無法處理的每次存取都讓 `KVM_RUN` 返回，由 QEMU 模擬，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO` ([The Definitive KVM API Documentation](https://docs.kernel.org/virt/kvm/api.html))。virtio 是為虛擬環境訂的標準裝置介面。驅動程式把請求放進 guest 記憶體中的 virtqueue，再通知裝置有新的請求。裝置可以要求驅動程式暫時不要通知 ([Virtual I/O Device (VIRTIO) Version 1.3](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html))。所以驅動程式不必為每個請求通知一次。guest 需要 virtio 的驅動程式。Debian 13 的 cloud kernel 有 `virtio_blk` 與 `virtio_net`。
 
 ## 韌體
 
 guest 開機時先執行韌體，再由韌體載入開機程式。QEMU 預設的韌體是 SeaBIOS，一個傳統 BIOS 的實作。前面的 guest 中，`/sys/class/dmi/id/bios_vendor` 是 `SeaBIOS`，`/sys/firmware/efi` 不存在。
 
-要以 UEFI 開機時，改用 OVMF，也就是 EDK II 給 QEMU 的 UEFI 韌體。OVMF 分成兩個檔案，各以一個 `pflash` 磁碟接上: 程式碼唯讀，變數存放區是每台 VM 自己的一份複本 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/master/OvmfPkg/README))。Arch Linux 的 `edk2-ovmf` 套件把它們放在 `/usr/share/edk2/x64/`:
+要以 UEFI 開機時，改用 OVMF，也就是 EDK II 給 QEMU 的 UEFI 韌體。OVMF 分成兩個檔案，各以一個 `pflash` 磁碟接上: 程式碼唯讀，變數存放區是每台 VM 自己的一份複本 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/863d89f31f0084b505f53335c371cd8a706460bb/OvmfPkg/README))。Arch Linux 的 `edk2-ovmf` 套件把它們放在 `/usr/share/edk2/x64/`:
 
 ```sh
 cp /usr/share/edk2/x64/OVMF_VARS.4m.fd vars.fd

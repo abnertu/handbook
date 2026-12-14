@@ -12,9 +12,9 @@ sidebar:
 | 元件 | 在哪裡執行 | 負責 |
 | --- | --- | --- |
 | KVM | Linux kernel 的模組 `kvm`，加上 `kvm_intel` 或 `kvm_amd` | 用 CPU 的虛擬化擴充 (Intel VT 或 AMD-V) 執行 guest 的指令 |
-| QEMU | 使用者空間的一般行程 | 模擬 guest 看到的機器: 晶片組，磁碟，網卡與韌體，並為每個 vCPU 建立一個執行緒 |
+| QEMU | 使用者空間的一般行程 | 模擬 guest 看到的晶片組，磁碟與網卡，載入韌體，並為每個 vCPU 建立一個執行緒 |
 
-KVM 的核心是 `kvm.ko`，CPU 相關的部分在 `kvm-intel.ko` 或 `kvm-amd.ko` ([KVM](https://linux-kvm.org/page/Main_Page))。本手冊的主機是 AMD Ryzen 7 7700，`lsmod` 列出 `kvm_amd` 與 `kvm`。
+KVM 的主要模組是 `kvm.ko`，CPU 相關的部分在 `kvm-intel.ko` 或 `kvm-amd.ko` ([KVM](https://linux-kvm.org/page/Main_Page))。本手冊的主機是 AMD Ryzen 7 7700，`lsmod` 列出 `kvm_amd` 與 `kvm`。
 
 ## QEMU 怎麼使用 KVM
 
@@ -35,9 +35,9 @@ anon_inode:kvm-vcpu:1
 anon_inode:kvm-vm
 ```
 
-行程開著 `/dev/kvm`，一個 VM 的檔案與兩個 vCPU 的檔案。`CPU 0/KVM` 與 `CPU 1/KVM` 是兩個 vCPU 的執行緒。KVM 的文件建議 vCPU 的 ioctl 由建立這個 vCPU 的執行緒發出，換了執行緒，第一個 ioctl 會變慢。guest 的指令在 vCPU 的執行緒上由 CPU 直接執行。guest 執行了 KVM 無法處理的 I/O port 或 MMIO 存取時，`KVM_RUN` 返回，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO`。QEMU 模擬這次存取，再以下一次 `KVM_RUN` 繼續執行 guest。
+行程開著 `/dev/kvm`，一個 VM 的檔案與兩個 vCPU 的檔案。`CPU 0/KVM` 與 `CPU 1/KVM` 是兩個 vCPU 的執行緒。KVM 的文件建議 vCPU 的 ioctl 由建立這個 vCPU 的執行緒發出，換了執行緒，第一個 ioctl 可能變慢。guest 的指令在 vCPU 的執行緒上由 CPU 直接執行。guest 執行了 KVM 無法處理的 I/O port 或 MMIO 存取時，`KVM_RUN` 返回，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO`。QEMU 模擬這次存取，再以下一次 `KVM_RUN` 繼續執行 guest。
 
-從主機看，vCPU 是 QEMU 行程中的一般執行緒，`ps -T` 就列得出來。guest 也知道自己在 KVM 上: Debian 的 kernel 在開機時印出 `Booting paravirtualized kernel on KVM`，時鐘來源是 `kvm-clock`。
+guest 也知道自己在 KVM 上: Debian 的 kernel 在開機時印出 `Booting paravirtualized kernel on KVM`，時鐘來源是 `kvm-clock`。
 
 ## 沒有 KVM 時: TCG
 
@@ -53,9 +53,9 @@ kvm support: disabled
 kvm support: enabled
 ```
 
-所以在 KVM 主機上也要寫 `-accel kvm`。`-enable-kvm` 是較短的寫法，效果相同。在本手冊的主機上以同一個映像檔與 2 個 vCPU 開機，從啟動 QEMU 到可以 SSH 登入，KVM 需要 8 秒，TCG 需要 28 秒。TCG 下 vCPU 的執行緒名稱是 `CPU 0/TCG`，guest 的 `systemd-detect-virt` 印出 `qemu` 而不是 `kvm`。
+所以在 KVM 主機上也要寫 `-accel kvm`。`-enable-kvm` 是較短的寫法，效果相同。在本手冊的主機上以同一個映像檔與 2 個 vCPU 開機，從啟動 QEMU 到可以 SSH 登入，KVM 需要 8 秒，TCG 需要 28 秒。TCG 下 vCPU 的執行緒名稱是 `CPU 0/TCG`，guest 的 `systemd-detect-virt` 印出 `qemu` 而不是 `kvm`。CPU 計算的速度差距見 [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/#kvm-與-tcg)。
 
-TCG 的用處是在沒有 KVM 的環境執行 guest，例如沒有 `/dev/kvm` 的 CI 或容器，或執行其他 CPU 架構的 guest。`-accel kvm -accel tcg` 讓 QEMU 在 KVM 無法初始化時改用 TCG ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))。代價是改用 TCG 時 VM 照樣開機，只在 stderr 留下錯誤訊息，開機到可以登入的時間卻是 KVM 的 3.5 倍。需要 KVM 的速度時，只寫 `-accel kvm`，讓 QEMU 在無法使用 KVM 時直接結束。
+TCG 的用處是在沒有 KVM 的環境執行 guest，例如沒有 `/dev/kvm` 的 CI 或容器，或執行其他 CPU 架構的 guest。`-accel kvm -accel tcg` 讓 QEMU 在 KVM 無法初始化時改用 TCG ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))。代價是改用 TCG 時 VM 照樣開機，只在 stderr 留下錯誤訊息，開機到可以登入的時間卻是 KVM 的 3.5 倍。改用 TCG 時也失去 VM 的隔離保證，見 [VM 與容器的隔離邊界](#vm-與容器的隔離邊界)。需要 KVM 時，只寫 `-accel kvm`，讓 QEMU 在無法使用 KVM 時直接結束。
 
 ## `/dev/kvm` 的權限
 
@@ -64,9 +64,9 @@ TCG 的用處是在沒有 KVM 的環境執行 guest，例如沒有 `/dev/kvm` �
 | 發行版 | 規則 | 結果 |
 | --- | --- | --- |
 | Arch Linux | `KERNEL=="kvm", GROUP="kvm", MODE="0666"` | 每個帳號都能使用 KVM |
-| Debian 13 | `KERNEL=="kvm", GROUP="kvm", MODE="0660"` | `kvm` 群組的帳號能使用 |
+| Debian 13 | `KERNEL=="kvm", GROUP="kvm", MODE="0660"` 與 `SUBSYSTEM=="misc", KERNEL=="kvm", TAG+="uaccess"` | `kvm` 群組的帳號，以及本機 seat 上使用中的 session 能使用 |
 
-在 Debian 13 上，不在 `kvm` 群組的帳號以 SSH 登入後執行 QEMU:
+`uaccess` 讓 seat 上使用中的 session 取得裝置的權限 ([sd-login](https://www.freedesktop.org/software/systemd/man/latest/sd-login.html))。SSH 的 session 不在 seat 上，所以在 Debian 13 上，不在 `kvm` 群組的帳號以 SSH 登入後執行 QEMU:
 
 ```text
 qemu-system-x86_64: -accel kvm: Could not access KVM kernel module: Permission denied
@@ -86,6 +86,6 @@ kvm support: enabled
 
 ## VM 與容器的隔離邊界
 
-容器內的行程直接對主機的 kernel 發出系統呼叫，所以主機 kernel 的漏洞可以從容器內觸發。VM 內的行程對 guest 的 kernel 發出系統呼叫。guest 的 kernel 即使被攻破，攻擊者拿到的也只是 guest 的 root。要影響主機，還要再利用 KVM 或 QEMU 模擬的裝置的漏洞。QEMU 的安全文件把 guest 列為不受信任的來源: 模擬裝置的漏洞可能讓 guest 在 QEMU 行程中執行程式碼，取得 QEMU 行程在主機上的權限。所以 QEMU 行程必須以不具特權的帳號執行 ([Security](https://www.qemu.org/docs/master/system/security.html))。本手冊的 VM 都以一般帳號執行。
+容器內的行程直接對主機的 kernel 發出系統呼叫，所以主機 kernel 的漏洞可以從容器內觸發。VM 內的行程對 guest 的 kernel 發出系統呼叫。guest 的 kernel 即使被攻破，攻擊者拿到的也只是 guest 的 root。要影響主機，還要再利用 KVM 或 QEMU 模擬的裝置的漏洞。這個邊界只在使用 KVM 這類加速器時成立。以 TCG 執行時，QEMU 的文件說不能依賴 QEMU 隔離 guest ([Non-virtualization Use Case](https://www.qemu.org/docs/master/system/security.html#non-virtualization-use-case))。QEMU 的安全文件把 guest 列為不受信任的來源: 模擬裝置的漏洞可能讓 guest 在 QEMU 行程中執行程式碼，取得 QEMU 行程在主機上的權限。所以 QEMU 行程必須以不具特權的帳號執行 ([Security](https://www.qemu.org/docs/master/system/security.html))。本手冊的 VM 都以一般帳號執行。
 
 隔離的代價是每台 VM 都要執行一個完整的作業系統。`-m 1024` 的 VM 開機，並由 cloud-init 安裝一個套件後，QEMU 行程的常駐記憶體 (RSS) 是 783980 kB，約 766 MiB。容器只是主機上的一個行程，不需要另一個 kernel 與它的服務。要執行不信任的程式碼，或需要另一個 kernel 時，用 VM。只是要隔離自己信任的服務時，容器的成本低得多。
