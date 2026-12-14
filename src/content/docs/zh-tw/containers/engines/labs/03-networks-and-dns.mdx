@@ -1,0 +1,235 @@
+---
+title: "練習 3: 網路與 DNS"
+description: 建立自訂網路，讓容器以名稱互相連線，比較預設網路的差別，再從 network namespace 與 nftables 規則找出 veth，bridge 與 port 發布的實際設定。
+sidebar:
+  label: "3. 網路與 DNS"
+  order: 3
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+:::
+
+同一台主機上的兩個容器，在自訂網路中可以用容器名稱互相連線，在預設網路中不行。本練習在 Podman 與 Docker 各建立一個自訂網路，找出負責名稱解析的 DNS 伺服器，再從主機與 network namespace 找出連接容器的 veth，bridge 與 port 發布的規則。
+
+## 目標
+
+完成後你能:
+
+- 建立自訂網路，讓容器以名稱互相連線。
+- 說明預設網路為什麼無法以名稱連線。
+- 找出容器的 veth 在主機上的另一端，以及它連接的 bridge。
+- 找出 port 發布在 nftables 中的 DNAT 規則。
+
+## 先決條件
+
+- 一台裝有 Podman，Docker，nftables 與 curl 的 Linux VM，你有 sudo 權限。lab 使用 Debian 13。
+- 讀過 [網路](/handbook/zh-tw/containers/engines/concepts/networking/)。
+
+## 步驟
+
+<Steps>
+  1. 在兩個引擎各建立一個名為 `labnet` 的網路，讀取它的子網路與 DNS 設定:
+
+     ```sh
+     podman network create labnet
+     podman network inspect labnet --format '{{range .Subnets}}{{.Subnet}} gateway={{.Gateway}}{{end}} dns={{.DNSEnabled}}'
+     ```
+
+     ```text
+     labnet
+     10.89.0.0/24 gateway=10.89.0.1 dns=true
+     ```
+
+     ```sh
+     sudo docker network create labnet
+     sudo docker network inspect labnet --format '{{(index .IPAM.Config 0).Subnet}} gateway={{(index .IPAM.Config 0).Gateway}}'
+     ```
+
+     ```text
+     …
+     172.18.0.0/16 gateway=172.18.0.1
+     ```
+
+     預期輸出中的 `…` 代表省略的行，或每次不同的 ID，編號與位址。
+
+  2. 在兩個網路各啟動一個名為 `web` 的 nginx:
+
+     ```sh
+     podman run -d --name web --network labnet docker.io/nginx/nginx-unprivileged:1.30-alpine
+     sudo docker run -d --name web --network labnet docker.io/nginx/nginx-unprivileged:1.30-alpine
+     ```
+
+  3. 從同一個網路中的另一個容器，以名稱 `web` 連線。先看 Podman:
+
+     ```sh
+     podman run --rm --network labnet docker.io/library/alpine:3.25 sh -c 'cat /etc/resolv.conf; wget -qO- http://web:8080 | grep title'
+     ```
+
+     ```text
+     search dns.podman
+     nameserver 10.89.0.1
+     <title>Welcome to nginx!</title>
+     ```
+
+     容器的 DNS 伺服器是網路的 gateway `10.89.0.1`。在那裡回答的是 Podman 為這個網路啟動的 aardvark-dns:
+
+     ```sh
+     pgrep -a aardvark-dns
+     ```
+
+     ```text
+     … /usr/lib/podman/aardvark-dns --config … -p 53 run
+     ```
+
+     再看 Docker:
+
+     ```sh
+     sudo docker run --rm --network labnet docker.io/library/alpine:3.25 sh -c 'grep -v "^#" /etc/resolv.conf; wget -qO- http://web:8080 | grep title'
+     ```
+
+     ```text
+     nameserver 127.0.0.11
+     …
+     <title>Welcome to nginx!</title>
+     ```
+
+     `127.0.0.11` 是 Docker 的內嵌 DNS 伺服器，它在容器自己的 network namespace 中回答 ([DNS services](https://docs.docker.com/engine/network/#dns-services))。
+
+  4. 改在預設網路中啟動用戶端，名稱 `web` 無法解析:
+
+     {/* lab: exit=1 */}
+
+     ```sh
+     podman run --rm docker.io/library/alpine:3.25 wget -qO- http://web:8080
+     ```
+
+     ```text
+     wget: bad address 'web:8080'
+     ```
+
+     {/* lab: exit=1 */}
+
+     ```sh
+     sudo docker run --rm docker.io/library/alpine:3.25 wget -qO- http://web:8080
+     ```
+
+     ```text
+     wget: bad address 'web:8080'
+     ```
+
+     rootless Podman 的預設網路是 pasta ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))，Docker 的預設網路是 `bridge`，其中的容器只能以 IP 位址互相連線 ([Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/))。兩者都不提供容器名稱的 DNS。
+
+  5. 找出 Docker 容器的 veth。容器中的 `eth0@ifN` 表示它的另一端是主機上編號 N 的介面:
+
+     ```sh
+     PID=$(sudo docker inspect --format '{{.State.Pid}}' web)
+     sudo nsenter -t "$PID" -n ip -br addr show eth0
+     BR="br-$(sudo docker network inspect --format '{{printf "%.12s" .Id}}' labnet)"
+     ip -o link show master "$BR" | cut -d ' ' -f 1,2,9
+     ```
+
+     ```text
+     eth0@if…         UP             172.18.0.2/16
+     …: veth…@if…: br-…
+     ```
+
+     主機上這個 veth 的編號就是 N，它連接到 `labnet` 的 bridge。bridge 的名稱是 `br-` 加上網路 ID 的前 12 個字元。
+
+  6. 找出 rootless Podman 的 bridge。在主機上建立 bridge 需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有，所以 Podman 把自訂網路放在使用者的 rootless network namespace 中:
+
+     ```sh
+     podman unshare --rootless-netns ip -br addr
+     ```
+
+     ```text
+     lo               UNKNOWN        127.0.0.1/8 ::1/128
+     enp0s3           UNKNOWN        10.0.2.15/24 …
+     podman1          UP             10.89.0.1/24 …
+     veth0@if2        UP             …
+     ```
+
+     `podman1` 是 `labnet` 的 bridge，`10.89.0.1` 是 aardvark-dns 監聽的位址。`enp0s3` 是 pasta 建立的介面，這個 namespace 經由它連出主機。主機上的 `enp0s3` 有相同的位址:
+
+     ```sh
+     ip -br addr show enp0s3
+     ```
+
+     ```text
+     enp0s3           UP             10.0.2.15/24 …
+     ```
+
+     主機上沒有 `podman1`:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     ip link show podman1
+     ```
+
+     ```text
+     Device "podman1" does not exist.
+     ```
+
+  7. 發布一個 port，找出它的 DNAT 規則。Docker 把規則寫進主機的 `ip nat` 表格:
+
+     ```sh
+     sudo docker run -d --name pub --network labnet -p 127.0.0.1:8081:8080 docker.io/nginx/nginx-unprivileged:1.30-alpine
+     sudo nft list chain ip nat DOCKER | grep dnat
+     pgrep -a docker-proxy
+     ```
+
+     ```text
+     …
+     … tcp dport 8081 … dnat to 172.18.0.…:8080
+     … /usr/sbin/docker-proxy -proto tcp -host-ip 127.0.0.1 -host-port 8081 -container-ip 172.18.0.… -container-port 8080
+     ```
+
+     DNAT 規則轉送從其他介面進來的封包。從主機本身連往 `127.0.0.1` 的連線由 `docker-proxy` 轉送，因為 dockerd 的 `--userland-proxy` 預設開啟 ([dockerd](https://docs.docker.com/reference/cli/dockerd/))。rootless Podman 的規則在 rootless network namespace 中 netavark 的表格。`podman unshare --rootless-netns` 在這個 namespace 中執行指令 ([`podman-unshare(1)`](https://docs.podman.io/en/latest/markdown/podman-unshare.1.html#rootless-netns)):
+
+     ```sh
+     podman run -d --name pub --network labnet -p 127.0.0.1:8080:8080 docker.io/nginx/nginx-unprivileged:1.30-alpine
+     podman unshare --rootless-netns /usr/sbin/nft list tables
+     podman unshare --rootless-netns /usr/sbin/nft list table inet netavark | grep 'dnat ip to'
+     ```
+
+     ```text
+     …
+     table inet netavark
+     ip daddr 127.0.0.1 tcp dport 8080 dnat ip to 10.89.0.…:8080
+     ```
+</Steps>
+
+## 確認結果
+
+從主機連線兩個發布的 port:
+
+```sh
+curl -s http://127.0.0.1:8080/ | grep title
+curl -s http://127.0.0.1:8081/ | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+<title>Welcome to nginx!</title>
+```
+
+## 清理
+
+```sh
+podman rm -f -t 0 web pub
+podman network rm labnet
+sudo docker rm -f web pub
+sudo docker network rm labnet
+```
+
+## 延伸挑戰
+
+- 以 `--internal` 建立網路，讓其中的容器連不出主機。哪些規則或介面因此不同?
+- 以 `network connect` 把 `web` 同時接上兩個網路，容器中多了哪個介面?
+- 以 `--network host` 啟動 nginx，它監聽的是哪個 network namespace?

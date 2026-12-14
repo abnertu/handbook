@@ -1,0 +1,204 @@
+---
+title: 以 systemd 管理容器
+description: 以 Quadlet 的 .container，.network 與 .volume 檔案描述容器，讓 systemd 產生 service，負責啟動順序，重新啟動，log 與開機啟動，並比較 Docker 的重啟策略。
+sidebar:
+  order: 6
+lab:
+  env: containers
+  versions: [podman]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-15
+:::
+
+Podman 沒有 daemon 在開機時啟動容器。Quadlet 讓 systemd 管理容器: 你在設定目錄寫一個 `.container` 檔案，systemd 重新載入時，Podman 的 generator 把它轉成一個 service unit。之後啟動順序，重新啟動，log 與開機啟動都交給 systemd，和其他服務一樣管理。代價有三個: 每次啟動都建立新的容器，要保留的資料必須放在 volume。產生的 unit 不能以 `systemctl enable` 啟用。每次修改設定檔都要 `daemon-reload`。
+
+## 先決條件
+
+- 一台裝有 Podman 5 的 Linux 主機，以一般使用者執行。
+- 要在開機時啟動 rootless 容器，使用者要啟用 linger，見 [設定引擎](/handbook/zh-tw/containers/engines/guides/configure-the-engine/#rootless-的-api-socket-與-linger)。
+- 讀過 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。
+
+## 寫 Quadlet 檔案
+
+rootless 的 Quadlet 檔案放在 `~/.config/containers/systemd/`，root 的放在 `/etc/containers/systemd/` ([`podman-systemd.unit(5)`](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html))。建立目錄:
+
+```sh
+mkdir -p ~/.config/containers/systemd
+cd ~/.config/containers/systemd
+```
+
+網路與 volume 各一個檔案。內容是空的表格時，使用預設值:
+
+{/* lab: file=web.network */}
+
+```ini title="web.network"
+[Network]
+```
+
+{/* lab: file=web.volume */}
+
+```ini title="web.volume"
+[Volume]
+```
+
+`[Container]` 的鍵對應 `podman run` 的旗標。`Network` 與 `Volume` 指向上面兩個檔案，`[Service]` 與 `[Install]` 直接複製到產生的 unit:
+
+{/* lab: file=web.container */}
+
+```ini title="web.container"
+[Unit]
+Description=Web server
+
+[Container]
+Image=docker.io/nginx/nginx-unprivileged:1.30-alpine
+Network=web.network
+Volume=web.volume:/usr/share/nginx/html
+PublishPort=127.0.0.1:8083:8080
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+## 產生 unit
+
+重新載入 systemd，generator 產生三個 service:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user list-unit-files 'web*' --no-legend
+```
+
+```text
+web-network.service generated -
+web-volume.service  generated -
+web.service         generated -
+```
+
+讀取產生的 `web.service`:
+
+```sh
+systemctl --user cat web.service | grep -E '^(Requires|Type|ExecStart)='
+```
+
+```text
+Requires=web-network.service
+Requires=web-volume.service
+Type=notify
+ExecStart=/usr/bin/podman run --name systemd-%N --cidfile=%t/%N.cid --replace --rm --cgroups=split --network systemd-web --sdnotify=conmon -d -v systemd-web:/usr/share/nginx/html --publish 127.0.0.1:8083:8080 docker.io/nginx/nginx-unprivileged:1.30-alpine
+```
+
+`web.service` 依賴另外兩個 service，所以網路與 volume 先建立。容器的名稱是 `systemd-` 加上 unit 名稱，網路與 volume 的名稱都是 `systemd-web`。`--rm` 與 `--replace` 讓每次啟動都是新的容器，資料要放在 volume。
+
+## 啟動與確認
+
+```sh
+systemctl --user start web.service
+systemctl --user is-active web.service
+podman ps --format '{{.Names}} {{.Status}}'
+curl -s http://127.0.0.1:8083/ | grep title
+```
+
+```text
+active
+systemd-web Up …
+<title>Welcome to nginx!</title>
+```
+
+`Type=notify` 讓 systemd 等 conmon 通知容器已啟動，`start` 才回傳。容器的輸出寫入 journal，以 unit 名稱讀取:
+
+```sh
+journalctl --user -u web.service -o cat | grep -m 1 'start worker process'
+```
+
+```text
+… start worker processes
+```
+
+## 重新啟動
+
+殺死容器，systemd 依 `Restart=always` 重新啟動 service:
+
+```sh
+podman kill systemd-web
+sleep 6
+systemctl --user show web.service -p NRestarts
+podman ps --format '{{.Names}} {{.Status}}'
+```
+
+```text
+systemd-web
+NRestarts=1
+systemd-web Up …
+```
+
+重新啟動由 systemd 執行，所以不要再加 `podman run` 的 `--restart` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。
+
+## 開機時啟動
+
+產生的 unit 不能以 `systemctl enable` 啟用:
+
+{/* lab: exit=1 */}
+
+```sh
+systemctl --user enable web.service
+```
+
+```text
+Failed to enable unit: Unit /run/user/1000/systemd/generator/web.service is transient or generated
+```
+
+generator 依 `.container` 的 `[Install]` 建立連結，每次 `daemon-reload` 都重新建立:
+
+```sh
+ls "$XDG_RUNTIME_DIR/systemd/generator/default.target.wants/"
+```
+
+```text
+web.service
+```
+
+`WantedBy=default.target` 讓使用者的 systemd 啟動時啟動它。rootless 容器在開機時啟動，還需要 linger。不要開機啟動時，刪除 `[Install]` 表格再重新載入。
+
+## 修改設定
+
+修改 Quadlet 檔案後，重新載入並重新啟動:
+
+```sh
+sed -i 's/^PublishPort=.*/PublishPort=127.0.0.1:8084:8080/' web.container
+systemctl --user daemon-reload
+systemctl --user restart web.service
+curl -s http://127.0.0.1:8084/ | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+## 與 Docker 重啟策略的差別
+
+| 項目 | Docker 的重啟策略 | Quadlet |
+| --- | --- | --- |
+| 誰重新啟動 | dockerd | systemd |
+| 開機時啟動 | dockerd 啟動時，依策略啟動容器 | `[Install]` 與 linger |
+| 啟動順序 | 重啟策略沒有相依的設定，Compose 的 `depends_on` 只在 Compose 中有效 | `Requires=`，`After=` 與其他 unit 的相依 |
+| 重試的間隔與次數 | `on-failure:N` 限制次數，每次重啟前的等待從 100 毫秒起加倍 | `RestartSec=`，`StartLimitBurst=` 等 systemd 設定 |
+| log | log driver | journal，與其他服務一起查詢 |
+| 停止時 | 容器保留，再次啟動同一個容器 | 容器刪除，下次啟動建立新的容器 |
+
+Docker 的重啟策略見 [Start containers automatically](https://docs.docker.com/engine/containers/start-containers-automatically/) 與 [docker run](https://docs.docker.com/reference/cli/docker/container/run/#restart)。systemd 的鍵見 [`systemd.service(5)`](https://man7.org/linux/man-pages/man5/systemd.service.5.html) 與 [`systemd.unit(5)`](https://man7.org/linux/man-pages/man5/systemd.unit.5.html)。
+
+## 清理
+
+```sh
+systemctl --user stop web.service
+rm web.container web.network web.volume
+systemctl --user daemon-reload
+podman network rm systemd-web
+podman volume rm systemd-web
+cd ~
+```

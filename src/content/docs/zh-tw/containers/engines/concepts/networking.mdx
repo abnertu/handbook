@@ -1,0 +1,102 @@
+---
+title: 網路
+description: 容器有自己的 network namespace，引擎以 bridge 與 veth 把它接到主機，以 NAT 連出，以 DNAT 發布 port，並在自訂網路中提供容器名稱的 DNS。rootless Podman 以 pasta 與 rootless network namespace 做到同樣的事。
+sidebar:
+  order: 5
+---
+
+預設每個容器有自己的 network namespace: 自己的介面，路由表與 port。引擎決定這個 namespace 怎麼接到主機的網路。下表是 Debian 13 上兩個引擎的網路模式:
+
+| 模式 | 容器得到什麼 | 預設用於 |
+| --- | --- | --- |
+| bridge | 一個 veth，接到主機上的 bridge，經由 NAT 連出 | Docker 與 rootful Podman 的容器 |
+| 自訂網路 | 同 bridge，另有容器名稱的 DNS | 以 `--network <名稱>` 指定 |
+| pasta | 複製主機介面的位址，由使用者空間的程式轉送封包 | rootless Podman 的容器 |
+| host | 與主機共用 network namespace | 以 `--network host` 指定 |
+| none | 只有 loopback ([None network driver](https://docs.docker.com/engine/network/drivers/none/)) | 以 `--network none` 指定 |
+
+## bridge 與 veth
+
+Docker 安裝時建立 bridge `docker0`，子網路是 `172.17.0.0/16`。每個容器得到一對 veth: 一端在容器中叫 `eth0`，另一端留在主機上，接到 `docker0`。容器中的 `eth0@if5` 表示另一端是主機上編號 5 的介面:
+
+```text
+eth0@if5         UP             172.17.0.2/16
+5: veth2c581a6@if4: docker0
+```
+
+第一行在容器中，第二行在主機上，最後一欄是它連接的 bridge。容器的預設路由指向 bridge 的位址:
+
+```text
+default via 172.17.0.1 dev eth0
+172.17.0.0/16 dev eth0 proto kernel scope link src 172.17.0.2
+```
+
+每個自訂網路有自己的 bridge，Docker 把它命名為 `br-` 加上網路 ID 的前 12 個字元。不同 bridge 上的容器預設不能互相連線。
+
+## NAT 與 port 發布
+
+bridge 上的位址只存在於主機中。容器連出主機時，主機以 masquerade 把來源位址改成自己的位址。Docker 以 iptables-nft 把規則寫進主機的 `ip nat` 表格:
+
+```text
+ip saddr 172.17.0.0/16 oifname != "docker0" counter packets 0 bytes 0 masquerade
+```
+
+以 `-p 127.0.0.1:8081:8080` 發布 port 時，Docker 加上一條 DNAT 規則，把送到主機 8081 port 的封包改送到容器的 8080 port:
+
+```text
+ip daddr 127.0.0.1 iifname != "docker0" tcp dport 8081 counter packets 0 bytes 0 dnat to 172.17.0.2:8080
+```
+
+主機本身連往 `127.0.0.1:8081` 的連線不經過這條規則，由 `docker-proxy` 這個使用者空間的程式轉送。dockerd 的 `--userland-proxy` 預設開啟，代表 loopback 的連線由它轉送 ([dockerd](https://docs.docker.com/reference/cli/dockerd/))。每個發布的 port 有一個 `docker-proxy`:
+
+```text
+1098 /usr/sbin/docker-proxy -proto tcp -host-ip 127.0.0.1 -host-port 8081 -container-ip 172.17.0.2 -container-port 8080
+```
+
+DNAT 在封包進入主機的防火牆規則之前改變目的地，所以主機防火牆的 INPUT 規則擋不住發布的 port ([Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/))。只給主機本身使用的 port，發布在 `127.0.0.1`。
+
+## 容器名稱的 DNS
+
+自訂網路中的容器可以用名稱互相連線，預設網路不行。兩個引擎各有一個 DNS 伺服器回答容器名稱:
+
+| | Docker | Podman |
+| --- | --- | --- |
+| DNS 伺服器 | dockerd 的內嵌 DNS | aardvark-dns |
+| 容器的 `/etc/resolv.conf` | `nameserver 127.0.0.11` | `nameserver` 是網路的 gateway，例如 `10.89.0.1` |
+| 預設網路 | `bridge`，沒有名稱解析 | rootless 是 pasta，root 是 `podman` 網路，都沒有名稱解析 |
+| 其他名稱 | 轉給主機的 DNS 伺服器 | 轉給主機的 DNS 伺服器 |
+
+Podman 在自訂網路的 DNS 加上搜尋網域 `dns.podman`，所以 `web` 解析為 `web.dns.podman`:
+
+```text
+search dns.podman
+nameserver 10.89.0.1
+```
+
+實際的操作見 [練習 3: 網路與 DNS](/handbook/zh-tw/containers/engines/labs/03-networks-and-dns/)。
+
+## rootless 的網路
+
+建立 bridge，veth 與主機的 nftables 規則需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有這個 capability。rootless Podman 以兩個方法繞過這個限制:
+
+- 預設網路使用 pasta。pasta 在容器的 namespace 中建立一個介面，複製主機介面的名稱與位址，並以使用者的 socket 轉送連線 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。
+- 自訂網路放在使用者的 rootless network namespace 中。Podman 在其中建立 bridge，veth 與 nftables 規則，aardvark-dns 也在其中執行，這個 namespace 本身經由 pasta 連出。
+
+`podman unshare --rootless-netns` 進入這個 namespace。自訂網路 `appnet` 的 bridge 是 `podman1`，在主機上看不到:
+
+```text
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+enp0s3           UNKNOWN        10.0.2.15/24 metric 1024 fe80::ccff:caff:fe44:fd16/64
+podman1          UP             10.89.0.1/24 fe80::6493:67ff:fed0:7b82/64
+veth0@if2        UP             fe80::420:a7ff:fe79:7fe1/64
+```
+
+自訂網路中的容器發布 port 時，主機上有一個 Podman 的程式監聽這個 port，把連線轉進這個 namespace，再由 netavark 在其中建立的 DNAT 規則轉給容器。規則在 `inet netavark` 表格中，例如:
+
+```text
+ip daddr 127.0.0.1 tcp dport 8080 dnat ip to 10.89.0.2:8080
+```
+
+## host 網路的代價
+
+`--network host` 的容器不建立 network namespace，直接使用主機的介面與 port，不需要 NAT，也沒有 `docker-proxy` ([Host network driver](https://docs.docker.com/engine/network/drivers/host/))。代價是隔離消失: 容器看得到主機的所有介面，包括其他容器的 bridge 與 veth。它監聽的 port 直接在主機上，會與主機的服務衝突，`-p` 被忽略，Docker 只印出警告。只有需要主機網路的程式，例如監看主機流量的工具，才使用 host 網路。
