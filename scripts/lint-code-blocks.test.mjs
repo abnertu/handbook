@@ -171,6 +171,20 @@ test('a YAML block with a duplicate key is reported', async () => {
 	assert.match(found[0] ?? '', /^\d+: yaml: /);
 });
 
+test('the Compose merge tags pass and an unknown tag is reported', async () => {
+	/** @param {string} tag */
+	const compose = (tag) =>
+		page(['```yaml', 'services:', '  web:', `    ports: ${tag}`, '      - "8080:8080"', '```']);
+
+	assert.deepEqual(await problems(compose('!override')), []);
+	assert.deepEqual(await problems(page(['```yaml', 'ports: !reset []', '```'])), []);
+
+	const found = await problems(compose('!overide'));
+
+	assert.equal(found.length, 1);
+	assert.match(found[0] ?? '', /^\d+: yaml: Unresolved tag: !overide/);
+});
+
 test('a frontmatter example between --- lines passes', async () => {
 	const text = page(['```yaml title="frontmatter"', '---', 'title: Page', '---', '```']);
 

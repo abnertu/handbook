@@ -456,6 +456,8 @@ function checkParse(file, node, problems) {
 
 			for (const document of documents) {
 				for (const error of [...document.errors, ...document.warnings]) {
+					if (knownTag(error)) continue;
+
 					report(error.linePos?.[0].line ?? 1, error.message.split('\n')[0] ?? '');
 				}
 			}
@@ -472,6 +474,22 @@ function checkParse(file, node, problems) {
 
 		report(where.line ?? where.lineNumber ?? 1, reasonOf(error) ?? '');
 	}
+}
+
+/**
+ * Tags that an application defines for its own YAML files. The Compose merge tags remove or
+ * replace a value of an earlier file (https://docs.docker.com/reference/compose-file/merge/).
+ */
+const YAML_TAGS = new Set(['!reset', '!override']);
+
+/**
+ * Whether a YAML warning is only an application tag that the parser does not know.
+ * @param {{ code?: string, message: string }} error
+ */
+function knownTag(error) {
+	const tag = /^Unresolved tag: (\S+)/.exec(error.message)?.[1];
+
+	return error.code === 'TAG_RESOLVE_FAILED' && tag !== undefined && YAML_TAGS.has(tag);
 }
 
 /**

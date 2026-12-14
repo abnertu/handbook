@@ -246,6 +246,7 @@ sidebar:
 - `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
+- `yaml` 區塊可以使用 Compose 的合併 tag `!reset` 與 `!override`。其他未知的 tag 是錯誤。
 - `ini` 只用於 systemd unit 與 Quadlet 檔案。unit 的副檔名是 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target`。Quadlet 檔案的副檔名是 `.container`，`.volume`，`.network`，`.pod`，`.kube`，`.image` 或 `.build`。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
 - `ini` 區塊的 `title` 寫檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。Podman 的 `quadlet` 一起檢查同一頁的所有 Quadlet 檔案，同名的檔案每個版本各檢查一次。`systemd-analyze verify` 再檢查 `quadlet` 產生的 unit。`quadlet` 沒有產生 unit 的檔案也是問題，因為它沒有被檢查。
 - `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 佔位。Starlight 把 `...` 顯示成沒有圖示的佔位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
