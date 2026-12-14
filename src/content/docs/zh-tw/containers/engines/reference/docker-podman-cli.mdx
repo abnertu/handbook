@@ -1,0 +1,127 @@
+---
+title: Docker 與 Podman 指令對照
+description: Docker 與 Podman 的子指令大多同名。本頁列出兩者行為不同的地方，包括映像檔名稱的解析，建置檔案，user namespace，pod，只有一方才有的指令與旗標，以及預設值。
+sidebar:
+  order: 2
+---
+
+Debian 13 的 `docker.io` 26.1.5 與 `podman` 5.4.2 的 `run`，`ps`，`images`，`build`，`pull`，`push`，`exec`，`logs`，`inspect`，`network` 與 `volume` 等子指令在兩個 CLI 同名，常用旗標也相同。下面各節只列出行為不同的地方。兩個引擎的架構差別見 [引擎架構](/handbook/zh-tw/containers/engines/concepts/engine-architecture/)。
+
+## 映像檔名稱
+
+| 項目 | Docker | Podman |
+| --- | --- | --- |
+| 短名稱，例如 `alpine` | 一律補成 `docker.io/library/alpine` | 查 alias 表，查不到時依 `unqualified-search-registries` 搜尋 |
+| 列出的名稱 | `alpine:3.25` | `docker.io/library/alpine:3.25` |
+| 本機建置的映像檔 `demo` | `demo:latest` | `localhost/demo:latest` |
+
+Debian 的 Podman 在 `/etc/containers/registries.conf.d/shortnames.conf` 提供常用映像檔的 alias，例如 `"alpine" = "docker.io/library/alpine"` ([`containers-registries.conf(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.5.md#short-name-aliasing))。不在表中的短名稱，在沒有設定搜尋 registry 時失敗:
+
+```text
+Error: short-name "nginx/nginx-unprivileged:1.30-alpine" did not resolve to an alias and no unqualified-search registries are defined in "/etc/containers/registries.conf"
+```
+
+在腳本，Containerfile 與 Compose 檔案中寫完整的名稱，例如 `docker.io/library/alpine:3.25`，兩個引擎的結果就相同。
+
+## 建置
+
+| 項目 | Docker | Podman |
+| --- | --- | --- |
+| 預設的建置檔案 | `Dockerfile` | `Containerfile` 或 `Dockerfile` |
+| `buildx` | 獨立的 plugin，Debian 13 是 0.13.1 | `podman build` 的別名，版本顯示 buildah 1.39.3 |
+
+目錄中只有 `Containerfile` 時，`docker build .` 失敗，要加上 `-f Containerfile`:
+
+```text
+ERROR: failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory
+```
+
+Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html)。
+
+## user namespace
+
+| 旗標 | Docker | Podman |
+| --- | --- | --- |
+| `--userns keep-id` | 不支援，`docker: --userns: invalid USER mode.` | 容器中的使用者與主機的使用者 UID 相同 |
+| `--userns keep-id:uid=200,gid=200` | 不支援 | 主機的使用者在容器中是 UID 200 |
+| `-v <來源>:<目的地>:U` | 不支援 | 把來源的擁有者改成容器使用者在主機上的 UID ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html)) |
+
+Docker 的 `--userns` 只接受 `host`，用於 dockerd 啟用 `userns-remap` 時讓單一容器不使用 remap ([docker container run](https://docs.docker.com/reference/cli/docker/container/run/#userns))。rootless Podman 的 user namespace 見 [rootless 容器](/handbook/zh-tw/containers/engines/concepts/rootless/)，這些旗標的用法見 [volume 與權限](/handbook/zh-tw/containers/engines/guides/volumes-and-permissions/)。
+
+## pod
+
+pod 是一組共用 network namespace 的容器，只有 Podman 有。`podman pod create` 先建立一個 infra 容器，負責 pod 共用的 namespace，加入 pod 的容器都使用它:
+
+```sh
+podman pod create --name pp -p 127.0.0.1:8090:8080
+podman run -d --pod pp --name ppweb docker.io/nginx/nginx-unprivileged:1.30-alpine
+podman ps -a --pod --format '{{.Names}} {{.PodName}} {{.Image}}'
+```
+
+```text
+271412fce60c-infra pp localhost/podman-pause:5.4.2-1766335321
+ppweb pp docker.io/nginx/nginx-unprivileged:1.30-alpine
+```
+
+pod 中的容器以 `127.0.0.1` 互相連線，port 發布在 pod 上。`podman kube generate pp` 把 pod 輸出成 Kubernetes 的 Pod YAML，`podman kube play` 依 YAML 建立 pod，`podman kube down` 刪除它。Docker 沒有 pod，以 `--network container:<名稱>` 讓一個容器加入另一個容器的 network namespace。
+
+infra 容器的映像檔由 Podman 在本機建置，需要 catatonit。Debian 的 `podman` 套件建議 `catatonit | tini | dumb-init` 其中之一，而 `docker.io` 依賴 `tini`。兩者都安裝時，tini 已經滿足建議，catatonit 不會安裝，建立 pod 失敗:
+
+```text
+Error: building local pause image: finding pause binary: exec: "catatonit": executable file not found in $PATH
+```
+
+以 `sudo apt-get install catatonit` 安裝後，pod 可以建立。
+
+## 只有 Podman 有的指令
+
+| 指令 | 用途 |
+| --- | --- |
+| `podman pod` | 管理 pod |
+| `podman kube generate`，`play`，`down` | 在 pod 與 Kubernetes YAML 之間轉換 |
+| `podman unshare` | 在 rootless 的 user namespace 中執行指令 |
+| `podman mount` | 掛載容器的根檔案系統 |
+| `podman healthcheck run` | 立刻執行一次健康檢查，失敗時結束碼是 1 |
+| `podman auto-update` | 依 auto-update 政策，為 systemd 管理的容器拉取新映像檔並重新啟動 |
+| `podman container exists`，`podman image exists` | 存在時結束碼是 0，不存在時是 1 |
+| `podman machine` | 管理執行 Podman 的 VM |
+| `podman generate systemd` | 產生 systemd unit，已標示為 deprecated，建議改用 [Quadlet](/handbook/zh-tw/containers/engines/guides/systemd-integration/) ([`podman-generate-systemd(1)`](https://docs.podman.io/en/latest/markdown/podman-generate-systemd.1.html)) |
+
+## 只有 Docker 有的指令
+
+| 指令 | 用途 | Podman 的對應 |
+| --- | --- | --- |
+| `docker swarm`，`docker service`，`docker stack` | swarm 模式的叢集 ([Swarm mode](https://docs.docker.com/engine/swarm/)，[Deploy a stack](https://docs.docker.com/engine/swarm/stack-deploy/)) | 沒有，`podman swarm` 回報 `unrecognized command` |
+| `docker context` | 切換 Docker daemon 的端點 ([Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)) | `podman system connection` ([`podman-system-connection(1)`](https://docs.podman.io/en/latest/markdown/podman-system-connection.1.html)) |
+
+## 旗標
+
+| 旗標 | Docker | Podman |
+| --- | --- | --- |
+| `rm -t`，`--time` | 不支援 | 刪除執行中的容器前，等待停止的秒數 |
+| `ps --pod` | 不支援 | 顯示容器所屬的 pod |
+| `ps --external` | 不支援 | 顯示不是由 Podman 管理的容器，例如 Buildah 的容器 |
+| `run --health-on-failure` | 不支援 | 健康檢查失敗時的動作，例如 `restart` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html)) |
+| `run --read-only` | `/tmp` 也是唯讀 | 預設另外掛載 tmpfs 到 `/tmp`，`/var/tmp` 與 `/run` |
+
+## 預設值
+
+| 項目 | Docker | Podman (rootless) |
+| --- | --- | --- |
+| OCI runtime | runc | crun |
+| log driver | `json-file` | `journald` |
+| cgroup manager | systemd | systemd |
+| 預設網路 | `bridge` ([Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/)) | pasta |
+| `system df` | 包含 Build Cache | 不包含 Build Cache |
+
+Podman 的自訂網路由 netavark 建立，見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/#rootless-的網路)。以 `docker info` 與 `podman info` 確認實際的值。改變預設值的設定檔見 [設定檔](/handbook/zh-tw/containers/engines/reference/config-files/)。
+
+## Compose
+
+Debian 的 `docker-compose` 套件安裝 Compose 2.26.1，提供 `docker compose` plugin 與 `docker-compose` 指令。`podman compose` 本身不實作 Compose，而是執行一個外部的 provider ([`podman-compose(1)`](https://docs.podman.io/en/latest/markdown/podman-compose.1.html))。`docker-compose` 與 `podman-compose` 都安裝時，它執行 `docker-compose`，並印出:
+
+```text
+>>>> Executing external compose provider "/usr/libexec/docker/cli-plugins/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
+```
+
+`podman-compose` 是另一個實作，Debian 13 是 1.3.0，它直接執行 `podman` 指令，不需要 daemon ([podman-compose](https://github.com/containers/podman-compose#podman-compose))。
