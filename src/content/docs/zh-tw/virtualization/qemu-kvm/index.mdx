@@ -1,0 +1,68 @@
+---
+title: "QEMU 與 KVM: 虛擬機器"
+description: 從 KVM 與 QEMU 的分工開始，只用 qemu-system-x86_64 開出可以 SSH 的 VM，理解每個旗標，以 overlay 與 cloud-init 做出拋棄式 VM，不用 root 連接多台 VM，量測設定對效能的影響，並知道什麼時候改用 libvirt。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+KVM 是 Linux kernel 的一部分，讓 guest 的指令直接在 CPU 上執行。QEMU 是一般的行程，它模擬 guest 看到的其他硬體，並透過 `/dev/kvm` 使用 KVM。本手冊直接寫出 QEMU 的旗標，因為直接寫旗標才看得到 VM 是怎麼組起來的。libvirt 在後面的頁面介紹，作為管理長期 VM 的工具。
+
+## 讀者
+
+本手冊寫給會使用 Linux shell，要在自己的主機或 CI 中開 VM 的開發者與維運人員。讀完後，你能不用 root 開出一台可以 SSH 的 VM，解釋每個 QEMU 旗標的作用，以 overlay 與 cloud-init 做出拋棄式 VM，並判斷什麼時候該改用 libvirt。
+
+## 適用版本
+
+本手冊的可執行頁面以一般帳號在 Arch Linux 主機上實機執行，最後執行日期為 2026-12-15。主機的 CPU 是 AMD Ryzen 7 7700，guest 是 Debian 13 的 cloud image:
+
+| 軟體 | 版本 |
+| --- | --- |
+| QEMU | 11.1.4 |
+| Linux kernel (主機) | 7.3.7 |
+| Debian cloud image (guest) | 13 (trixie) |
+
+[以 libvirt 管理 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/manage-with-libvirt/) 需要 root 與系統服務，所以在一台 Debian 13.8 VM 中執行，使用 Debian 的 QEMU 10.0.13 與 libvirt 11.3.0。每一頁開頭的驗證區塊記錄該頁實際執行的環境與版本。
+
+:::caution[版本差異]
+旗標的預設值與錯誤訊息會隨 QEMU 的版本改變。其他發行版的 QEMU 可能較舊，韌體檔案的路徑也可能不同。內容與你的環境不符時，以頁面中連結的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 **概念**，從 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) 開始，再讀虛擬硬體，磁碟與映像檔，網路與 libvirt。
+2. 依 **操作指南** 開機一個 cloud image，以 cloud-init 設定 guest，做出拋棄式 VM，連接兩台 VM，以 libvirt 管理 VM，最後量測效能。
+3. 需要查詢旗標或 domain XML 時使用 **參考**。
+4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+
+<CardGrid>
+  <LinkCard title="KVM 與 QEMU" description="kernel 與使用者空間如何分工，以及 /dev/kvm 的權限。" href="/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/" />
+
+  <LinkCard title="開機一個 cloud image" description="下載，核對，overlay，NoCloud seed 與 SSH 登入。" href="/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/" />
+
+  <LinkCard title="QEMU 旗標速查" description="本手冊用到的旗標與 qemu-img 子指令。" href="/handbook/zh-tw/virtualization/qemu-kvm/reference/qemu-options/" />
+
+  <LinkCard title="練習 1: 第一台 VM" description="從下載映像檔到 SSH 登入，再確認 VM 用的是 KVM。" href="/handbook/zh-tw/virtualization/qemu-kvm/labs/01-first-vm/" />
+</CardGrid>
+
+容器與 VM 的差別見 [共享 kernel 的代價](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/#共享-kernel-的代價)。
+
+## 本手冊不涵蓋
+
+- 其他 hypervisor，例如 Xen，VirtualBox 與 VMware，以及 Proxmox 與雲端的 VM。
+- GPU 與 PCI passthrough，Windows guest 與 live migration。
+- 在主機上建立 bridge 與 tap，或變更 libvirt 的服務。
+- virt-manager 的圖形介面。
+- hugepages 與隔離 CPU 這類需要 root 的效能調校。
+
+## 參考來源
+
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
+
+- [QEMU 官方文件](https://www.qemu.org/docs/master/)，特別是 [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html) 與 [qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html)
+- [KVM 的 kernel 文件](https://docs.kernel.org/virt/kvm/)
+- [cloud-init 官方文件](https://docs.cloud-init.io/en/latest/)
+- [libvirt 官方文件](https://libvirt.org/docs.html)
+- [Debian Official Cloud Images](https://cloud.debian.org/images/cloud/)

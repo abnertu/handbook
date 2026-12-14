@@ -167,6 +167,7 @@ lab:
 
 - `requires` 的頁面在同一個環境依序執行，但略過它們 "清理" 一節的區塊。執行紀錄保存每個前置頁面的程式碼區塊，指示與 `lab` 設定的雜湊。前置頁面的程式碼區塊，指示或 `lab` 設定改了，本頁就要重跑。
 - `requires` 的頁面的 `env` 必須與本頁相同，否則 lab 工具不執行本頁。
+- `env: host` 在主機上執行全部的區塊，不使用 VM。只在虛擬化手冊使用它。lab 工具以目前的帳號，在頁面自己的目錄中執行，`HOME` 指向其下的空目錄。lab 工具只在記憶體上限 8 GiB 以下的 systemd scope 中執行這種頁面。區塊在引號外使用 `sudo` 時，lab 工具不執行這一頁。在主機執行的其他 `sudo` 以結束碼 126 失敗，經 `ssh` 在 guest 執行的 `sudo` 不受影響。
 - 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。
 
 ### 區塊指示
@@ -180,7 +181,7 @@ lab:
 | 指示 | 意義 |
 | --- | --- |
 | 沒有指示的 `sh` 區塊 | 指令。以 `lab` 帳號在環境的預設 VM 執行，每一行指令的結束碼都必須是 `0` |
-| `at=guest:<vm>`，`at=container:<名稱>`，`at=host` | 執行位置: 指定的 VM，VM 內的具名容器，或主機的隔離目錄。`at=host` 只有虛擬化手冊可用，指令不得含 `sudo` |
+| `at=guest:<vm>`，`at=container:<名稱>` | 執行位置: 指定的 VM，或 VM 內的具名容器 |
 | `as=root`，`as=<帳號>` | 執行身分 |
 | `exit=<碼>`，`exit=nonzero` | 區塊最後一行指令預期的結束碼，用於示範錯誤訊息 |
 | `id=<標籤>` | 區塊的名稱，供其他工具引用 |
@@ -193,11 +194,12 @@ lab:
 | `distro=debian`，`distro=arch` | 只在這個發行版的 VM 執行。在其他發行版的 VM 中略過，原因記為 `other-distro` |
 | `skip=<原因>` | 不執行。原因只能是 `other-distro`，`external-service`，`destructive` 或 `alternative` |
 | `hook=<名稱>` | 獨立一行，不接區塊。lab 工具執行一個動作，例如以 API 完成網頁介面的步驟，重新開機或等待 pipeline |
+| `numbers=<標籤>` | 獨立一行，放在量測結果的表格之前。表格內文每一列的數字都必須出現在區塊 `<標籤>` 輸出的同一行中，比例這類由其他數字算出的值也要由區塊印出，並寫成表格的一列。使用這個指示的頁面中，行內程式碼以外有數字而沒有這個指示的表格是錯誤 |
 | `counterexample` | 獨立一行，放在含連結的段落之前。下一段連到的外部設定檔是反例，不必符合本站規則 |
 
 - 指令區塊後緊接的 `text` 區塊是預期輸出。lab 工具依序確認每一行都等於實際輸出中的一整行，比對前把連續的空白視為一個。
 - 預期輸出中的 `…` 代表省略的文字，例如 `Verifying runner... is valid …`。會變動的值以 `…` 省略，或不寫進預期輸出。正文要說明 `…` 的意思。
-- VM 中同一個帳號的區塊共用一個 shell。工作目錄與變數保留到下一個區塊，與讀者在同一個終端機依序執行的結果相同。
+- VM 中同一個帳號的區塊共用 shell 的狀態: 工作目錄，變數與函式保留到下一個區塊。shell 選項，alias 與 `OLDPWD` 不保留。沒有 `stdin=` 時，區塊的 stdin 是空的。`env: host` 的區塊也是如此。
 - `at=container:` 區塊的每一行指令在容器中各自以 `sh -c` 執行，不保留工作目錄與變數。這類區塊的 `file=` 相對路徑以容器的工作目錄為準。
 - `at=container:` 區塊的 `as=` 是擁有容器的 VM 帳號。lab 工具以這個帳號執行 `podman exec`，找不到容器時以 root 執行 `docker exec`。容器內的使用者不變。
 - 每個帶 `title` 的區塊都要有 `file=` 或 `show=`。
@@ -241,12 +243,12 @@ sidebar:
 - `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml`，`xml` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
 - `sh` 區塊依 shfmt 的規則格式化: `case` 的分支縮排一層，重新導向符號與檔名之間不加空格，`&&` 與 `|` 放在行尾。
 - `dockerfile` 區塊依 dockerfmt 格式化。`RUN` 的指令換行時，`&&` 放在下一行的開頭。
-- `js`，`json`，`toml`，`xml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。`xml` 區塊的屬性值改用雙引號。
+- `js`，`json`，`toml`，`xml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。`xml` 區塊保留屬性值的引號與元素中的文字，所以可以照程式印出的樣子寫，例如 libvirt 的單引號。
 - `sh` 區塊必須通過 ShellCheck。ShellCheck 把同一頁的 `sh` 區塊依序串成一個腳本檢查，所以不會把前面區塊設定的變數當成未定義。lab 執行時哪些區塊共用變數，見本頁的區塊指示一節。以 `#!` 開頭的區塊是一個腳本檔，ShellCheck 單獨檢查它，並依第一行選擇 shell 的語法。
 - `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
-- `xml` 區塊與 SVG 檔案必須是 well-formed 的 XML: 標籤成對，屬性不重複，只有一個根元素。Prettier 的 XML parser 接受不成對的標籤，格式化時會丟掉它，所以 `npm run format` 先以嚴格的 parser 檢查，有錯誤時不修改檔案。
+- `xml` 區塊與 SVG 檔案必須是 well-formed 的 XML: 標籤成對，屬性不重複，只有一個根元素。Prettier 的 XML parser 接受不成對的標籤，格式化時可能丟掉它，例如把 `<b></c>` 改成 `<b />`，所以 `npm run format` 先以嚴格的 parser 檢查，有錯誤時不修改檔案。
 - `yaml` 區塊可以使用 Compose 的合併 tag `!reset` 與 `!override`。其他未知的 tag 是錯誤。
 - `ini` 只用於 systemd unit 與 Quadlet 檔案。unit 的副檔名是 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target`。Quadlet 檔案的副檔名是 `.container`，`.volume`，`.network`，`.pod`，`.kube`，`.image` 或 `.build`。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
 - `ini` 區塊的 `title` 寫檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。Podman 的 `quadlet` 一起檢查同一頁的所有 Quadlet 檔案，同名的檔案每個版本各檢查一次。`systemd-analyze verify` 再檢查 `quadlet` 產生的 unit。`quadlet` 沒有產生 unit 的檔案也是問題，因為它沒有被檢查。

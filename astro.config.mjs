@@ -109,6 +109,34 @@ export default defineConfig({
 					],
 				},
 				{
+					label: '虛擬化',
+					items: [
+						{
+							label: 'QEMU 與 KVM: 虛擬機器',
+							collapsed: true,
+							items: [
+								{ slug: 'virtualization/qemu-kvm' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'virtualization/qemu-kvm/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'virtualization/qemu-kvm/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'virtualization/qemu-kvm/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'virtualization/qemu-kvm/labs' } }],
+								},
+							],
+						},
+					],
+				},
+				{
 					label: '貢獻指南',
 					items: [{ autogenerate: { directory: 'contributing' } }],
 				},

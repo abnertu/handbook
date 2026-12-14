@@ -168,4 +168,4 @@ Seccomp:	0
 
 這些限制都由主機的 kernel 執行，所以容器的隔離不會比這個 kernel 更強。容器內的行程直接對主機的 kernel 發出系統呼叫，kernel 的漏洞因此能從容器內觸發，而 Docker 容器內的 root 逃出後就是主機的 root。容器也不能選擇 kernel: 容器內看到的是主機的 `6.12.121+deb13-cloud-amd64`，需要其他 kernel 版本，kernel module 或其他作業系統的工作，不能放進容器。
 
-換來的是速度與密度。容器的行程直接由主機 kernel 排程，不經過虛擬硬體，啟動只是建立 namespace 與 cgroup 再執行一個程式。要執行不信任的程式碼，或需要不同的 kernel 時，改用 VM，並把容器放在 VM 裡面。
+換來的是速度與密度。容器的行程直接由主機 kernel 排程，不經過虛擬硬體，啟動只是建立 namespace 與 cgroup 再執行一個程式。要執行不信任的程式碼，或需要不同的 kernel 時，改用 VM ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/))，並把容器放在 VM 裡面。

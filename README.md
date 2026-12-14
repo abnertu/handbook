@@ -24,6 +24,7 @@ The home page of the published site at <https://abnertu.github.io/handbook/>.
 | CI | GitLab Runner and Executor | <https://abnertu.github.io/handbook/zh-tw/ci/gitlab-runner/> |
 | Containers | Container engines: Docker and Podman | <https://abnertu.github.io/handbook/zh-tw/containers/engines/> |
 | Containers | Compose: multi-container applications | <https://abnertu.github.io/handbook/zh-tw/containers/compose/> |
+| Virtualization | QEMU and KVM: virtual machines | <https://abnertu.github.io/handbook/zh-tw/virtualization/qemu-kvm/> |
 
 ## Install
 
