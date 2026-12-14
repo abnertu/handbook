@@ -1,0 +1,79 @@
+---
+title: 虛擬硬體
+description: guest 看到的機器由 QEMU 的旗標組成。機器類型決定晶片組，CPU 模型決定 guest 看到的 CPU 功能，virtio 提供磁碟與網卡，韌體是 SeaBIOS 或 OVMF。
+sidebar:
+  order: 2
+---
+
+以 `-machine q35` 開機的 Debian 13 guest 執行 `lspci`，列出下列裝置:
+
+```text
+00:00.0 Host bridge: Intel Corporation 82G33/G31/P35/P31 Express DRAM Controller
+00:01.0 VGA compatible controller: Device 1234:1111 (rev 02)
+00:02.0 Ethernet controller: Red Hat, Inc. Virtio network device
+00:03.0 SCSI storage controller: Red Hat, Inc. Virtio block device
+00:04.0 SCSI storage controller: Red Hat, Inc. Virtio block device
+00:1f.0 ISA bridge: Intel Corporation 82801IB (ICH9) LPC Interface Controller (rev 02)
+00:1f.2 SATA controller: Intel Corporation 82801IR/IO/IH (ICH9R/DO/DH) 6 port SATA Controller [AHCI mode] (rev 02)
+00:1f.3 SMBus: Intel Corporation 82801I (ICH9 Family) SMBus Controller (rev 02)
+```
+
+這些裝置都由 QEMU 模擬，沒有一個是主機的硬體。主機橋接器，LPC，SATA 與 SMBus 控制器屬於 `q35` 的 Q35 與 ICH9 晶片組，網卡與兩個磁碟來自 `-nic` 與兩個 `-drive`。VGA 則是 QEMU 的預設裝置: 沒有 `-nodefaults` 時，QEMU 加上 VGA，CD-ROM 等預設裝置 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-9))，guest 也因此在 SATA 控制器上看到一台 1024 MiB 的光碟機 `sr0`。
+
+## 機器類型
+
+`-machine` 選擇晶片組。`qemu-system-x86_64 -machine help` 列出可用的類型，其中常用的兩種:
+
+| 類型 | 晶片組 | 說明 |
+| --- | --- | --- |
+| `pc` | i440FX 與 PIIX3 | QEMU 11.1 的預設類型，是 `pc-i440fx-11.1` 的別名 |
+| `q35` | Q35 與 ICH9 | `pc-q35-11.1` 的別名 |
+
+`pc` 模擬 1996 年的 i440FX 主機橋接器與 PIIX3 PCI 至 ISA 橋接器 ([i440fx PC](https://www.qemu.org/docs/master/system/i386/pc.html))。QEMU 的 PCI Express 功能只在 `q35` 上可用，其他機器類型不使用 PCIe ([PCI EXPRESS GUIDELINES](https://github.com/qemu/qemu/blob/master/docs/pcie.txt))。所以本手冊寫 `-machine q35`，沒有寫時 QEMU 使用 `pc`。
+
+`pc-q35-11.1` 這類帶版本的名稱是為了 live migration: QEMU 的每個版本都加入一個新的帶版本機器類型，新版本也支援舊版本的類型，VM 才能遷移到升級後的主機 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))。QEMU 11.1.4 支援 18 個 `pc-q35-` 版本，最舊的是已棄用的 `pc-q35-5.2`。不做 live migration 的 VM 直接寫 `q35`，每次都取得目前版本的類型。
+
+## CPU 模型
+
+`-cpu` 決定 guest 看到哪一顆 CPU。本手冊的主機是 AMD Ryzen 7 7700，`/proc/cpuinfo` 有 159 個 CPU 旗標。同一個映像檔以三種設定開機，guest 看到的是:
+
+| 設定 | guest 的 `model name` | CPU 旗標數 | `avx2` | `svm` |
+| --- | --- | --- | --- | --- |
+| `-accel kvm -cpu host` | `AMD Ryzen 7 7700 8-Core Processor` | 126 | 有 | 有 |
+| `-accel kvm -cpu EPYC-Genoa` | `AMD EPYC-Genoa Processor` | 109 | 有 | 沒有 |
+| `-accel tcg`，不寫 `-cpu` | `QEMU Virtual CPU version 2.5+` | 38 | 沒有 | 有 |
+
+`-cpu host` 把主機 CPU 的型號與功能交給 guest，KVM 會濾掉無法虛擬化的功能。QEMU 的文件推薦它，條件是不做 live migration: 換到另一台主機時，QEMU 無法保證 guest 看到同一顆 CPU ([Recommendations for KVM CPU model configuration on x86 hosts](https://www.qemu.org/docs/master/system/i386/cpu.html#two-ways-to-configure-cpu-models-with-qemu-kvm))。`svm` 是 AMD 的虛擬化擴充，Intel 的是 `vmx`。guest 要在 VM 內再以 KVM 執行 VM，需要這個旗標: `-cpu host` 把它交給 guest，具名模型要另外加上，例如 `-cpu Haswell-noTSX-IBRS,vmx=on` ([Running nested guests with KVM](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html#starting-a-nested-guest-x86))。
+
+具名的模型，例如 `EPYC-Genoa`，對應 Intel 或 AMD 的某一代 CPU，讓 VM 可以在硬體不同的主機之間遷移。代價是主機必須有模型要求的功能。本手冊的主機沒有 `EPYC-Genoa` 要求的 `pcid` 與 `la57`，QEMU 印出警告，再以缺少這兩項功能的 CPU 開機:
+
+```text
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=01h].ECX.pcid [bit 17]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=07h,ecx=00h].ECX.la57 [bit 16]
+```
+
+不寫 `-cpu` 時，x86_64 的 guest 使用 `qemu64`。QEMU 的文件強烈建議不要使用它，因為 guest 會暴露在多種 CPU 硬體漏洞之下 ([Default x86 CPU models](https://www.qemu.org/docs/master/system/i386/cpu.html#default-x86-cpu-models))。另一個名稱 `max` 啟用加速器在這台主機上支援的所有功能。只在一台主機上執行的 VM 用 `-cpu host`，要遷移的 VM 選一個每台主機都支援的具名模型。
+
+## virtio
+
+上面的 `lspci` 中，網卡與磁碟是 `Virtio network device` 與 `Virtio block device`。QEMU 也能模擬真實的硬體，例如 Intel 的 `e1000` 網卡或 IDE 磁碟，`qemu-system-x86_64 -device help` 列出所有裝置。
+
+模擬真實硬體時，guest 使用該硬體的驅動程式，依照硬體的規格讀寫裝置的暫存器。這些暫存器在 I/O port 或 MMIO 位址上，KVM 無法處理的每次存取都讓 `KVM_RUN` 返回，由 QEMU 模擬，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO` ([The Definitive KVM API Documentation](https://docs.kernel.org/virt/kvm/api.html))。virtio 是為虛擬環境訂的標準裝置介面。驅動程式把請求放進 guest 記憶體中的 virtqueue，再通知裝置有新的請求。裝置可以要求驅動程式暫時不要通知，例如在它還在處理先前的請求時 ([Virtual I/O Device (VIRTIO) Version 1.3](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html))。所以驅動程式不必為每個請求通知一次。guest 需要 virtio 的驅動程式。Debian 13 的 cloud kernel 有 `virtio_blk` 與 `virtio_net`。
+
+## 韌體
+
+guest 開機時先執行韌體，再由韌體載入開機程式。QEMU 預設的韌體是 SeaBIOS，一個傳統 BIOS 的實作。前面的 guest 中，`/sys/class/dmi/id/bios_vendor` 是 `SeaBIOS`，`/sys/firmware/efi` 不存在。
+
+要以 UEFI 開機時，改用 OVMF，也就是 EDK II 給 QEMU 的 UEFI 韌體。OVMF 分成兩個檔案，各以一個 `pflash` 磁碟接上: 程式碼唯讀，變數存放區是每台 VM 自己的一份複本 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/master/OvmfPkg/README))。Arch Linux 的 `edk2-ovmf` 套件把它們放在 `/usr/share/edk2/x64/`:
+
+```sh
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd vars.fd
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1024 -smp 2 \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
+  -drive if=pflash,format=raw,file=vars.fd \
+  -drive if=virtio,file=uefi.qcow2 -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:uefi-serial.log -daemonize -pidfile vm.pid
+```
+
+這台 guest 的 `bios_vendor` 是 `EDK II`，`/sys/firmware/efi` 存在。關機後，`vars.fd` 與原本的 `OVMF_VARS.4m.fd` 不同: 開機過程寫入了變數存放區。所以每台 VM 都要一份自己的變數檔，共用一份時，一台 VM 寫入的變數會出現在另一台 VM。Debian 的 cloud image 同時有 `BIOS boot` 與 `EFI System` 兩個分割區，所以兩種韌體都能開機。不需要 UEFI 的功能時，用預設的 SeaBIOS，少管理一個檔案。

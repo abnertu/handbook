@@ -1,0 +1,212 @@
+---
+title: "練習 1: 第一台 VM"
+description: 從下載 Debian 的 cloud image 到以 SSH 登入。途中先在沒有 seed 的情況下開機，看 SSH 連不上時 serial console 記錄了什麼，最後從主機與 guest 兩邊確認 VM 由 KVM 執行。
+sidebar:
+  label: "1. 第一台 VM"
+  order: 1
+lab:
+  env: host
+  versions: [qemu]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+:::
+
+一台 QEMU 的 VM 在主機上只是一個行程，它的每個 vCPU 是行程中的一個執行緒。guest 執行的卻是磁碟映像檔裡的另一個 kernel。這個練習開出一台 Debian 13 的 VM，先不給它 seed，看 cloud-init 沒有資料來源時的結果，再加上 seed 登入，最後從主機與 guest 兩邊觀察它。
+
+## 目標
+
+完成後你能:
+
+- 下載並核對 cloud image，為一台 VM 建立自己的 overlay。
+- 從 serial console 的紀錄確認 cloud-init 有沒有執行。
+- 以 SSH 登入一台只在主機 `127.0.0.1` 上轉送 port 的 VM。
+- 從主機找出 VM 的 vCPU 執行緒與它開啟的 KVM 檔案。
+
+## 先決條件
+
+- 與 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) 相同的主機與指令。
+- 讀過 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/)。
+
+## 步驟
+
+<Steps>
+  1. 下載並核對映像檔。已經下載過時，第二行不再下載:
+
+     {/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+     ```sh
+     mkdir -p ~/vm/images && cd ~/vm/images
+     [ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+     curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+     sha512sum --ignore-missing -c SHA512SUMS
+     ```
+
+     ```text
+     debian-13-genericcloud-amd64.qcow2: OK
+     ```
+
+     Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+  2. 為這台 VM 建立 overlay 與一把專用的金鑰:
+
+     ```sh
+     mkdir -p ~/vm/lab1 && cd ~/vm/lab1
+     qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+     ssh-keygen -q -t ed25519 -N '' -C lab1 -f vm_key
+     ```
+
+  3. 不帶 seed 開機，等 serial console 出現登入提示:
+
+     ```sh
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=disk.qcow2,format=qcow2 \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+       -display none -serial file:serial.log -daemonize -pidfile vm.pid
+     timeout 300 sh -c 'until grep -a -q "login:" serial.log; do sleep 1; done'
+     ```
+
+  4. 嘗試登入:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 debian@127.0.0.1 true
+     ```
+
+     ```text
+     Connection to 127.0.0.1 port 2222 timed out
+     ```
+
+     SSH 在這一行之前印出 `Connection timed out during banner exchange`: QEMU 在主機的 port 2222 上接受了 TCP 連線，guest 卻完全沒有回應。serial console 的紀錄記下了 guest 開機時的錯誤。紀錄中有終端機的顏色碼，`sed` 先把它們刪掉:
+
+     ```sh
+     sed 's/\x1b\[[0-9;]*m//g' serial.log | grep -a -o -E 'Failed to start ssh\.service.*'
+     grep -a -q cloud-init serial.log || echo 'no cloud-init messages'
+     ```
+
+     ```text
+     Failed to start ssh.service - OpenBSD Secure Shell server.
+     no cloud-init messages
+     ```
+
+     guest 的 sshd 沒有啟動，紀錄中也沒有任何 cloud-init 的訊息。沒有 seed 時，cloud-init 找不到資料來源，整個停用 ([Boot stages](https://docs.cloud-init.io/en/latest/explanation/boot.html#detect))。
+
+  5. 這台 VM 沒有辦法登入，所以直接結束 QEMU，再刪掉開過機的 overlay，從映像檔重新建立:
+
+     ```sh
+     kill "$(cat vm.pid)"
+     timeout 30 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+     rm disk.qcow2 serial.log
+     qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+     ```
+
+     `kill` 讓 QEMU 立刻結束，guest 的作業系統沒有機會關機。這個 overlay 接下來就會刪除，所以沒有關係。
+
+  6. 建立 seed，把公鑰交給 cloud-init:
+
+     ```sh
+     mkdir -p seed
+     printf 'instance-id: lab1-1\nlocal-hostname: lab1\n' >seed/meta-data
+     printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+     ```
+
+     {/* lab: hook=guest-apt-cache dir=vm/lab1/seed */}
+
+     ```sh
+     xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+     ```
+
+  7. 帶 seed 開機，重試到可以登入:
+
+     ```sh
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=disk.qcow2,format=qcow2 \
+       -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+       -display none -serial file:serial.log -daemonize -pidfile vm.pid
+     timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+     ```
+
+  8. 從 guest 內看這台機器:
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'uname -r; systemd-detect-virt; cat /sys/class/dmi/id/product_name; ls /sys/bus/virtio/drivers'
+     ```
+
+     ```text
+     6.12.121+deb13-cloud-amd64
+     kvm
+     Standard PC (Q35 + ICH9, 2009)
+     virtio_blk
+     virtio_console
+     virtio_net
+     virtio_rproc_serial
+     virtiofs
+     ```
+
+     guest 的 kernel 是映像檔中的 Debian kernel，與主機的 `uname -r` 不同。`systemd-detect-virt` 印出 `kvm`，機器名稱是 `-machine q35` 的晶片組。`/sys/bus/virtio/drivers` 列出 kernel 中已註冊的 virtio 驅動程式 ([Bus Types](https://docs.kernel.org/driver-api/driver-model/bus.html#sysfs))，其中 `virtio_blk` 與 `virtio_net` 驅動磁碟與網卡。這一次 cloud-init 找到了 seed，並產生了 sshd 的主機金鑰:
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'grep -o "Found single datasource: [A-Za-z]*" /run/cloud-init/ds-identify.log; sudo grep ed25519 /var/log/cloud-init-output.log'
+     ```
+
+     ```text
+     Found single datasource: NoCloud
+     Generating public/private ed25519 key pair.
+     ```
+
+  9. 從主機看同一台 VM。QEMU 為每個 vCPU 建立一個執行緒，並開啟 `/dev/kvm`，一個 VM 檔案與每個 vCPU 一個檔案:
+
+     ```sh
+     pid=$(cat vm.pid)
+     ps -T -o comm= -p "$pid" | grep KVM
+     readlink "/proc/$pid"/fd/* | grep -x -E '/dev/kvm|anon_inode:kvm-(vm|vcpu:[0-9]+)' | sort
+     ```
+
+     ```text
+     CPU 0/KVM
+     CPU 1/KVM
+     /dev/kvm
+     anon_inode:kvm-vcpu:0
+     anon_inode:kvm-vcpu:1
+     anon_inode:kvm-vm
+     ```
+
+  10. 關機:
+
+      ```sh
+      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+      timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+      ```
+</Steps>
+
+## 確認結果
+
+第二次開機的 serial console 紀錄中，guest 的 kernel 偵測到 KVM，cloud-init 找到了 `debian` 的公鑰:
+
+```sh
+grep -a -o -E 'Booting paravirtualized kernel on [A-Za-z]+|Authorized keys from [^ ]+ for user [a-z]+' serial.log
+```
+
+```text
+Booting paravirtualized kernel on KVM
+Authorized keys from /home/debian/.ssh/authorized_keys for user debian
+```
+
+## 清理
+
+```sh
+rm -rf ~/vm/lab1
+```
+
+`~/vm/images` 中的映像檔留給其他練習使用。
+
+## 延伸挑戰
+
+- 把 `-accel kvm -cpu host` 換成 `-accel tcg -cpu max`，比較從啟動 QEMU 到可以登入的時間，並從主機看 vCPU 執行緒的名稱。TCG 不能使用 `-cpu host`。
+- 以 `-smp 4` 開機，確認主機上的 vCPU 執行緒與 `kvm-vcpu` 檔案各有幾個。
+- 不做 ISO 檔，改用 vfat 檔案系統的映像檔當 seed。

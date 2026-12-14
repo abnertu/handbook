@@ -1,0 +1,198 @@
+---
+title: 開機一個 cloud image
+description: 下載並核對 Debian 的 cloud image，以 overlay 保留原始映像檔，用 NoCloud seed 放入 SSH 公鑰，再經由 QEMU user-mode 網路轉送的 port 登入。全程不需要 root。
+sidebar:
+  order: 1
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15，略過 1 個區塊
+:::
+
+Debian 的 cloud image 是裝好系統的磁碟映像檔，沒有可以登入的密碼。第一次開機時，映像檔中的 cloud-init 從資料來源讀取 SSH 公鑰等設定 ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html))。本頁以一般帳號開出這樣一台 VM。網路使用 QEMU 內建的 user-mode 網路，不建立網路介面，所以不需要 root。代價是主機只能經由轉送的 port 連進 guest，而 guest 用到的記憶體都由你的 QEMU 行程配置，算在你的帳號上。
+
+## 先決條件
+
+- 一台 x86_64 的 Linux 主機，CPU 有虛擬化擴充，你的帳號可以讀寫 `/dev/kvm`。見 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/)。
+- 指令 `qemu-system-x86_64`，`qemu-img`，`xorriso`，`ssh`，`ssh-keygen` 與 `curl`。
+- 約 2 GiB 可用記憶體與 1 GB 磁碟空間。
+
+## 下載並核對映像檔
+
+映像檔放在 `~/vm/images`，本手冊的其他頁面也從這裡取用:
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+`latest` 目錄是 Debian 13 最新的一次建置。`SHA512SUMS` 列出目錄中每個檔案的雜湊，`--ignore-missing` 只核對已經下載的檔案。已經下載過映像檔時，第二行不再下載，但仍核對它與最新的 `SHA512SUMS` 相符。`genericcloud` 與 `generic` 映像檔相同，只是 kernel 的硬體驅動程式較少 ([Debian Official Cloud Images](https://cloud.debian.org/images/cloud/))。VM 用到的 virtio 驅動程式都在其中。
+
+## 建立 overlay
+
+```sh
+mkdir -p ~/vm/cloud && cd ~/vm/cloud
+qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+qemu-img info disk.qcow2
+```
+
+```text
+image: disk.qcow2
+file format: qcow2
+virtual size: 10 GiB (10737418240 bytes)
+backing file: ../images/debian-13-genericcloud-amd64.qcow2
+backing file format: qcow2
+```
+
+`disk.qcow2` 是一個 overlay: guest 寫入的資料存在它裡面，讀取沒有寫過的區塊時，QEMU 從 backing file 讀取。原始映像檔因此不會改變，下一台 VM 仍從同一個狀態開始。相對路徑的 backing file 以 overlay 所在的目錄為準 ([qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html))。`10G` 是 guest 看到的磁碟大小。第一次開機時，cloud-init 把根分割區擴大到磁碟的大小 ([Growpart](https://docs.cloud-init.io/en/latest/reference/modules.html#growpart))。
+
+## 建立 seed
+
+seed 是 cloud-init 的 NoCloud 資料來源: 一個標籤為 `cidata` 的 ISO9660 或 vfat 檔案系統，其中至少有 `meta-data` 與 `user-data` 兩個檔案 ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html))。先為這台 VM 產生一把專用的金鑰，再把公鑰寫進 `user-data`:
+
+```sh
+ssh-keygen -q -t ed25519 -N '' -C cloud -f vm_key
+mkdir -p seed
+printf 'instance-id: cloud-1\nlocal-hostname: cloud\n' >seed/meta-data
+printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+cat seed/user-data
+```
+
+```text
+#cloud-config
+ssh_authorized_keys:
+  - ssh-ed25519 … cloud
+```
+
+輸出中的 `…` 是每次不同的公鑰。金鑰沒有密碼，與磁碟放在同一個目錄，刪除這台 VM 時一起刪除。接著把目錄做成 ISO 檔:
+
+{/* lab: hook=guest-apt-cache dir=vm/cloud/seed */}
+
+```sh
+xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+```
+
+`-V` 設定檔案系統的標籤，`-J` 與 `-r` 加上 Joliet 與 Rock Ridge 延伸，保留 `meta-data` 這類檔名。
+
+## 開機
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=disk.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:serial.log -daemonize -pidfile vm.pid
+```
+
+| 旗標 | 作用 |
+| --- | --- |
+| `-machine q35` | 晶片組。QEMU 預設的機器類型是 `pc` (i440FX)，見 [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-accel kvm` | 以 KVM 執行 guest 的指令。沒有這個旗標時，QEMU 使用 TCG |
+| `-cpu host` | guest 看到主機的 CPU 型號與大部分功能 |
+| `-m 1G -smp 2` | 1 GiB 記憶體，2 個 vCPU |
+| `-drive if=virtio,...,format=qcow2` | 以 virtio 磁碟接上 overlay。寫明 `format` 時，QEMU 不從檔案內容判斷格式 |
+| `-drive ...,format=raw,readonly=on` | 以唯讀的 virtio 磁碟接上 seed |
+| `-nic user,model=virtio-net-pci,hostfwd=...` | user-mode 網路與 virtio 網卡。主機 `127.0.0.1` 的 port 2222 轉到 guest 的 port 22 |
+| `-display none` | 不開視窗 |
+| `-serial file:serial.log` | guest 的第一個 serial port 寫進 `serial.log` |
+| `-daemonize -pidfile vm.pid` | 初始化完成後轉到背景，PID 寫進 `vm.pid` |
+
+`-nic` 一次設定 guest 的網卡與主機端的網路後端 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。user-mode 網路中，guest 的位址預設是 `10.0.2.15`，主機是 `10.0.2.2`。
+
+要在終端機直接操作 serial console 時，把最後一行換成 `-nographic`。serial port 與 QEMU monitor 共用終端機，`Ctrl+a x` 結束 QEMU，`Ctrl+a h` 列出其他按鍵:
+
+{/* lab: skip=alternative */}
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=disk.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -nographic
+```
+
+## 確認開機
+
+Debian 的 cloud image 把開機訊息送到 serial port。等 `serial.log` 出現登入提示:
+
+```sh
+timeout 120 sh -c 'until grep -a -q "login:" serial.log; do sleep 1; done'
+grep -a -o -E 'Linux version [^ ]+|Booting paravirtualized kernel on [A-Za-z]+' serial.log
+```
+
+```text
+Linux version 6.12.121+deb13-cloud-amd64
+Booting paravirtualized kernel on KVM
+```
+
+第二行表示 guest 的 kernel 偵測到 KVM。port 轉送只在 `127.0.0.1` 上監聽:
+
+```sh
+ss -ltn 'sport = :2222'
+```
+
+```text
+LISTEN 0 1 127.0.0.1:2222 0.0.0.0:*
+```
+
+## 登入
+
+sshd 啟動後，cloud-init 才寫入公鑰，所以先重試到可以登入為止:
+
+```sh
+timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'hostname; uname -r; systemd-detect-virt; ip -4 -br address show scope global'
+```
+
+```text
+cloud
+6.12.121+deb13-cloud-amd64
+kvm
+enp0s2 UP 10.0.2.15/24 …
+```
+
+guest 的帳號是 `debian`。`UserKnownHostsFile=known_hosts` 把這台 VM 的主機金鑰記在 VM 的目錄，不寫進 `~/.ssh/known_hosts`。`accept-new` 自動記下第一次看到的金鑰，但拒絕連到金鑰改變的主機 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking))。每台新 VM 都產生新的主機金鑰，它們若都記在 `~/.ssh/known_hosts` 中 `127.0.0.1` 的 port 2222，下一台 VM 就會被拒絕。
+
+## port 已被占用
+
+同一個主機 port 只能轉送給一台 VM。這台 VM 還在執行時，另一個 QEMU 要用同一個 port 就無法啟動:
+
+{/* lab: exit=nonzero */}
+
+```sh
+qemu-system-x86_64 -accel kvm -nic user,hostfwd=tcp:127.0.0.1:2222-:22 -display none -daemonize
+```
+
+```text
+qemu-system-x86_64: -nic user,hostfwd=tcp:127.0.0.1:2222-:22: Could not set up host forwarding rule 'tcp:127.0.0.1:2222-:22'
+```
+
+第二台 VM 改用另一個 port，例如 `hostfwd=tcp:127.0.0.1:2223-:22`。
+
+## 關機
+
+```sh
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
+```
+
+`debian` 帳號執行 `sudo` 不需要密碼。QEMU 在 guest 關機後結束，並刪除 `vm.pid`。`kill "$(cat vm.pid)"` 也會結束 QEMU，但 guest 沒有機會關機，等於拔掉電源。
+
+## 清理
+
+```sh
+rm -rf ~/vm/cloud
+```
+
+`~/vm/images` 中的映像檔留給其他頁面使用。
