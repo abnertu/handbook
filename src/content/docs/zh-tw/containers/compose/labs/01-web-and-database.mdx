@@ -1,0 +1,228 @@
+---
+title: "練習 1: Web 與資料庫"
+description: 從空目錄開始，一步一步寫出 PostgreSQL 與 PostgREST 兩個 service 的 compose.yaml，觀察 Compose 依健康檢查決定的啟動順序，以及重新建立容器之後資料是否還在。
+sidebar:
+  label: "1. Web 與資料庫"
+  order: 1
+lab:
+  env: containers
+  versions: [docker, compose]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+:::
+
+API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容器重新建立之後，資料必須還在。本練習從一個只有資料庫的 `compose.yaml` 開始，手動建立表格，再加上一個提供 HTTP API 的 service，從 Compose 的輸出確認容器在什麼時候啟動，資料存在哪裡。
+
+## 目標
+
+完成後你能:
+
+- 寫出兩個 service 的 `compose.yaml`，以 secrets 提供密碼。
+- 以健康檢查與 `depends_on` 讓 API 在資料庫準備好之後才啟動。
+- 說明 `down` 與 `down -v` 對資料的影響。
+
+## 先決條件
+
+- 一台裝有 Docker Engine 與 Compose v2 的 Linux VM。lab 使用 Debian 13 的 `docker.io` 與 `docker-compose` 套件。
+- 你的帳號的 UID 是 1000。`db_uri.txt` 只有你能讀，而 PostgREST 映像檔以 UID 1000 執行，原因見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
+- 讀過 [Compose 的模型](/handbook/zh-tw/containers/compose/concepts/compose-model/)。
+
+## 步驟
+
+<Steps>
+  1. 建立空的專案目錄，產生資料庫的密碼:
+
+     ```sh
+     mkdir ~/todo
+     cd ~/todo
+     (umask 077 && openssl rand -hex 16 >db_password.txt)
+     ```
+
+  2. 先只寫資料庫。`healthcheck` 以 `pg_isready` 判斷 PostgreSQL 是否接受連線:
+
+     {/* lab: file=compose.yaml check=compose-config */}
+
+     ```yaml title="compose.yaml"
+     services:
+       db:
+         image: docker.io/library/postgres:18-alpine
+         environment:
+           POSTGRES_USER: app
+           POSTGRES_DB: todo
+           POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+         secrets:
+           - db_password
+         volumes:
+           - db-data:/var/lib/postgresql
+         healthcheck:
+           test: ["CMD", "pg_isready", "-U", "app", "-d", "todo"]
+           interval: 2s
+           retries: 15
+
+     volumes:
+       db-data:
+
+     secrets:
+       db_password:
+         file: ./db_password.txt
+     ```
+
+  3. 啟動資料庫。`--wait` 等到 service 變成 healthy 才回傳。預期輸出中的 `…` 代表省略的進度訊息與執行時間，本練習後面也一樣:
+
+     ```sh
+     sudo docker compose up -d --wait
+     sudo docker compose ps --format '{{.Name}} {{.Status}}'
+     ```
+
+     ```text
+     …
+     Container todo-db-1 Healthy
+     todo-db-1 Up … (healthy)
+     ```
+
+     project 名稱取自目錄名稱 `todo`，所以容器叫做 `todo-db-1`。
+
+  4. 在資料庫中建立表格，以及 API 匿名存取時使用的角色:
+
+     ```sh
+     sudo docker compose exec db psql -U app -d todo -c 'create table todos (id integer generated always as identity primary key, task text not null)'
+     sudo docker compose exec db psql -U app -d todo -c 'create role web_anon nologin' -c 'grant select, insert on todos to web_anon'
+     ```
+
+     ```text
+     CREATE TABLE
+     CREATE ROLE
+     GRANT
+     ```
+
+  5. 加入 API。PostgREST 需要包含密碼的連線字串，也以 secret 提供:
+
+     ```sh
+     (umask 077 && printf 'postgres://app:%s@db:5432/todo\n' "$(cat db_password.txt)" >db_uri.txt)
+     ```
+
+     {/* lab: file=compose.yaml check=compose-config */}
+
+     ```yaml title="compose.yaml"
+     services:
+       db:
+         image: docker.io/library/postgres:18-alpine
+         environment:
+           POSTGRES_USER: app
+           POSTGRES_DB: todo
+           POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+         secrets:
+           - db_password
+         volumes:
+           - db-data:/var/lib/postgresql
+         healthcheck:
+           test: ["CMD", "pg_isready", "-U", "app", "-d", "todo"]
+           interval: 2s
+           retries: 15
+
+       api:
+         image: docker.io/postgrest/postgrest:v13.0.8
+         depends_on:
+           db:
+             condition: service_healthy
+         environment:
+           PGRST_DB_URI: "@/run/secrets/db_uri"
+           PGRST_DB_ANON_ROLE: web_anon
+         secrets:
+           - db_uri
+         ports:
+           - "127.0.0.1:3000:3000"
+
+     volumes:
+       db-data:
+
+     secrets:
+       db_password:
+         file: ./db_password.txt
+       db_uri:
+         file: ./db_uri.txt
+     ```
+
+  6. 再執行一次 `up`。`db` 的設定沒變，容器繼續執行，Compose 只建立 `api`:
+
+     ```sh
+     sudo docker compose up -d --wait
+     ```
+
+     ```text
+     …
+     Container todo-db-1 Running
+     …
+     Container todo-api-1 Started
+     ```
+
+  7. 透過 API 新增兩筆資料，再讀回來。PostgREST 連上資料庫並載入 schema 之前，請求可能失敗。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容:
+
+     ```sh
+     curl -sf --retry 5 --retry-delay 1 -X POST -H 'Content-Type: application/json' -d '{"task": "write compose.yaml"}' http://127.0.0.1:3000/todos
+     curl -s -X POST -H 'Content-Type: application/json' -d '{"task": "read the logs"}' http://127.0.0.1:3000/todos
+     curl -s http://127.0.0.1:3000/todos
+     ```
+
+     ```text
+     [{"id":1,"task":"write compose.yaml"},
+      {"id":2,"task":"read the logs"}]
+     ```
+
+  8. 刪除所有容器與網路，再從頭啟動，觀察啟動順序:
+
+     ```sh
+     sudo docker compose down
+     sudo docker compose up -d --wait
+     ```
+
+     ```text
+     …
+     Container todo-db-1 Started
+     Container todo-db-1 Healthy
+     Container todo-api-1 Started
+     …
+     ```
+
+     `api` 在 `db` 變成 healthy 之後才啟動。
+</Steps>
+
+## 確認結果
+
+容器是重新建立的，但資料存在具名 volume `todo_db-data` 中，`down` 沒有刪除它:
+
+```sh
+sudo docker volume ls --format '{{.Name}}' | grep todo
+curl -sf --retry 5 --retry-delay 1 http://127.0.0.1:3000/todos
+```
+
+```text
+todo_db-data
+[{"id":1,"task":"write compose.yaml"},
+ {"id":2,"task":"read the logs"}]
+```
+
+## 清理
+
+`down -v` 連同具名 volume 一起刪除，資料也一起消失:
+
+```sh
+sudo docker compose down -v
+sudo docker volume ls --format '{{.Name}}' | grep -c todo || true
+cd ~
+rm -rf ~/todo
+```
+
+```text
+0
+```
+
+## 延伸挑戰
+
+- 執行 `down -v` 再 `up -d --wait`，`curl http://127.0.0.1:3000/todos` 得到什麼? 為什麼?
+- 刪除 `depends_on` 的 `condition`，在 `down` 之後再 `up`。PostgREST 的 log 中出現什麼?
+- 以 `sudo docker compose stop db` 停止資料庫，API 回應的 HTTP 狀態碼是多少?

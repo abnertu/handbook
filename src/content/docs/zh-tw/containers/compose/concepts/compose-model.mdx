@@ -1,0 +1,114 @@
+---
+title: Compose 的模型
+description: Compose 把 compose.yaml 中的 project，service，network 與 volume 轉成引擎的容器，網路與 volume，以 label 認出自己建立的物件，並在每次 up 時比對設定。它不是編排器，只在你執行指令時動作。
+sidebar:
+  order: 1
+---
+
+`compose.yaml` 描述一個應用由哪些容器組成。Compose 讀取這個檔案，經由 Docker 的 API 建立一般的容器，網路與 volume，並在這些物件加上 label。它建立的每一個物件，都能以 `docker ps`，`docker network inspect` 與 `docker volume inspect` 看到。
+
+檔案的格式是 Compose Specification，各鍵的定義見 [Compose file reference](https://docs.docker.com/reference/compose-file/)。Docker Compose v2 是 `docker compose` plugin，`podman compose` 則交給外部的實作執行，見 [Docker 與 Podman 指令對照](/handbook/zh-tw/containers/engines/reference/docker-podman-cli/#compose)。
+
+## 物件與名稱
+
+下面的檔案放在 `~/shop/compose.yaml`，有兩個 service 與一個具名 volume:
+
+```yaml
+services:
+  web:
+    image: docker.io/nginx/nginx-unprivileged:1.30-alpine
+
+  cache:
+    image: docker.io/valkey/valkey:9-alpine
+    volumes:
+      - data:/data
+
+volumes:
+  data:
+```
+
+`docker compose up -d` 建立的物件:
+
+| Compose 的物件 | 引擎的物件 | 名稱 |
+| --- | --- | --- |
+| project | 沒有對應的物件，只是 label | `shop` |
+| service `web` | 容器 | `shop-web-1` |
+| service `cache` | 容器 | `shop-cache-1` |
+| 預設網路 | 網路 | `shop_default` |
+| volume `data` | volume | `shop_data` |
+
+容器的名稱是 `<project>-<service>-<編號>`，網路與 volume 的名稱是 `<project>_<名稱>`。`--scale web=3` 再建立 `shop-web-2` 與 `shop-web-3`。
+
+project 名稱依下列順序決定，先找到的生效 ([Specify a project name](https://docs.docker.com/compose/how-tos/project-name/#set-a-project-name)):
+
+1. `-p` 旗標。
+2. 環境變數 `COMPOSE_PROJECT_NAME`。
+3. 檔案頂層的 `name`。
+4. 專案目錄的名稱，這裡是 `shop`。
+
+同一個檔案以 `-p other` 啟動，會建立另一組 `other-web-1`，`other_default` 與 `other_data`，與 `shop` 的物件互不影響。
+
+## label
+
+Compose 以 label 認出屬於某個 project 的物件。`shop-web-1` 的 Compose label:
+
+```text
+com.docker.compose.config-hash
+com.docker.compose.container-number
+com.docker.compose.depends_on
+com.docker.compose.image
+com.docker.compose.oneoff
+com.docker.compose.project
+com.docker.compose.project.config_files
+com.docker.compose.project.working_dir
+com.docker.compose.service
+com.docker.compose.version
+```
+
+`docker compose ps` 與 `down` 只處理 `compose.yaml` 中的 service 的容器: 另一個容器即使加上 `com.docker.compose.project=shop` label，`ps` 也不列出，`down` 也不刪除它。`docker compose ls` 列出主機上的所有 project:
+
+```text
+NAME                STATUS              CONFIG FILES
+shop                running(2)          /home/lab/shop/compose.yaml
+```
+
+## 名稱解析
+
+每個 project 有自己的預設網路，它是一個自訂網路，所以容器之間可以用名稱連線 ([Networking in Compose](https://docs.docker.com/compose/how-tos/networking/#default-network-and-service-discovery))。service 名稱與容器名稱都能解析:
+
+```text
+Name:	cache
+Address: 172.18.0.2
+Name:	shop-cache-1
+Address: 172.18.0.2
+```
+
+在 `compose.yaml` 中以 service 名稱連線，例如 `cache:6379`。容器名稱含有 project 名稱與編號，換了 project 名稱就會改變。名稱解析由引擎的 DNS 提供，見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/#容器名稱的-dns)。
+
+## 每次 up 都比對設定
+
+Compose 把 service 的設定算成一個雜湊值，存在 `com.docker.compose.config-hash` label。`up` 比對檔案與現有容器的雜湊值，只重新建立設定改變的 service ([docker compose up](https://docs.docker.com/reference/cli/docker/compose/up/#description))。在 `web` 加上一個環境變數後再執行 `up -d`:
+
+```text
+Container shop-cache-1  Running
+Container shop-web-1  Recreate
+Container shop-web-1  Recreated
+Container shop-web-1  Starting
+Container shop-web-1  Started
+```
+
+`cache` 的設定沒變，容器繼續執行。重新建立的容器保留原本掛載的 volume，所以資料不會因為改設定而消失。
+
+## 啟動順序
+
+`depends_on` 讓 Compose 先啟動被依賴的 service。預設只等那個容器開始執行。加上 `condition: service_healthy` 時，等它的健康檢查通過 ([Control startup order](https://docs.docker.com/compose/how-tos/startup-order/#control-startup))。Compose 啟動與停止整個 project 時依這個順序。單獨停止被依賴的 service 時，依賴它的 service 繼續執行。完整的例子見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/)。
+
+## Compose 不是編排器
+
+Kubernetes 這類編排器以 controller 持續比對宣告的狀態與實際的狀態，並自動修正差異 ([Controllers](https://kubernetes.io/docs/concepts/architecture/controller/))。Compose 只在你執行指令時動作:
+
+- 以 `docker rm -f shop-web-1` 刪除容器後，Compose 不會重新建立它，直到下一次 `docker compose up`。
+- 被 `docker compose kill cache` 停止的容器維持 `exited`。`restart` 鍵設定的重啟策略由 dockerd 執行，不是由 Compose 執行。
+- 一個 project 的所有容器都在同一個引擎，也就是同一台主機上。`--scale` 在同一台主機上建立更多容器。
+
+所以 Compose 適合單機上的開發環境，測試環境與小型服務。要讓服務在開機時啟動並由 systemd 監看，見 [以 systemd 管理容器](/handbook/zh-tw/containers/engines/guides/systemd-integration/)。

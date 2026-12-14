@@ -1,0 +1,243 @@
+---
+title: 寫一份 compose.yaml
+description: 為 PostgreSQL 與 PostgREST 寫一份完整的 compose.yaml，以 healthcheck 與 depends_on 控制啟動順序，以具名 volume 保存資料，以 env_file 與 secrets 分開一般設定與密碼。
+sidebar:
+  order: 1
+lab:
+  env: containers
+  versions: [docker, compose]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+:::
+
+API 在 PostgreSQL 準備好接受連線之前啟動，連線就會失敗，而資料庫的密碼不應該寫進 `compose.yaml`。本頁的應用有兩個 service: `db` 是 PostgreSQL，`api` 是 PostgREST，它把資料庫的表格提供成 HTTP API。`api` 以 `depends_on` 等待 `db` 的健康檢查，密碼以 secret 提供。代價是 `up` 要等健康檢查通過才繼續，而密碼仍是主機上的明文檔案，保護它的只有檔案權限。
+
+## 先決條件
+
+- 一台裝有 Docker Engine 與 Compose v2 的 Linux 主機。Debian 13 的套件是 `docker.io` 與 `docker-compose`。本頁的 Docker 指令以 `sudo` 執行。
+- 你的帳號的 UID 是 1000，與 PostgREST 映像檔的使用者相同。原因見 [確認結果](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
+- 讀過 [Compose 的模型](/handbook/zh-tw/containers/compose/concepts/compose-model/)。
+
+## 建立專案目錄與密碼
+
+專案目錄的名稱 `notes` 也是 Compose 的 project 名稱。密碼以隨機值產生，存成只有自己能讀的檔案:
+
+```sh
+mkdir -p ~/notes/initdb
+cd ~/notes
+(umask 077 && openssl rand -hex 16 >db_password.txt)
+(umask 077 && printf 'postgres://app:%s@db:5432/notes\n' "$(cat db_password.txt)" >db_uri.txt)
+```
+
+`db_password.txt` 是資料庫使用者 `app` 的密碼。`db_uri.txt` 是 PostgREST 的連線字串，主機名稱 `db` 是 service 的名稱。專案放進 Git 時，把這兩個檔案加入 `.gitignore`。
+
+不是機密的設定放在 `db.env`，`env_file` 會把它載入容器的環境變數:
+
+{/* lab: file=db.env */}
+
+```text title="db.env"
+POSTGRES_USER=app
+POSTGRES_DB=notes
+```
+
+## 寫資料庫的初始化腳本
+
+PostgreSQL 映像檔第一次啟動，資料目錄還是空的時候，會執行 `/docker-entrypoint-initdb.d/` 中的腳本 ([postgres 映像檔](https://github.com/docker-library/docs/blob/5851a212672333bb1370b2685cd3492a66d4c062/postgres/README.md#initialization-scripts))。這個腳本建立 `api` schema，一個表格，以及 PostgREST 匿名存取時使用的角色 `web_anon`:
+
+{/* lab: file=initdb/10-schema.sh */}
+
+```sh title="initdb/10-schema.sh"
+#!/bin/sh
+set -eu
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<'SQL'
+create schema api;
+create table api.notes (id integer generated always as identity primary key, body text not null);
+create role web_anon nologin;
+grant usage on schema api to web_anon;
+grant select, insert on api.notes to web_anon;
+insert into api.notes (body) values ('hello');
+SQL
+```
+
+可執行的 `.sh` 檔案由映像檔執行，不可執行的則以 `source` 載入。給它執行權限，並檢查語法:
+
+```sh
+chmod +x initdb/10-schema.sh
+sh -n initdb/10-schema.sh
+```
+
+## 寫 compose.yaml
+
+{/* lab: file=compose.yaml check=compose-config */}
+
+```yaml title="compose.yaml"
+name: notes
+
+services:
+  db:
+    image: docker.io/library/postgres:18-alpine
+    env_file: db.env
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - db-data:/var/lib/postgresql
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "notes"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 10s
+
+  api:
+    image: docker.io/postgrest/postgrest:v13.0.8
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: "@/run/secrets/db_uri"
+      PGRST_DB_SCHEMAS: api
+      PGRST_DB_ANON_ROLE: web_anon
+    secrets:
+      - db_uri
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  db-data:
+
+secrets:
+  db_password:
+    file: ./db_password.txt
+  db_uri:
+    file: ./db_uri.txt
+```
+
+| 部分 | 作用 |
+| --- | --- |
+| `name` | project 名稱。容器，網路與 volume 的名稱都以它開頭 |
+| `image` | 固定到版本 tag，避免 `latest` 在下次拉取時換成另一個主要版本 |
+| `env_file` | 載入 `db.env` 的變數。同一個變數也出現在 `environment` 時，以 `environment` 為準 |
+| `POSTGRES_PASSWORD_FILE` | PostgreSQL 映像檔從這個檔案讀取密碼，密碼不出現在環境變數中 |
+| `secrets` (service 中) | 把頂層 `secrets` 定義的檔案掛載到容器的 `/run/secrets/<名稱>` |
+| `db-data:/var/lib/postgresql` | 具名 volume。PostgreSQL 18 的映像檔把資料放在 `/var/lib/postgresql/18/docker`，volume 掛在上一層 |
+| `./initdb:...:ro` | bind mount，以唯讀方式提供初始化腳本 |
+| `healthcheck` | `pg_isready` 成功時，`db` 是 healthy。`start_period` 內的失敗不計入 `retries` |
+| `depends_on` 的 `condition: service_healthy` | `db` healthy 之後才啟動 `api` |
+| `PGRST_DB_URI` | 開頭的 `@` 讓 PostgREST 從檔案讀取連線字串 |
+| `ports` | 只發布在 `127.0.0.1`，其他主機連不到 |
+
+各鍵的定義見 [Compose file reference](https://docs.docker.com/reference/compose-file/)，PostgREST 的設定見 [Configuration](https://docs.postgrest.org/en/v13/references/configuration.html#db-uri)。
+
+## 檢查設定
+
+`config` 讀取檔案，合併 `env_file` 並補上預設值，有錯誤時印出錯誤並以非零的結束碼結束:
+
+```sh
+sudo docker compose config --quiet
+sudo docker compose config --format json | jq -c .services.db.environment
+```
+
+```text
+{"POSTGRES_DB":"notes","POSTGRES_PASSWORD_FILE":"/run/secrets/db_password","POSTGRES_USER":"app"}
+```
+
+## 啟動
+
+```sh
+sudo docker compose up -d
+```
+
+```text
+Network notes_default Created
+Volume "notes_db-data" Created
+Container notes-db-1 Started
+Container notes-db-1 Healthy
+Container notes-api-1 Started
+```
+
+`api` 在 `db` 變成 healthy 之後才啟動。沒有 `condition` 時，Compose 只等 `db` 的容器開始執行，不等 PostgreSQL 準備好接受連線 ([Control startup order](https://docs.docker.com/compose/how-tos/startup-order/#control-startup))。
+
+## 確認結果
+
+PostgREST 連上資料庫並載入 schema 之前，請求可能失敗。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容。讀取與新增一筆資料:
+
+```sh
+curl -sf --retry 5 --retry-delay 1 http://127.0.0.1:3000/notes -w '\n'
+curl -s -X POST -H 'Content-Type: application/json' -d '{"body": "second"}' http://127.0.0.1:3000/notes -w '%{http_code}\n'
+```
+
+```text
+[{"id":1,"body":"hello"}]
+201
+```
+
+`db_uri.txt` 只有擁有者能讀，而 PostgREST 映像檔以 UID 1000 執行:
+
+```sh
+ls -ln db_uri.txt
+sudo docker image inspect --format '{{.Config.User}}' docker.io/postgrest/postgrest:v13.0.8
+id -u
+```
+
+```text
+-rw------- 1 1000 1000 … db_uri.txt
+1000
+1000
+```
+
+`…` 代表檔案大小與日期。Docker 預設不啟用 user namespace ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，容器中的 UID 1000 就是主機的 UID 1000，所以 PostgREST 讀得到你的檔案。你的 UID 不是 1000 時，容器中的 UID 1000 不是檔案的擁有者，權限 `0600` 讓它讀不到這個檔案。
+
+確認密碼只以檔案的形式出現在容器中:
+
+```sh
+sudo docker compose exec db ls /run/secrets
+sudo docker compose exec db env | grep POSTGRES_PASSWORD
+```
+
+```text
+db_password
+POSTGRES_PASSWORD_FILE=/run/secrets/db_password
+```
+
+## 保留資料
+
+`down` 刪除容器與網路，保留具名 volume。再次啟動後，資料還在:
+
+```sh
+sudo docker compose down
+sudo docker compose up -d
+curl -sf --retry 5 --retry-delay 1 http://127.0.0.1:3000/notes
+```
+
+```text
+…
+[{"id":1,"body":"hello"},
+ {"id":2,"body":"second"}]
+```
+
+`…` 代表 `down` 與 `up` 的進度訊息。
+
+這次資料目錄不是空的，所以初始化腳本沒有再執行:
+
+```sh
+sudo docker compose logs db | grep -c docker-entrypoint-initdb || true
+```
+
+```text
+0
+```
+
+`down -v` 連同具名 volume 一起刪除，下次啟動時資料庫重新初始化。
+
+## 清理
+
+```sh
+sudo docker compose down -v
+cd ~
+rm -rf ~/notes
+```
