@@ -1,0 +1,307 @@
+---
+title: 變數，profile 與多個檔案
+description: 以變數插值，.env 檔案，profile，覆寫檔與 include 讓同一份 compose.yaml 用於不同的環境，並確認每一種設定來源的優先順序。
+sidebar:
+  order: 2
+lab:
+  env: containers
+  versions: [docker, compose]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+:::
+
+開發，測試與正式環境常常只差幾個值: 映像檔的版本，port 或除錯用的 service。Compose 有四種方法讓同一份 `compose.yaml` 適用於不同的環境: 變數插值，profile，多個檔案的合併與 `include`。代價是實際的設定分散在 shell，`.env`，覆寫檔與被 include 的檔案中，`compose.override.yaml` 不必指定就會被讀取，只有 `docker compose config` 能顯示合併後的結果。
+
+## 先決條件
+
+- 一台裝有 Docker Engine 與 Compose v2 的 Linux 主機。本頁的 Docker 指令以 `sudo` 執行。
+- 讀過 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/)。
+
+## 準備專案
+
+```sh
+mkdir -p ~/web/cache
+cd ~/web
+printf 'MODE=from-env-file\nEXTRA=from-env-file\n' >web.env
+```
+
+`compose.yaml` 中的 `${...}` 是變數。`debug` service 屬於 `debug` profile:
+
+{/* lab: file=compose.yaml check=compose-config */}
+
+```yaml title="compose.yaml"
+services:
+  web:
+    image: docker.io/nginx/nginx-unprivileged:${WEB_TAG:-1.30-alpine}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    env_file: web.env
+    environment:
+      GREETING: ${GREETING:?set GREETING in .env}
+      MODE: from-compose
+
+  debug:
+    image: docker.io/library/alpine:3.25
+    command: ["sleep", "600"]
+    profiles: [debug]
+```
+
+## 變數插值
+
+Compose 讀取檔案時，把變數換成它的值 ([Interpolation](https://docs.docker.com/reference/compose-file/interpolation/))。`GREETING` 用了 `:?`，沒有值時 Compose 停止:
+
+{/* lab: exit=15 */}
+
+```sh
+sudo docker compose config
+```
+
+```text
+error while interpolating services.web.environment.GREETING: required variable GREETING is missing a value: set GREETING in .env
+```
+
+| 寫法 | 值 |
+| --- | --- |
+| `${VAR}` | `VAR` 的值。沒有設定時，Compose 印出警告並代入空字串 |
+| `${VAR:-預設值}` | `VAR` 沒有設定或是空字串時，使用預設值 |
+| `${VAR-預設值}` | 只有 `VAR` 沒有設定時，使用預設值 |
+| `${VAR:?訊息}` | `VAR` 沒有設定或是空字串時，以訊息結束 |
+| `$$` | 一個 `$` 字元，不做插值 |
+
+變數的值來自 shell 的環境變數，或是專案目錄中的 `.env` 檔案 ([Set, use, and manage variables](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/#ways-to-set-variables-with-interpolation))。建立 `.env`:
+
+{/* lab: file=.env */}
+
+```text title=".env"
+GREETING=from-dotenv
+WEB_PORT=8081
+```
+
+```sh
+sudo docker compose config --format json | jq -c '.services.web | {image, port: .ports[0].published, environment}'
+```
+
+```text
+{"image":"docker.io/nginx/nginx-unprivileged:1.30-alpine","port":"8081","environment":{"EXTRA":"from-env-file","GREETING":"from-dotenv","MODE":"from-compose"}}
+```
+
+`WEB_TAG` 沒有設定，所以使用預設值 `1.30-alpine`。`WEB_PORT` 來自 `.env`。
+
+shell 的環境變數優先於 `.env`。`sudo` 預設不把呼叫者的環境變數傳給指令，所以變數要寫在 `sudo` 之後:
+
+```sh
+sudo GREETING=from-shell docker compose config --format json | jq -r .services.web.environment.GREETING
+GREETING=from-shell sudo docker compose config --format json | jq -r .services.web.environment.GREETING
+```
+
+```text
+from-shell
+from-dotenv
+```
+
+第二行的變數被 `sudo` 丟棄，Compose 讀到的是 `.env` 的值。`--env-file` 以另一個檔案取代 `.env`，例如每個環境一個檔案:
+
+```sh
+printf 'GREETING=from-staging\n' >staging.env
+sudo docker compose --env-file staging.env config --format json | jq -c '.services.web | {port: .ports[0].published, greeting: .environment.GREETING}'
+```
+
+```text
+{"port":"8080","greeting":"from-staging"}
+```
+
+`staging.env` 沒有 `WEB_PORT`，所以 port 回到預設值 `8080`，`.env` 完全沒有被讀取。
+
+## 容器的環境變數
+
+插值決定檔案的內容。容器實際得到的環境變數另有一套優先順序，由高到低是 `docker compose run -e`，`environment`，`env_file`，最後是映像檔的 `ENV` ([Environment variables precedence](https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/))。`MODE` 同時出現在 `environment` 與 `web.env`:
+
+```sh
+sudo docker compose up -d
+sudo docker compose exec web sh -c 'echo "$GREETING $MODE $EXTRA"'
+sudo docker compose run --rm -e MODE=from-run web sh -c 'echo "$MODE"'
+```
+
+```text
+from-dotenv from-compose from-env-file
+from-run
+```
+
+## profile
+
+沒有 `profiles` 的 service 一定會啟動。有 `profiles` 的 service，只在它的 profile 被啟用時啟動 ([Using profiles](https://docs.docker.com/compose/how-tos/profiles/#assigning-profiles-to-services))。上一節的 `up` 只建立了 `web`。以 `--profile` 啟用 `debug`:
+
+```sh
+sudo docker compose --profile debug up -d
+sudo docker compose ps --format '{{.Service}}'
+```
+
+```text
+debug
+web
+```
+
+`COMPOSE_PROFILES=debug` 的效果與 `--profile debug` 相同。以 `run` 明確指定一個 service 時，不必啟用它的 profile:
+
+```sh
+sudo docker compose run --rm debug echo ran
+```
+
+```text
+ran
+```
+
+`down` 也只處理啟用中的 profile。沒有 `--profile` 時，`debug` 繼續執行，網路因為還有容器連接而無法刪除:
+
+```sh
+sudo docker compose down
+sudo docker compose ps --format '{{.Service}} {{.State}}'
+```
+
+```text
+…
+Network web_default Resource is still in use
+debug running
+```
+
+`…` 代表 Compose 的其他進度訊息，本頁後面的預期輸出也一樣。
+
+停止時加上同樣的 `--profile`:
+
+```sh
+sudo docker compose --profile debug down
+```
+
+## 覆寫檔
+
+Compose 預設讀取 `compose.yaml`，再讀取同一目錄中的 `compose.override.yaml`，把兩者合併 ([Merge Compose files](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/#merging-rules))。覆寫檔只寫要改變的部分:
+
+{/* lab: file=compose.override.yaml check=compose-config */}
+
+```yaml title="compose.override.yaml"
+services:
+  web:
+    environment:
+      MODE: from-override
+    ports:
+      - "127.0.0.1:9090:8080"
+```
+
+```sh
+sudo docker compose config --format json | jq -c '.services.web | {ports: [.ports[] | .published], mode: .environment.MODE}'
+sudo docker compose -f compose.yaml config --format json | jq -c '.services.web | {ports: [.ports[] | .published], mode: .environment.MODE}'
+```
+
+```text
+{"ports":["8081","9090"],"mode":"from-override"}
+{"ports":["8081"],"mode":"from-compose"}
+```
+
+| 欄位的類型 | 合併的方式 | 例子 |
+| --- | --- | --- |
+| 單一值 | 後面的檔案取代前面的 | `image`，`command` |
+| mapping | 合併，同一個鍵以後面的檔案為準 | `environment`，`labels` |
+| 清單 | 串接 | `ports`，`expose` |
+
+以 `-f` 指定檔案時，Compose 不再自動讀取 `compose.override.yaml`，只合併指定的檔案。要取代整個清單，而不是串接，在覆寫檔使用 `!override`。要刪除基礎檔案的值，使用 `!reset` ([Merge](https://docs.docker.com/reference/compose-file/merge/#replace-value))。下面的檔案讓正式環境只發布 7070 port:
+
+{/* lab: file=compose.prod.yaml check=compose-config */}
+
+```yaml title="compose.prod.yaml"
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:7070:8080"
+```
+
+```sh
+sudo docker compose -f compose.yaml -f compose.prod.yaml up -d
+sudo docker compose -f compose.yaml -f compose.prod.yaml ps --format '{{.Name}} {{.Ports}}'
+curl -s http://127.0.0.1:7070/ | grep title
+```
+
+```text
+…
+web-web-1 127.0.0.1:7070->8080/tcp
+<title>Welcome to nginx!</title>
+```
+
+## include
+
+`include` 把另一份 Compose 檔案的 service，網路與 volume 加進這個 project。被 include 的檔案中的相對路徑，以那份檔案所在的目錄為準 ([Include](https://docs.docker.com/compose/how-tos/multiple-compose-files/include/))。這適合讓另一個團隊維護的元件保持獨立。在 `cache/` 寫一份 Valkey 的檔案，資料放在 `cache/data`:
+
+{/* lab: file=cache/compose.yaml check=compose-config */}
+
+```yaml title="cache/compose.yaml"
+services:
+  cache:
+    image: docker.io/valkey/valkey:9-alpine
+    command: ["valkey-server", "--save", ""]
+    volumes:
+      - ./data:/data
+```
+
+在 `compose.yaml` 的開頭加上 `include`:
+
+{/* lab: file=compose.yaml check=compose-config */}
+
+```yaml title="compose.yaml"
+include:
+  - cache/compose.yaml
+
+services:
+  web:
+    image: docker.io/nginx/nginx-unprivileged:${WEB_TAG:-1.30-alpine}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    env_file: web.env
+    environment:
+      GREETING: ${GREETING:?set GREETING in .env}
+      MODE: from-compose
+
+  debug:
+    image: docker.io/library/alpine:3.25
+    command: ["sleep", "600"]
+    profiles: [debug]
+```
+
+```sh
+sudo docker compose -f compose.yaml config --format json | jq -r '.services.cache.volumes[0].source'
+sudo docker compose -f compose.yaml up -d
+sudo docker compose -f compose.yaml ps --format '{{.Name}}'
+```
+
+```text
+/home/lab/web/cache/data
+…
+web-cache-1
+web-web-1
+```
+
+`./data` 解析成 `cache/data`，而不是專案目錄的 `data`。
+
+兩份檔案定義同名的 service 時，Compose 2.26.1 拒絕載入。另寫一份 include 同一個檔案，又定義 `cache` 的檔案試試:
+
+```sh
+printf 'include:\n  - cache/compose.yaml\nservices:\n  cache:\n    image: docker.io/library/alpine:3.25\n' >conflict.yaml
+```
+
+{/* lab: exit=15 */}
+
+```sh
+sudo docker compose -f conflict.yaml config
+```
+
+```text
+services.cache conflicts with imported resource
+```
+
+## 清理
+
+```sh
+sudo docker compose -f compose.yaml --profile debug down
+cd ~
+rm -rf ~/web
+```

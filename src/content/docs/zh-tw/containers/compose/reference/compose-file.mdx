@@ -1,0 +1,79 @@
+---
+title: Compose 檔案速查
+description: compose.yaml 常用的頂層元素與 service 屬性，各自的作用，常見的值與 Compose Specification 的連結。
+sidebar:
+  order: 1
+---
+
+`compose.yaml` 的元素由 Compose Specification 定義 ([Compose file reference](https://docs.docker.com/reference/compose-file/))，下表每一列的連結指向該元素的章節。實際寫法見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/)。
+
+## 頂層元素
+
+| 元素 | 作用 |
+| --- | --- |
+| [`name`](https://docs.docker.com/reference/compose-file/version-and-name/#name-top-level-element) | project 名稱。`-p` 與 `COMPOSE_PROJECT_NAME` 優先於它 |
+| [`services`](https://docs.docker.com/reference/compose-file/services/) | 每個 service 是一組以相同設定建立的容器 |
+| [`networks`](https://docs.docker.com/reference/compose-file/networks/) | 自訂網路。沒有定義時，Compose 建立 `<project>_default` |
+| [`volumes`](https://docs.docker.com/reference/compose-file/volumes/) | 具名 volume，名稱是 `<project>_<名稱>` |
+| [`secrets`](https://docs.docker.com/reference/compose-file/secrets/) | 機密資料的來源，例如 `file: ./db_password.txt` |
+| [`configs`](https://docs.docker.com/reference/compose-file/configs/) | 不是機密的設定檔。service 以 [`configs`](https://docs.docker.com/reference/compose-file/container-spec/#configs) 把它掛成容器中的檔案，改設定不必重新建置映像檔 |
+| [`include`](https://docs.docker.com/reference/compose-file/include/) | 把其他 Compose 檔案的資源加進這個 project |
+
+## service 屬性
+
+| 屬性 | 作用 | 例子 |
+| --- | --- | --- |
+| [`image`](https://docs.docker.com/reference/compose-file/container-spec/#image) | 容器的映像檔 | `docker.io/library/postgres:18-alpine` |
+| [`build`](https://docs.docker.com/reference/compose-file/build/) | 從原始碼建置映像檔 | `build: .` |
+| [`command`](https://docs.docker.com/reference/compose-file/container-spec/#command) | 取代映像檔的 `CMD` | `["sleep", "600"]` |
+| [`entrypoint`](https://docs.docker.com/reference/compose-file/container-spec/#entrypoint) | 取代映像檔的 `ENTRYPOINT` | `["/bin/sh", "-c"]` |
+| [`environment`](https://docs.docker.com/reference/compose-file/container-spec/#environment) | 容器的環境變數，優先於 `env_file` | `MODE: demo` |
+| [`env_file`](https://docs.docker.com/reference/compose-file/container-spec/#env_file) | 從檔案載入環境變數 | `env_file: db.env` |
+| [`ports`](https://docs.docker.com/reference/compose-file/workload-spec/#ports) | 發布 port，格式是 `[[主機位址:]主機 port:]容器 port[/協定]` | `"127.0.0.1:3000:3000"` |
+| [`expose`](https://docs.docker.com/reference/compose-file/workload-spec/#expose) | 記錄容器監聽的 port，不發布到主機 | `- "8080"` |
+| [`volumes`](https://docs.docker.com/reference/compose-file/container-spec/#volumes) | 掛載 volume 或主機路徑，格式是 `來源:目的地[:模式]` | `db-data:/var/lib/postgresql` |
+| [`tmpfs`](https://docs.docker.com/reference/compose-file/container-spec/#tmpfs) | 掛載 tmpfs | `- /tmp` |
+| [`networks`](https://docs.docker.com/reference/compose-file/container-spec/#networks) | 加入的網路。沒有指定時，加入預設網路 | `- backend` |
+| [`depends_on`](https://docs.docker.com/reference/compose-file/workload-spec/#depends_on) | 啟動順序與等待的條件 | `condition: service_healthy` |
+| [`healthcheck`](https://docs.docker.com/reference/compose-file/workload-spec/#healthcheck) | 健康檢查，欄位同 Dockerfile 的 `HEALTHCHECK` | `test: ["CMD", "pg_isready"]` |
+| [`restart`](https://docs.docker.com/reference/compose-file/services/#restart) | 容器結束時的重啟策略 | `unless-stopped` |
+| [`profiles`](https://docs.docker.com/reference/compose-file/workload-spec/#profiles) | 只在這些 profile 啟用時建立 | `[debug]` |
+| [`secrets`](https://docs.docker.com/reference/compose-file/container-spec/#secrets) | 把頂層的 secret 掛到 `/run/secrets/<名稱>` | `- db_password` |
+| [`user`](https://docs.docker.com/reference/compose-file/container-spec/#user) | 執行容器行程的使用者 | `"1000:1000"` |
+| [`read_only`](https://docs.docker.com/reference/compose-file/container-spec/#read_only) | 根檔案系統唯讀 | `true` |
+| [`userns_mode`](https://docs.docker.com/reference/compose-file/container-spec/#userns_mode) | 容器的 user namespace，值依引擎而定 | Podman 的 `keep-id` |
+| [`labels`](https://docs.docker.com/reference/compose-file/container-spec/#labels) | 加在容器上的 label | `com.example.team: web` |
+| [`deploy.resources`](https://docs.docker.com/reference/compose-file/deploy/#resources) | 資源限制 | `limits: {memory: 64m}` |
+
+## depends_on 的條件
+
+| 條件 | Compose 等到 |
+| --- | --- |
+| `service_started` | 依賴的容器開始執行。只寫 service 名稱時的預設值 |
+| `service_healthy` | 依賴的容器的健康檢查通過 |
+| `service_completed_successfully` | 依賴的容器執行完畢，結束碼是 `0` |
+
+條件的定義見 [`depends_on`](https://docs.docker.com/reference/compose-file/workload-spec/#depends_on)。`service_completed_successfully` 適合資料庫的 migration 這類只執行一次的工作。
+
+## restart 的值
+
+| 值 | 容器結束時 |
+| --- | --- |
+| `no` | 不重新啟動，這是預設值 |
+| `always` | 一律重新啟動 |
+| `on-failure[:最多次數]` | 結束碼不是 `0` 時重新啟動 |
+| `unless-stopped` | 除了被手動停止以外，一律重新啟動 |
+
+重啟由引擎執行，不是 Compose，見 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。
+
+## 變數
+
+| 寫法 | 值 |
+| --- | --- |
+| `${VAR}` | `VAR` 的值。沒有設定時代入空字串並印出警告 |
+| `${VAR:-預設值}` | `VAR` 沒有設定或是空字串時，使用預設值 |
+| `${VAR-預設值}` | `VAR` 沒有設定時，使用預設值 |
+| `${VAR:?訊息}` | `VAR` 沒有設定或是空字串時，以錯誤結束 |
+| `$$` | 一個 `$` 字元 |
+
+變數的來源與優先順序見 [變數，profile 與多個檔案](/handbook/zh-tw/containers/compose/guides/environments-and-overrides/)。
