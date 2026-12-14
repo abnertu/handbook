@@ -25,7 +25,7 @@ runner 執行的是任何有權限推送程式碼的人所寫的腳本。安全�
 
 ## privileged 模式
 
-`privileged = true` 讓 build 容器與所有 service 容器取得主機的完整權限，等於關閉容器的安全機制。Docker-in-Docker 需要 privileged 模式，這是它最大的代價。
+`privileged = true` 讓 build 容器與所有 service 容器取得主機的完整權限，等於關閉容器的安全機制。Docker-in-Docker 需要 privileged 模式，這是它最大的代價。容器的安全機制由哪些 kernel 功能組成，見 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)。
 
 - 只在專用，短生命週期的 VM 上使用 privileged runner，例如 `max_use_count = 1` 的 Docker Autoscaler。
 - privileged runner 設為 **Protected**，只執行受保護分支的 job。
@@ -33,7 +33,7 @@ runner 執行的是任何有權限推送程式碼的人所寫的腳本。安全�
 
 ## Docker socket 綁定
 
-把 `/var/run/docker.sock` 掛載進 job 容器，可以讓 job 使用主機的 Docker daemon，不需要 privileged 模式。但 job 可以透過 socket 啟動一個掛載主機根目錄的容器，實際上取得主機 root 權限。官方文件也說明這種作法實質上關閉了容器的安全機制。
+把 `/var/run/docker.sock` 掛載進 job 容器，可以讓 job 使用主機的 Docker daemon，不需要 privileged 模式。但 job 可以透過 socket 啟動一個掛載主機根目錄的容器，實際上取得主機 root 權限。官方文件也說明這種作法實質上關閉了容器的安全機制。dockerd 與它的 socket 為什麼等同 root 權限，見 [引擎架構](/handbook/zh-tw/containers/engines/concepts/engine-architecture/)。
 
 只有在下列條件都成立時才使用 socket 綁定:
 

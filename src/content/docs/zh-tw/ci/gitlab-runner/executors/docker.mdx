@@ -43,7 +43,7 @@ test:
     - python -c "import psycopg, os; psycopg.connect(os.environ['DATABASE_URL']); print('ok')"
 ```
 
-建議啟用 `FF_NETWORK_PER_BUILD`。runner 會為每個 job 建立獨立的 bridge 網路，連接 build 容器與 service 容器，job 結束後刪除網路。service 之間也可以互相連線，build 容器在網路中的別名為 `build`。
+建議啟用 `FF_NETWORK_PER_BUILD`。runner 會為每個 job 建立獨立的 bridge 網路，連接 build 容器與 service 容器，job 結束後刪除網路。service 之間也可以互相連線，build 容器在網路中的別名為 `build`。bridge 網路與容器名稱解析的原理見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/)。
 
 ```toml title="config.toml"
 [[runners]]

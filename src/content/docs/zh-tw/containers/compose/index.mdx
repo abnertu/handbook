@@ -1,0 +1,65 @@
+---
+title: "Compose: 多容器應用"
+description: 以 compose.yaml 描述多個容器組成的應用，理解 Compose 如何對應到引擎的物件，學會啟動順序，資料保存，變數與覆寫，並以 Docker 與 Podman 執行同一份檔案。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+一個應用常常由幾個容器組成，例如 API 與資料庫。`compose.yaml` 以一個檔案描述這些容器，它們的網路，volume 與機密資料，Compose 依這個檔案建立與刪除它們。本手冊以 PostgreSQL 加上 PostgREST 的應用為主要範例，從檔案的寫法到以 Podman 執行同一份檔案。
+
+## Compose Specification 與實作
+
+`compose.yaml` 的格式是 Compose Specification ([Compose file reference](https://docs.docker.com/reference/compose-file/))。本手冊使用三個實作:
+
+| 實作 | 指令 | 版本 | Debian 套件 |
+| --- | --- | --- | --- |
+| Docker Compose v2 | `docker compose`，`docker-compose` | 2.26.1 | `docker-compose` |
+| Podman 的 Compose 前端 | `podman compose` | Podman 5.4.2 | `podman` |
+| podman-compose | `podman-compose` | 1.3.0 | `podman-compose` |
+
+`podman compose` 本身不實作 Compose，它執行一個外部的 provider，裝有 `docker-compose` 時優先使用它。兩種 Podman 的執行方式見 [以 Podman 執行 Compose](/handbook/zh-tw/containers/compose/guides/compose-with-podman/)。
+
+## 讀者
+
+本手冊寫給要在單機上執行多個容器的開發者與維運人員，例如開發環境，測試環境與小型服務。讀完後，你能寫出並除錯 `compose.yaml`，並以 Docker 或 Podman 執行它。
+
+## 適用版本
+
+可執行頁面在 Debian 13.8 的 VM 中實機執行，最後執行日期為 2026-12-15，Docker Engine 是 26.1.5。每一頁開頭的驗證區塊記錄該頁實際執行的版本。
+
+:::caution[版本差異]
+Compose 的輸出格式與新功能會隨版本改變。內容與你的環境不符時，以頁面中連結的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 [Compose 的模型](/handbook/zh-tw/containers/compose/concepts/compose-model/)，理解 project，service，網路與 volume 如何對應到引擎的物件。
+2. 依 **操作指南** 寫出完整的 `compose.yaml`，再學習變數，profile 與覆寫檔，最後以 Podman 執行同一份檔案。
+3. 完成 **實作練習**，從空目錄寫出兩個 service 的應用。
+4. 需要查詢鍵的用法時使用 **參考**。
+
+<CardGrid>
+  <LinkCard title="寫一份 compose.yaml" description="healthcheck，depends_on，具名 volume，env_file 與 secrets。" href="/handbook/zh-tw/containers/compose/guides/write-a-compose-file/" />
+
+  <LinkCard title="練習 1: Web 與資料庫" description="觀察啟動順序，以及重新建立容器之後資料是否還在。" href="/handbook/zh-tw/containers/compose/labs/01-web-and-database/" />
+</CardGrid>
+
+## 先決條件
+
+本手冊假設讀者會執行單一容器。容器，映像檔與網路的原理見 [容器引擎: Docker 與 Podman](/handbook/zh-tw/containers/engines/)。
+
+## 本手冊不涵蓋
+
+- Docker Swarm 與 Kubernetes。
+- Compose 的 `develop` 與 `watch` 等開發模式功能。
+- Docker Desktop 的圖形介面。
+
+## 參考來源
+
+- [Docker Compose 官方文件](https://docs.docker.com/compose/)
+- [Compose file reference](https://docs.docker.com/reference/compose-file/)
+- [`podman-compose(1)`](https://docs.podman.io/en/latest/markdown/podman-compose.1.html)
+- [podman-compose](https://github.com/containers/podman-compose)

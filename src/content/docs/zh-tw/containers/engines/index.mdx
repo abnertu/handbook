@@ -1,0 +1,69 @@
+---
+title: "容器引擎: Docker 與 Podman"
+description: 從 kernel 的 namespace 與 cgroup 開始，理解容器，映像檔，引擎，rootless 與網路，學會寫 Containerfile，執行，除錯與設定容器，並知道 Docker 與 Podman 在哪些地方不同。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+容器是一個受限制的 Linux 行程: kernel 以 namespace 決定它看得到什麼，以 cgroup 決定它能用多少資源。Docker 與 Podman 是兩個容器引擎，它們把映像檔解開成根檔案系統，設定這些限制，再啟動行程。本手冊從 kernel 的機制講起，多數頁面並列兩個引擎的實際輸出。
+
+## 讀者
+
+本手冊寫給會使用 Linux shell，要在自己的主機或 CI 中執行容器的開發者與維運人員。讀完後，你能解釋一個容器在 kernel 層是什麼，寫出並除錯 Containerfile 與引擎的設定檔，並說出 Docker 與 Podman 行為不同的地方。
+
+## 適用版本
+
+本手冊的可執行頁面在 Debian 13.8 的 VM 中實機執行，最後執行日期為 2026-12-15:
+
+| 軟體 | 版本 | Debian 套件 |
+| --- | --- | --- |
+| Podman | 5.4.2 | `podman` |
+| Docker Engine | 26.1.5 | `docker.io` |
+| crun | 1.21 | `crun` |
+| containerd | 1.7.24 | `containerd` |
+| runc | 1.1.15 | `runc` |
+
+Podman 以一般使用者執行 (rootless)，Docker 以 `sudo` 執行。每一頁開頭的驗證區塊記錄該頁實際執行的版本。
+
+:::caution[版本差異]
+預設值與錯誤訊息會隨版本改變。其他發行版的套件可能較新，路徑也可能不同。內容與你的環境不符時，以頁面中連結的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 **概念**，從 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/) 開始，再讀映像檔，引擎架構，rootless 與網路。
+2. 依 **操作指南** 撰寫 Containerfile，執行與除錯容器，處理 volume 的權限，設定引擎，最後以 systemd 管理容器。
+3. 需要查詢設定檔或兩個 CLI 的差別時使用 **參考**。
+4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+
+<CardGrid>
+  <LinkCard title="容器是什麼" description="namespace，cgroup，capability 與 seccomp 如何組成一個容器。" href="/handbook/zh-tw/containers/engines/concepts/what-is-a-container/" />
+
+  <LinkCard title="撰寫 Containerfile" description="建置快取，multi-stage，非 root 使用者與固定基底映像檔。" href="/handbook/zh-tw/containers/engines/guides/write-a-containerfile/" />
+
+  <LinkCard title="Docker 與 Podman 指令對照" description="映像檔名稱，pod，user namespace 與預設值的差別。" href="/handbook/zh-tw/containers/engines/reference/docker-podman-cli/" />
+
+  <LinkCard title="練習 1: 徒手做一個容器" description="只用 unshare，pivot_root 與 cgroup v2 的檔案做出一個容器。" href="/handbook/zh-tw/containers/engines/labs/01-container-by-hand/" />
+</CardGrid>
+
+多個容器組成的應用見 [Compose: 多容器應用](/handbook/zh-tw/containers/compose/)。
+
+## 本手冊不涵蓋
+
+- Kubernetes 與其他編排器。
+- macOS 與 Windows 上的 Docker Desktop 與 Podman Desktop。
+- 在 CI 中執行容器的 runner 設定，見 [GitLab Runner 與 Executor](/handbook/zh-tw/ci/gitlab-runner/)。
+
+## 參考來源
+
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
+
+- [Docker Engine 官方文件](https://docs.docker.com/engine/)
+- [Podman 官方文件](https://docs.podman.io/en/latest/)
+- [OCI Image Format Specification](https://github.com/opencontainers/image-spec)
+- [OCI Runtime Specification](https://github.com/opencontainers/runtime-spec)
+- [Linux man-pages](https://man7.org/linux/man-pages/): `namespaces(7)`，`cgroups(7)`，`capabilities(7)` 與 `user_namespaces(7)`
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)

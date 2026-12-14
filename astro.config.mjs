@@ -58,6 +58,57 @@ export default defineConfig({
 					],
 				},
 				{
+					label: '容器',
+					items: [
+						{
+							label: '容器引擎: Docker 與 Podman',
+							collapsed: true,
+							items: [
+								{ slug: 'containers/engines' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'containers/engines/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'containers/engines/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'containers/engines/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'containers/engines/labs' } }],
+								},
+							],
+						},
+						{
+							label: 'Compose: 多容器應用',
+							collapsed: true,
+							items: [
+								{ slug: 'containers/compose' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'containers/compose/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'containers/compose/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'containers/compose/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'containers/compose/labs' } }],
+								},
+							],
+						},
+					],
+				},
+				{
 					label: '貢獻指南',
 					items: [{ autogenerate: { directory: 'contributing' } }],
 				},
