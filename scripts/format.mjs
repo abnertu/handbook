@@ -9,6 +9,7 @@ import * as prettier from 'prettier';
 import { ROOT, repoFiles } from './files.mjs';
 import { formatMarkdown } from './format-markdown.mjs';
 import { describeError } from './markdown.mjs';
+import { xmlError } from './xml.mjs';
 
 const check = process.argv.includes('--check');
 const ignorePath = `${ROOT}.prettierignore`;
@@ -31,6 +32,14 @@ async function format(file, text) {
 
 	if (!info.inferredParser) {
 		throw new Error(`${file}: no formatter. Add one, or list the file in .prettierignore`);
+	}
+
+	// Prettier can drop a mismatched close tag, for example <b></c> becomes <b />. Stop before the file
+	// changes.
+	if (info.inferredParser === 'xml') {
+		const error = xmlError(text);
+
+		if (error) throw new Error(`${file}:${String(error.line)}: ${error.message}`);
 	}
 
 	const options = await prettier.resolveConfig(path);

@@ -2,11 +2,13 @@
 // Runs the formatter check and the linters on the repository files. Each check prints its result.
 // Any failed check makes the exit code 1. Usage: node scripts/lint.mjs [check...]
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { ESLint } from 'eslint';
 import { ROOT, repoFiles } from './files.mjs';
 import { lintCodeBlockFiles } from './lint-code-blocks.mjs';
 import { lintMarkdownFiles } from './lint-markdown.mjs';
 import { toolPath } from './tools.mjs';
+import { xmlError } from './xml.mjs';
 
 /**
  * Runs a command in the repository root and reports whether it passed.
@@ -64,6 +66,25 @@ async function codeBlocks() {
 	return problems.length === 0;
 }
 
+/** @returns {boolean} */
+function xml() {
+	const files = repoFiles().filter((file) => file.endsWith('.svg'));
+	let problems = 0;
+
+	for (const file of files) {
+		const error = xmlError(readFileSync(`${ROOT}${file}`, 'utf8'));
+
+		if (!error) continue;
+
+		console.error(`${file}:${String(error.line)}: ${error.message}`);
+		problems += 1;
+	}
+
+	console.log(`xml: ${String(files.length)} files, ${String(problems)} problems`);
+
+	return problems === 0;
+}
+
 /** @returns {Promise<boolean>} */
 async function actionlint() {
 	const files = repoFiles().filter((file) => /^\.github\/workflows\/[^/]+\.yml$/.test(file));
@@ -88,8 +109,7 @@ const LINTERS = [
 	{ pattern: /^\.github\/workflows\/[^/]+\.yml$/, linter: 'actionlint' },
 	{ pattern: /\.(mjs|ts|json)$/, linter: 'eslint' },
 	{ pattern: /\.mdx?$/, linter: 'markdown, code-blocks, prose' },
-	// Prettier's XML parser in the format check rejects an SVG that is not well-formed.
-	{ pattern: /\.svg$/, linter: 'format' },
+	{ pattern: /\.svg$/, linter: 'xml' },
 ];
 
 /** @type {Partial<Record<string, string>>} */
@@ -129,6 +149,7 @@ const CHECKS = {
 	eslint,
 	markdown,
 	'code-blocks': codeBlocks,
+	xml,
 	actionlint,
 	prose: () => run('node', ['scripts/lint-prose.mjs']),
 	coverage,

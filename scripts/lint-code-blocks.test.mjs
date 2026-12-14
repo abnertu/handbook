@@ -164,6 +164,28 @@ test('YAML, TOML, JSON and JavaScript blocks that do not parse are reported', as
 	);
 });
 
+test('XML blocks with a duplicate attribute or a mismatched close tag are reported', async () => {
+	const text = page([
+		'```xml',
+		'<domain>',
+		'  <name x="1" x="2">vm1</name>',
+		'</domain>',
+		'```',
+		'',
+		'```xml',
+		'<domain>',
+		'  <memory>1024</vcpu>',
+		'</domain>',
+		'```',
+	]);
+	const found = await problems(text);
+
+	assert.deepEqual(
+		found.map((line) => line.split(': ').slice(0, 2).join(': ')),
+		['3: xml', '9: xml'],
+	);
+});
+
 test('a YAML block with a duplicate key is reported', async () => {
 	const found = await problems(page(['```yaml', 'key: 1', 'key: 2', '```']));
 

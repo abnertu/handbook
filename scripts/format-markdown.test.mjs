@@ -37,6 +37,12 @@ test('a table delimiter in a text block stays as written', async () => {
 	assert.equal(await formatMarkdown('page.mdx', text), text);
 });
 
+test('an XML block with a mismatched close tag fails before Prettier drops the tag', async () => {
+	const text = page(['## A', '', '```xml', '<a>', '  <b></c>', '</a>', '```']);
+
+	await assert.rejects(formatMarkdown('page.mdx', text), /^Error: page\.mdx:5: xml block: /);
+});
+
 test('a code block that does not parse is reported at its page line', async () => {
 	const text = page(['## A', '', '```js', 'const a = 1;', 'const = 2;', '```']);
 

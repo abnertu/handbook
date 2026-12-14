@@ -14,6 +14,7 @@ import { parseAllDocuments } from 'yaml';
 import { ROOT } from './files.mjs';
 import { describeError, markdownParser, PLACEHOLDER } from './markdown.mjs';
 import { toolPath } from './tools.mjs';
+import { xmlError } from './xml.mjs';
 
 /** @typedef {import('mdast').Code} Code */
 
@@ -467,6 +468,10 @@ function checkParse(file, node, problems) {
 			JSON.parse(node.value);
 		} else if (node.lang === 'js') {
 			espree.parse(node.value, { ecmaVersion: 'latest', sourceType: 'module' });
+		} else if (node.lang === 'xml') {
+			const error = xmlError(node.value);
+
+			if (error) report(error.line, error.message);
 		}
 	} catch (error) {
 		/** @type {{ line?: number, lineNumber?: number }} */

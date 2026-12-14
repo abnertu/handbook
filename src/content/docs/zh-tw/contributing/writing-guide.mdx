@@ -232,20 +232,21 @@ sidebar:
 
 ## 程式碼區塊
 
-- 每個程式碼區塊都標註語言: `sh`，`text`，`yaml`，`toml`，`json`，`js`，`dockerfile` 或 `ini`。`text` 是指令輸出，其他語言都有 formatter 或 linter，remark-lint 拒絕清單外的語言。程式碼區塊要用新的語言時，先加上它的 formatter 與 linter，再把它加入清單。
+- 每個程式碼區塊都標註語言: `sh`，`text`，`yaml`，`toml`，`json`，`js`，`xml`，`dockerfile` 或 `ini`。`text` 是指令輸出，其他語言都有 formatter 或 linter，remark-lint 拒絕清單外的語言。程式碼區塊要用新的語言時，先加上它的 formatter 與 linter，再把它加入清單。
 - 指令區塊標成 `sh`。
 - 代表檔案內容的區塊加上 `title`，例如 `title="config.toml"`。
 - 指令前不加提示符號 `$`，讓讀者可以直接複製。指令本身包含 `$` 時保留，例如 `$HOME`。
 - 指令輸出放在另一個程式碼區塊，語言標成 `text`。
 - 程式碼區塊與行內程式碼中的內容不受本頁的標點規則限制。
-- `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
+- `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml`，`xml` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
 - `sh` 區塊依 shfmt 的規則格式化: `case` 的分支縮排一層，重新導向符號與檔名之間不加空格，`&&` 與 `|` 放在行尾。
 - `dockerfile` 區塊依 dockerfmt 格式化。`RUN` 的指令換行時，`&&` 放在下一行的開頭。
-- `js`，`json`，`toml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。
+- `js`，`json`，`toml`，`xml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。`xml` 區塊的屬性值改用雙引號。
 - `sh` 區塊必須通過 ShellCheck。ShellCheck 把同一頁的 `sh` 區塊依序串成一個腳本檢查，所以不會把前面區塊設定的變數當成未定義。lab 執行時哪些區塊共用變數，見本頁的區塊指示一節。以 `#!` 開頭的區塊是一個腳本檔，ShellCheck 單獨檢查它，並依第一行選擇 shell 的語法。
 - `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
+- `xml` 區塊與 SVG 檔案必須是 well-formed 的 XML: 標籤成對，屬性不重複，只有一個根元素。Prettier 的 XML parser 接受不成對的標籤，格式化時會丟掉它，所以 `npm run format` 先以嚴格的 parser 檢查，有錯誤時不修改檔案。
 - `yaml` 區塊可以使用 Compose 的合併 tag `!reset` 與 `!override`。其他未知的 tag 是錯誤。
 - `ini` 只用於 systemd unit 與 Quadlet 檔案。unit 的副檔名是 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target`。Quadlet 檔案的副檔名是 `.container`，`.volume`，`.network`，`.pod`，`.kube`，`.image` 或 `.build`。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
 - `ini` 區塊的 `title` 寫檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。Podman 的 `quadlet` 一起檢查同一頁的所有 Quadlet 檔案，同名的檔案每個版本各檢查一次。`systemd-analyze verify` 再檢查 `quadlet` 產生的 unit。`quadlet` 沒有產生 unit 的檔案也是問題，因為它沒有被檢查。
@@ -277,6 +278,6 @@ npm run lint
 npm run build
 ```
 
-`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
+`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
 
 `npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze` 與 Podman 的 `quadlet`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint 與 actionlint。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。

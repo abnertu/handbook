@@ -1,11 +1,13 @@
 // Formats Markdown and MDX with unified, and the code blocks and frontmatter in them with Prettier.
 // Rules: /handbook/zh-tw/contributing/writing-guide/ (src/content/docs/zh-tw/contributing/writing-guide.mdx).
+import pluginXml from '@prettier/plugin-xml';
 import * as prettier from 'prettier';
 import * as pluginSh from 'prettier-plugin-sh';
 import pluginToml from 'prettier-plugin-toml';
 import remarkStringify from 'remark-stringify';
 import { visit } from 'unist-util-visit';
 import { markdownParser, PLACEHOLDER } from './markdown.mjs';
+import { xmlError } from './xml.mjs';
 
 /** @typedef {import('mdast').Code} Code */
 /** @typedef {import('prettier').Options} Options */
@@ -40,6 +42,15 @@ export const CODE_BLOCK_OPTIONS = {
 		stringQuoteStyle: 'preserve',
 		// TOML 1.1 allows multi-line inline tables, which a TOML 1.0 parser rejects.
 		tomlVersion: 'v1.0.0',
+	},
+	// A block keeps the quotes and the text of the program output that it shows, such as libvirt's
+	// single quotes. 'ignore' would rewrap long text content and change what the block says.
+	xml: {
+		...BASE,
+		plugins: [pluginXml],
+		parser: 'xml',
+		xmlQuoteAttributes: 'preserve',
+		xmlWhitespaceSensitivity: 'preserve',
 	},
 	yaml: { ...BASE, parser: 'yaml' },
 };
@@ -187,6 +198,18 @@ async function formatCode(path, node) {
 			throw new Error(
 				`${path}:${line}: sh block: placeholder ${match}: use a variable or a real value`,
 			);
+		}
+	}
+
+	// Prettier can drop a mismatched close tag, for example <b></c> becomes <b />. Stop before the block
+	// changes.
+	if (lang === 'xml') {
+		const error = xmlError(node.value);
+
+		if (error) {
+			const line = String((node.position?.start.line ?? 0) + error.line);
+
+			throw new Error(`${path}:${line}: xml block: ${error.message}`);
 		}
 	}
 
