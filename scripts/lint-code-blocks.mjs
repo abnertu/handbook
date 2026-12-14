@@ -1,10 +1,12 @@
 // Checks the code blocks in Markdown and MDX pages, and reports each problem at its line in the
-// page. ShellCheck checks sh, hadolint checks dockerfile and systemd-analyze checks ini units. A
+// page. ShellCheck checks sh, hadolint checks dockerfile and systemd-analyze checks ini units.
+// Podman's quadlet checks ini Quadlet files, and systemd-analyze the units that it generates. A
 // parser checks yaml, toml, json and js. Other languages, such as text, stay unchecked.
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import * as espree from 'espree';
 import { parse as parseToml } from 'smol-toml';
 import { visit } from 'unist-util-visit';
@@ -208,22 +210,49 @@ async function checkDockerfile(file, node, config, problems) {
 	}
 }
 
+/** File names of the systemd units that systemd-analyze checks. */
+const UNIT = /^[\w@.-]+\.(service|socket|timer|path|mount|target)$/;
+
+/** File names of the Quadlet files that Podman's quadlet turns into systemd units. */
+const QUADLET = /^[\w@.-]+\.(container|volume|network|pod|kube|image|build)$/;
+
+/** Where distributions install quadlet: Arch Linux, then Debian and Ubuntu. */
+const QUADLET_PATHS = ['/usr/lib/podman/quadlet', '/usr/libexec/podman/quadlet'];
+
 /**
- * @param {string} file
- * @param {Code} node
- * @param {string} directory a temporary directory for the unit file
- * @param {string[]} problems
+ * The quadlet program: HANDBOOK_QUADLET when set, as on a host that installs Podman elsewhere,
+ * otherwise the first of QUADLET_PATHS that exists.
+ * @returns {string}
  */
-async function checkUnit(file, node, directory, problems) {
-	const name = titleOf(node);
-	const start = firstLine(node) - 1;
+function quadletPath() {
+	const own = process.env.HANDBOOK_QUADLET;
 
-	if (!name || !/^[\w@.-]+\.(service|socket|timer|path|mount|target)$/.test(name)) {
-		problems.push(`${file}:${String(start)}: ini: name the unit file with title="<name>.service"`);
+	if (own) {
+		if (!existsSync(own)) throw new Error(`HANDBOOK_QUADLET names ${own}, which does not exist`);
 
-		return;
+		return own;
 	}
 
+	const found = QUADLET_PATHS.find((path) => existsSync(path));
+
+	if (!found) {
+		throw new Error(
+			`quadlet is not installed in ${QUADLET_PATHS.join(' or ')}; set HANDBOOK_QUADLET to its path`,
+		);
+	}
+
+	return found;
+}
+
+/**
+ * Runs systemd-analyze on one unit. Returns each problem with its line in the unit, or 0 when the
+ * problem names no line.
+ * @param {string} name the unit's file name
+ * @param {string} content
+ * @param {string} directory a temporary directory for the unit file
+ * @returns {Promise<{ line: number, message: string }[]>}
+ */
+async function verifyUnit(name, content, directory) {
 	const path = join(directory, name);
 
 	// The user manager needs a runtime directory. A host without a login session, such as CI, has
@@ -231,7 +260,7 @@ async function checkUnit(file, node, directory, problems) {
 	const runtime = join(directory, 'runtime');
 
 	await mkdir(runtime, { mode: 0o700, recursive: true });
-	await writeFile(path, `${node.value}\n`);
+	await writeFile(path, content);
 
 	const result = runTool('systemd-analyze', [...SYSTEMD_ARGS, path], '', {
 		XDG_RUNTIME_DIR: runtime,
@@ -257,21 +286,155 @@ async function checkUnit(file, node, directory, problems) {
 	if (result.status !== 0 && !output.includes(name)) {
 		const reason = output.trim().split('\n')[0] ?? '';
 
-		problems.push(
-			`${file}:${String(start)}: ini: systemd-analyze did not check the unit: ${reason}`,
-		);
-
-		return;
+		return [{ line: 0, message: `systemd-analyze did not check the unit: ${reason}` }];
 	}
 
-	for (const line of lines) {
+	return lines.map((line) => {
 		const unitLine = line.startsWith(`${path}:`)
 			? Number(line.slice(path.length + 1).split(':')[0])
 			: 0;
-		const message = line.replace(`${path}:${String(unitLine)}: `, '').replaceAll(path, name);
 
-		problems.push(`${file}:${String(start + unitLine)}: ini: ${message}`);
+		return {
+			line: unitLine,
+			message: line.replace(`${path}:${String(unitLine)}: `, '').replaceAll(path, name),
+		};
+	});
+}
+
+/**
+ * @param {string} file
+ * @param {Code} node
+ * @param {string} directory a temporary directory for the unit file
+ * @param {string[]} problems
+ */
+async function checkUnit(file, node, directory, problems) {
+	const name = titleOf(node) ?? '';
+	const start = firstLine(node) - 1;
+
+	for (const { line, message } of await verifyUnit(name, `${node.value}\n`, directory)) {
+		problems.push(`${file}:${String(start + line)}: ini: ${message}`);
 	}
+}
+
+/**
+ * Checks the Quadlet files of a page together, because one file can name another, as a container
+ * names its network. A page can show a file and then its edited version under the same title, so
+ * each pass holds one version of each title: pass n holds the n-th version, or the last earlier
+ * one, and reports only the blocks that are the n-th version. A problem is reported at the first
+ * line of the block, since quadlet gives no line in the Quadlet file.
+ * @param {string} file
+ * @param {Code[]} nodes
+ * @param {string} directory a temporary directory for the files
+ * @param {string[]} problems
+ */
+async function checkQuadlet(file, nodes, directory, problems) {
+	if (nodes.length === 0) return;
+
+	const quadlet = quadletPath();
+	/** @type {Map<string, Code[]>} */
+	const versions = new Map();
+
+	for (const node of nodes) {
+		const name = titleOf(node) ?? '';
+
+		versions.set(name, [...(versions.get(name) ?? []), node]);
+	}
+
+	const passes = Math.max(...[...versions.values()].map((list) => list.length));
+
+	for (let pass = 0; pass < passes; pass += 1) {
+		/** @type {Map<string, { node: Code, own: boolean }>} */
+		const files = new Map();
+
+		for (const [name, list] of versions) {
+			const index = Math.min(pass, list.length - 1);
+			const node = list[index];
+
+			if (node) files.set(name, { node, own: index === pass });
+		}
+
+		await quadletPass(quadlet, file, files, join(directory, `quadlet-${String(pass)}`), problems);
+	}
+}
+
+/**
+ * Runs one quadlet dry run on a set of Quadlet files. quadlet reports the keys and the references
+ * that it rejects. systemd-analyze then checks each unit that quadlet generates, because quadlet
+ * copies [Unit] and [Service] without a check. A file that yields no unit and no error was not
+ * checked, as when an older quadlet skips a file type, so it is reported too.
+ * @param {string} quadlet
+ * @param {string} file
+ * @param {Map<string, { node: Code, own: boolean }>} files
+ * @param {string} directory
+ * @param {string[]} problems
+ */
+async function quadletPass(quadlet, file, files, directory, problems) {
+	const source = join(directory, 'source');
+
+	await mkdir(source, { recursive: true });
+
+	for (const [name, { node }] of files) await writeFile(join(source, name), `${node.value}\n`);
+
+	/** @param {string} name @param {string} message */
+	const report = (name, message) => {
+		const entry = files.get(name);
+
+		if (entry?.own)
+			problems.push(`${file}:${String(firstLine(entry.node) - 1)}: ini: ${name}: ${message}`);
+	};
+
+	const left = new Set(files.keys());
+	let result = runTool(quadlet, ['-dryrun', '-user'], '', { QUADLET_UNIT_DIRS: source });
+
+	// quadlet parses no file when one file fails to load, so that file is reported and left out.
+	for (;;) {
+		const failed = [...result.stderr.matchAll(/error loading "([^"]+)", (.*)$/gm)].filter(
+			([, path = '']) => left.has(basename(path)),
+		);
+
+		if (failed.length === 0) break;
+
+		for (const [, path = '', message = ''] of failed) {
+			const name = basename(path);
+
+			report(name, message);
+			left.delete(name);
+			await rm(join(source, name));
+		}
+
+		if (left.size === 0) return;
+
+		result = runTool(quadlet, ['-dryrun', '-user'], '', { QUADLET_UNIT_DIRS: source });
+	}
+
+	const rejected = [...result.stderr.matchAll(/converting "([^"]+)": (.*)$/gm)];
+
+	for (const [, name = '', message = ''] of rejected) {
+		report(name, message.replaceAll(join(source, name), name));
+		left.delete(name);
+	}
+
+	if (result.status !== 0 && rejected.length === 0) {
+		throw new Error(`quadlet: ${result.stderr.trim().split('\n').at(-1) ?? ''}`);
+	}
+
+	// The dry run prints each generated unit after a ---<name>--- line.
+	const parts = result.stdout.split(/^---(\S+)---$/m);
+
+	for (let index = 1; index < parts.length; index += 2) {
+		const unit = parts[index] ?? '';
+		const content = parts[index + 1] ?? '';
+		const name = basename(/^SourcePath=(.*)$/m.exec(content)?.[1] ?? '');
+
+		left.delete(name);
+
+		for (const { message } of await verifyUnit(unit, content, join(directory, 'units'))) {
+			report(name, message);
+		}
+	}
+
+	for (const name of left)
+		report(name, 'quadlet generated no unit from this file, so it was not checked');
 }
 
 /**
@@ -348,11 +511,24 @@ export async function lintCodeBlocks(file, text) {
 			problems,
 		);
 
+		/** @type {Code[]} */
+		const quadlets = [];
+
 		for (const node of blocks) {
+			const title = titleOf(node) ?? '';
+
 			if (node.lang === 'dockerfile') await checkDockerfile(file, node, config, problems);
-			else if (node.lang === 'ini') await checkUnit(file, node, join(directory, 'units'), problems);
-			else checkParse(file, node, problems);
+			else if (node.lang === 'ini' && UNIT.test(title)) {
+				await checkUnit(file, node, join(directory, 'units'), problems);
+			} else if (node.lang === 'ini' && QUADLET.test(title)) quadlets.push(node);
+			else if (node.lang === 'ini') {
+				problems.push(
+					`${file}:${String(firstLine(node) - 1)}: ini: name the unit or Quadlet file with title="<name>.service" or title="<name>.container"`,
+				);
+			} else checkParse(file, node, problems);
 		}
+
+		await checkQuadlet(file, quadlets, join(directory, 'quadlet-check'), problems);
 	} catch (error) {
 		// A tool that cannot run or that prints unexpected output fails the check at this page.
 		throw new Error(describeError(file, error), { cause: error });

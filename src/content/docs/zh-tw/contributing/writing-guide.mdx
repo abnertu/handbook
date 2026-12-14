@@ -246,8 +246,8 @@ sidebar:
 - `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
-- `ini` 只用於副檔名為 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target` 的 systemd unit。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
-- `ini` 區塊的 `title` 寫 unit 的檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。
+- `ini` 只用於 systemd unit 與 Quadlet 檔案。unit 的副檔名是 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target`。Quadlet 檔案的副檔名是 `.container`，`.volume`，`.network`，`.pod`，`.kube`，`.image` 或 `.build`。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
+- `ini` 區塊的 `title` 寫檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。Podman 的 `quadlet` 一起檢查同一頁的所有 Quadlet 檔案，同名的檔案每個版本各檢查一次。`systemd-analyze verify` 再檢查 `quadlet` 產生的 unit。`quadlet` 沒有產生 unit 的檔案也是問題，因為它沒有被檢查。
 - `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 佔位。Starlight 把 `...` 顯示成沒有圖示的佔位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
 
 ## 提示框
@@ -278,4 +278,4 @@ npm run build
 
 `npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
 
-`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint 與 actionlint。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。
+`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze` 與 Podman 的 `quadlet`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint 與 actionlint。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。

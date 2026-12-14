@@ -1,6 +1,9 @@
-// Tests for scripts/lint-code-blocks.mjs. They run the real ShellCheck, hadolint and
+// Tests for scripts/lint-code-blocks.mjs. They run the real ShellCheck, hadolint, quadlet and
 // systemd-analyze, so scripts/tools.mjs downloads the pinned tools first.
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { before, test } from 'node:test';
 import { lintCodeBlocks } from './lint-code-blocks.mjs';
 import { ensureTools } from './tools.mjs';
@@ -218,6 +221,130 @@ test('a unit that systemd refuses is reported', async () => {
 		found.some((line) => line.includes('no ExecStart=')),
 		found.join('\n'),
 	);
+});
+
+test('a Quadlet file is checked with the Quadlet files of its page', async () => {
+	/** @param {string} setting */
+	const files = (setting) =>
+		page([
+			'```ini title="web.container"',
+			'[Container]',
+			'Image=docker.io/library/alpine:3.25',
+			'Network=web.network',
+			setting,
+			'```',
+			'',
+			'```ini title="web.network"',
+			'[Network]',
+			'```',
+		]);
+
+	// The container names the network that the other block defines.
+	assert.deepEqual(await problems(files('PublishPort=8080:8080')), []);
+
+	const found = await problems(files('Imgae=alpine'));
+
+	assert.equal(found.length, 1);
+	assert.match(found[0] ?? '', /^1: ini: web\.container: .*'Imgae'/);
+});
+
+test('the unit that Quadlet generates is checked by systemd-analyze', async () => {
+	const found = await problems(
+		page([
+			'```ini title="web.container"',
+			'[Container]',
+			'Image=docker.io/library/alpine:3.25',
+			'',
+			'[Service]',
+			'Restrat=always',
+			'```',
+		]),
+	);
+
+	assert.equal(found.length, 1);
+	assert.match(found[0] ?? '', /^1: ini: web\.container: .*Restrat/);
+});
+
+test('each version of a Quadlet file on a page is checked', async () => {
+	// The later data.volume is the bad one. The later web.container names web.network, which has
+	// one version, so each pass also needs the files that have fewer versions.
+	const found = await problems(
+		page([
+			'```ini title="web.container"',
+			'[Container]',
+			'Image=docker.io/library/alpine:3.25',
+			'```',
+			'',
+			'```ini title="web.network"',
+			'[Network]',
+			'```',
+			'',
+			'```ini title="data.volume"',
+			'[Volume]',
+			'```',
+			'',
+			'Then:',
+			'',
+			'```ini title="web.container"',
+			'[Container]',
+			'Image=docker.io/library/alpine:3.25',
+			'Network=web.network',
+			'```',
+			'',
+			'```ini title="data.volume"',
+			'[Volume]',
+			'Labell=data',
+			'```',
+		]),
+	);
+
+	assert.equal(found.length, 1, found.join('\n'));
+	assert.match(found[0] ?? '', /^22: ini: data\.volume: .*'Labell'/);
+});
+
+test('a Quadlet file that does not parse is reported, and the other files are still checked', async () => {
+	const found = await problems(
+		page([
+			'```ini title="broken.container"',
+			'Image=docker.io/library/alpine:3.25',
+			'[Container]',
+			'```',
+			'',
+			'```ini title="web.container"',
+			'[Container]',
+			'Image=docker.io/library/alpine:3.25',
+			'Imgae=alpine',
+			'```',
+		]),
+	);
+
+	assert.equal(found.length, 2, found.join('\n'));
+	assert.match(found[0] ?? '', /^1: ini: broken\.container: key file does not start with a group/);
+	assert.match(found[1] ?? '', /^6: ini: web\.container: .*'Imgae'/);
+});
+
+test('a Quadlet file from which quadlet generates no unit is reported', async () => {
+	// An older quadlet skips a file type that it does not know, with no error.
+	const directory = await mkdtemp(join(tmpdir(), 'handbook-quadlet-'));
+	const fake = join(directory, 'quadlet');
+	const saved = process.env.HANDBOOK_QUADLET;
+
+	await writeFile(fake, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+	process.env.HANDBOOK_QUADLET = fake;
+
+	try {
+		const found = await problems(
+			page(['```ini title="web.pod"', '[Pod]', 'PublishPort=8080:8080', '```']),
+		);
+
+		assert.deepEqual(found, [
+			'1: ini: web.pod: quadlet generated no unit from this file, so it was not checked',
+		]);
+	} finally {
+		if (saved === undefined) delete process.env.HANDBOOK_QUADLET;
+		else process.env.HANDBOOK_QUADLET = saved;
+		await rm(directory, { recursive: true });
+	}
 });
 
 test('a program or a unit that the lint host lacks is not reported', async () => {
