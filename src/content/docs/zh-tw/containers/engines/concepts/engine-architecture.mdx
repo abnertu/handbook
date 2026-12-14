@@ -1,0 +1,133 @@
+---
+title: 引擎架構
+description: Docker 以 dockerd 與 containerd 兩個 daemon 管理容器，每個容器由一個 shim 看管。Podman 沒有 daemon，每個容器由一個 conmon 看管。容器的父行程決定引擎停止或重啟時容器的去留。
+sidebar:
+  order: 3
+---
+
+`docker run` 與 `podman run` 最後都由一個 OCI runtime 建立容器的行程，但從指令到容器之間經過的行程不同。容器啟動之後，runtime 就結束了，留下來看管容器的是另一個行程。這個行程是誰，決定了引擎停止，重啟或升級時容器會不會一起停止。
+
+## 從指令到行程
+
+下表是 Debian 13 套件安裝的兩個引擎，在容器執行期間各層的行程:
+
+| 層 | Docker | Podman (rootless) |
+| --- | --- | --- |
+| 指令 | `docker`，送出請求後結束 | `podman`，建立容器後結束 |
+| daemon | `dockerd` 與 `containerd` | 無 |
+| 看管容器的行程 | 每個容器一個 `containerd-shim-runc-v2` | 每個容器一個 `conmon` |
+| OCI runtime | `runc`，建立容器後結束 | `crun`，建立容器後結束 |
+
+兩個引擎都把 runtime 當作一次性的工具: runtime 依照 OCI runtime spec 建立 namespace，cgroup 與根檔案系統，啟動容器的第一個行程，然後結束。容器執行期間，`pgrep` 找不到 `runc` 或 `crun` 的行程。
+
+## Docker: 兩個 daemon
+
+systemd 啟動兩個服務。`containerd` 管理容器的執行，`dockerd` 提供 Docker 的 API，並以 `--containerd` 指定的 socket 呼叫 containerd。Docker 26.1 的映像檔不在 containerd 中，由 dockerd 以 overlay2 存放在 `/var/lib/docker` ([containerd image store](https://docs.docker.com/engine/storage/containerd/))，所以 `ctr` 列出的容器沒有映像檔，`IMAGE` 欄是 `-`。父行程是 PID 1 的行程中，有這兩個 daemon:
+
+```text
+    PID    PPID USER     COMMAND
+    720       1 root     /usr/bin/containerd
+    782       1 root     /usr/sbin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
+```
+
+`-H fd://` 表示 dockerd 從 systemd 接手已開啟的 socket ([dockerd](https://docs.docker.com/reference/cli/dockerd/#daemon-socket-option))。`docker.socket` unit 監聽 `/run/docker.sock`，權限是 `0660`，群組是 `docker`。`docker` 指令只是這個 socket 的 HTTP 用戶端，以 curl 送出同樣的請求，可以讀到相同的版本資訊:
+
+```sh
+sudo curl -s --unix-socket /run/docker.sock http://localhost/version | jq -r '.ApiVersion, .Version'
+```
+
+```text
+1.45
+26.1.5+dfsg1
+```
+
+dockerd 以 root 執行，能寫入這個 socket 的人就能以 root 的權限建立容器與掛載主機的目錄。把使用者加入 `docker` 群組，等於給他 root 權限 ([Linux post-installation steps](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user))。
+
+啟動一個容器之後，多出一個 `containerd-shim-runc-v2`。容器的第一個行程是 shim 的子行程，shim 的父行程是 PID 1，不是 containerd 或 dockerd:
+
+```text
+    PID    PPID USER     COMMAND
+   1111       1 root     /usr/bin/containerd-shim-runc-v2 -namespace moby -id … -address /run/containerd/containerd.sock
+   1134    1111 root     sleep 600
+```
+
+每個容器有自己的 shim，啟動兩個容器就有兩個 shim。dockerd 把容器放在 containerd 的 `moby` namespace，containerd 的命令列工具 `ctr` 看得到同一個容器:
+
+```sh
+sudo ctr --namespace moby tasks list
+```
+
+```text
+TASK                                                                PID     STATUS
+c6c60a97201634256c27591ce73365b393fc89978dc6e7cb3ce8176907985745    1134    RUNNING
+```
+
+## Podman: 沒有 daemon
+
+`podman run -d` 建立容器後就結束。容器執行期間，看管容器的是 `conmon`，它的父行程是 PID 1:
+
+```text
+    PID    PPID USER     COMMAND
+   2533       1 lab      /usr/bin/conmon --api-version 1 -c … -u … -r /usr/bin/crun -b …
+   2535    2533 lab      sleep
+```
+
+conmon 保存容器的標準輸入與輸出，讓 `podman attach` 可以連上，並把輸出寫進 log 檔或 systemd journal ([conmon](https://github.com/containers/conmon#conmon))。容器結束時，conmon 把結束碼寫進 `--exit-dir` 指定的目錄，再執行 `--exit-command` 指定的 `podman container cleanup`。
+
+rootless Podman 還留下一個名為 `podman` 的行程。它是 pause 行程，持有 rootless 容器共用的 user namespace。它的 user namespace 與容器的相同，與使用者的 shell 不同:
+
+```text
+user:[4026531837]
+user:[4026532279]
+user:[4026532279]
+```
+
+三行依序是 shell，pause 行程與容器第一個行程的 user namespace。
+
+Podman 也提供與 Docker 相容的 REST API ([`podman-system-service(1)`](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html))，但只在需要時啟動。使用者的 `podman.socket` unit 監聽 `$XDG_RUNTIME_DIR/podman/podman.sock`，安裝後預設停用。Compose 這類需要 API 的工具要先啟用它。
+
+## 引擎停止或重啟時
+
+dockerd 預設在停止時停止所有容器 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/))。重啟 `docker.service` 之後，沒有重啟策略的容器停在 `Exited (137)`，策略是 `unless-stopped` 的容器由 dockerd 重新啟動:
+
+```text
+keep Up 3 seconds
+arch Exited (137) 3 seconds ago
+```
+
+在 `/etc/docker/daemon.json` 設定 `"live-restore": true` 之後，dockerd 停止時不停止容器，由 shim 繼續看管。重啟 dockerd 前後，容器的 PID 不變:
+
+```text
+before=2111 after=2111
+```
+
+live-restore 只適用於修補版本的升級 (`YY.MM.x`)，不適用於主要版本的升級 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/#live-restore-during-upgrades))。
+
+Podman 沒有 daemon 可以重啟，重啟策略由 `podman container cleanup` 執行 ([`container_api.go`](https://github.com/containers/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/libpod/container_api.go))。從主機殺死一個策略是 `always` 的容器，它不經過任何服務就重新啟動，`RestartCount` 變成 1。主機重新開機後，Podman 不會自己啟動任何容器。`podman-restart.service` 在開機時只啟動重啟策略是 `always` 的容器 ([`podman-restart.service.in`](https://github.com/containers/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/contrib/systemd/system/podman-restart.service.in))，策略是 `on-failure` 或 `unless-stopped` 的容器不會啟動。這個 unit 預設停用。
+
+## 誰執行健康檢查
+
+Docker 的健康檢查由 dockerd 執行。Podman 沒有 daemon，所以為每個有健康檢查的容器建立一組 systemd 暫時的 timer 與 service，名稱以容器 ID 開頭:
+
+```text
+… 8f322ded…-22acd2723e30dcdf.timer 8f322ded…-22acd2723e30dcdf.service
+```
+
+rootless 容器的 timer 在使用者的 systemd 中，`systemctl --user list-timers` 看得到它。
+
+| 工作 | Docker | Podman |
+| --- | --- | --- |
+| 接收指令 | dockerd，經由 `/run/docker.sock` | `podman` 指令本身 |
+| 看管執行中的容器 | containerd-shim-runc-v2 | conmon |
+| 執行重啟策略 | dockerd | conmon 與 `podman` |
+| 開機後啟動容器 | dockerd ([重啟策略](https://docs.docker.com/engine/containers/start-containers-automatically/)) | `podman-restart.service` 或 systemd unit |
+| 執行健康檢查 | dockerd | systemd timer |
+| 儲存 log | dockerd 的 log driver | conmon，寫入 journal 或檔案 |
+
+## 取捨
+
+dockerd 把 API，重啟策略，健康檢查與開機啟動集中在一個行程。代價是能寫入 `/run/docker.sock` 的人等同 root，而且沒有 live-restore 時，停止 dockerd 就停止所有容器。
+
+Podman 沒有這個集中的行程，但把健康檢查與開機啟動交給 systemd: 健康檢查是使用者 systemd 中的 timer，開機啟動要靠 `podman-restart.service` 或 systemd unit。使用者的 systemd 只在登入期間執行，啟用 linger 之後才在開機時啟動並在登出後保留 ([`loginctl(1)`](https://man7.org/linux/man-pages/man1/loginctl.1.html))。所以不要在沒有 linger 的帳號上，以 rootless 容器執行需要健康檢查或開機啟動的服務。
+
+日常操作見 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。

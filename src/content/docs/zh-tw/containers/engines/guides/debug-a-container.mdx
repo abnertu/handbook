@@ -1,0 +1,454 @@
+---
+title: 為容器除錯
+description: 從結束碼判斷錯誤出在引擎，runtime 還是容器中的程式，以 inspect，logs 與 events 讀取容器的狀態，並以 nsenter 進入沒有 shell 的容器。附上實測的錯誤訊息與原因。
+sidebar:
+  order: 3
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+:::
+
+容器出問題時，先判斷錯誤出在哪一層: 引擎沒有建立容器，runtime 無法啟動指定的程式，還是程式啟動後自己結束了。結束碼與錯誤訊息通常已經說明是哪一層。映像檔中沒有 shell 時，要從主機以 `nsenter` 或 `/proc/<PID>/root` 檢查容器，代價是需要 root，rootless 容器則要在 `podman unshare` 中執行，而且執行的是主機上的程式。
+
+## 先決條件
+
+- 一台裝有 Podman 或 Docker 的 Linux 主機。本頁的指令兩者並列，Docker 的指令以 `sudo` 執行。
+- 讀過 [引擎架構](/handbook/zh-tw/containers/engines/concepts/engine-architecture/)。
+
+## 先看結束碼
+
+`run` 的結束碼依照 `chroot` 的慣例區分錯誤的來源 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。Docker 使用相同的數字:
+
+| 結束碼 | 意義 |
+| --- | --- |
+| 125 | 引擎本身的錯誤，例如未知的旗標，名稱衝突或拉取失敗 |
+| 126 | 容器已建立，但無法啟動，例如程式沒有執行權限，或 rootless 的網路設定失敗 |
+| 127 | 找不到指定的程式 |
+| 137 | 容器的程式被 SIGKILL 殺死，例如超過記憶體限制 |
+| 其他 | 容器中程式自己的結束碼 |
+
+指定一個映像檔中不存在的程式:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    {/* lab: exit=127 */}
+
+    ```sh
+    podman run --rm docker.io/library/alpine:3.25 nosuchcmd
+    ```
+
+    ```text
+    Error: crun: executable file `nosuchcmd` not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    {/* lab: exit=127 */}
+
+    ```sh
+    sudo docker run --rm docker.io/library/alpine:3.25 nosuchcmd
+    ```
+
+    ```text
+    docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: exec: "nosuchcmd": executable file not found in $PATH: unknown.
+    ```
+  </TabItem>
+</Tabs>
+
+訊息中的 `crun` 與 `runc` 表示錯誤來自 runtime: 引擎已經建立了容器，runtime 在啟動第一個行程時失敗。指定一個沒有執行權限的檔案，結束碼是 126:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    {/* lab: exit=126 */}
+
+    ```sh
+    podman run --rm docker.io/library/alpine:3.25 /etc/passwd
+    ```
+
+    ```text
+    Error: crun: the path `/etc/passwd` exists but it is not executable: Operation not permitted: OCI permission denied
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    {/* lab: exit=126 */}
+
+    ```sh
+    sudo docker run --rm docker.io/library/alpine:3.25 /etc/passwd
+    ```
+
+    ```text
+    docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: exec: "/etc/passwd": permission denied: unknown.
+    ```
+  </TabItem>
+</Tabs>
+
+拉取一個不存在的 tag，錯誤在引擎，結束碼是 125。Podman 的訊息列出它試過的每個來源，包括設定的 registry mirror:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    {/* lab: exit=125 */}
+
+    ```sh
+    podman run --rm docker.io/library/alpine:no-such-tag true
+    ```
+
+    ```text
+    Error: initializing source docker://alpine:no-such-tag: … manifest unknown
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    {/* lab: exit=125 */}
+
+    ```sh
+    sudo docker run --rm docker.io/library/alpine:no-such-tag true
+    ```
+
+    ```text
+    docker: Error response from daemon: manifest for alpine:no-such-tag not found: manifest unknown: manifest unknown.
+    ```
+  </TabItem>
+</Tabs>
+
+## 容器一啟動就結束
+
+不加指令啟動 `alpine`，容器執行映像檔預設的 `/bin/sh`:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name quick docker.io/library/alpine:3.25
+    sleep 1
+    podman ps -a --format '{{.Names}} {{.Status}} {{.Command}}' --filter name=quick
+    podman inspect --format 'cmd={{.Config.Cmd}} tty={{.Config.Tty}} stdin={{.Config.OpenStdin}}' quick
+    ```
+
+    ```text
+    quick Exited (0) … /bin/sh
+    cmd=[/bin/sh] tty=false stdin=false
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run -d --name quick docker.io/library/alpine:3.25
+    sleep 1
+    sudo docker ps -a --format '{{.Names}} {{.Status}} {{.Command}}' --filter name=quick
+    sudo docker inspect --format 'cmd={{.Config.Cmd}} tty={{.Config.Tty}} stdin={{.Config.OpenStdin}}' quick
+    ```
+
+    ```text
+    quick Exited (0) … "/bin/sh"
+    cmd=[/bin/sh] tty=false stdin=false
+    ```
+  </TabItem>
+</Tabs>
+
+容器沒有終端機，標準輸入也沒有開啟，shell 讀到檔案結尾就以結束碼 0 結束。`ps` 只列出執行中的容器，要加 `-a` 才看得到它。容器的第一個行程結束，容器就結束: 背景服務要以前景模式執行，互動的 shell 要加 `-it`。
+
+## 名稱或 port 已被占用
+
+以已存在的名稱建立容器，引擎拒絕建立，結束碼是 125:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name web docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    {/* lab: exit=125 */}
+
+    ```sh
+    podman run -d --name web docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    ```text
+    Error: creating container storage: the container name "web" is already in use by …. You have to remove that container to be able to reuse that name: that name is already in use, or use --replace to instruct Podman to do so.
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run -d --name web docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    {/* lab: exit=125 */}
+
+    ```sh
+    sudo docker run -d --name web docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    ```text
+    docker: Error response from daemon: Conflict. The container name "/web" is already in use by container "…". You have to remove (or rename) that container to be able to reuse that name.
+    ```
+  </TabItem>
+</Tabs>
+
+發布一個已被占用的 port 時，容器已經建立，啟動時才失敗。Podman 的錯誤來自 rootless 網路的 pasta，結束碼是 126:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name p1 -p 127.0.0.1:8080:80 docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    {/* lab: exit=126 */}
+
+    ```sh
+    podman run -d --name p2 -p 127.0.0.1:8080:80 docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    ```text
+    Error: pasta failed with exit code 1:
+    Failed to bind port 8080 (Address already in use) for option '-t 127.0.0.1/8080-8080:80-80'
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run -d --name p1 -p 127.0.0.1:8081:80 docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    {/* lab: exit=125 */}
+
+    ```sh
+    sudo docker run -d --name p2 -p 127.0.0.1:8081:80 docker.io/library/alpine:3.25 sleep 600
+    ```
+
+    ```text
+    docker: Error response from daemon: driver failed programming external connectivity on endpoint p2 (…): Bind for 127.0.0.1:8081 failed: port is already allocated.
+    ```
+  </TabItem>
+</Tabs>
+
+失敗的容器留在 `Created` 狀態，它的名稱仍被占用。修正 port 之前，先刪除它:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman ps -a --format '{{.Names}} {{.Status}}' --filter name=p2
+    podman rm p2
+    ```
+
+    ```text
+    p2 Created
+    p2
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker ps -a --format '{{.Names}} {{.Status}}' --filter name=p2
+    sudo docker rm p2
+    ```
+
+    ```text
+    p2 Created
+    p2
+    ```
+  </TabItem>
+</Tabs>
+
+## 讀取容器的狀態
+
+`inspect` 輸出容器完整的設定與狀態，`--format` 以 Go template 取出需要的欄位。`top` 列出容器中的行程，`events` 列出引擎對容器做過的事:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman inspect --format '{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' web
+    podman top web user pid args
+    podman events --stream=false --since 5m --filter container=web --format '{{.Status}}'
+    ```
+
+    ```text
+    running exit=0 restarts=0
+    USER        PID         COMMAND
+    root        1           sleep 600
+    create
+    init
+    start
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' web
+    sudo docker top web -o user,pid,args
+    sudo docker events --since 5m --until "$(date +%s)" --filter container=web --format '{{.Action}}'
+    ```
+
+    ```text
+    running exit=0 restarts=0
+    USER                PID                 COMMAND
+    root                …                   sleep 600
+    create
+    start
+    ```
+  </TabItem>
+</Tabs>
+
+`podman top` 列出容器 PID namespace 中的 PID，`docker top` 列出主機上的 PID。`docker events` 沒有 `--since` 時只列出新的事件，`--until` 讓它讀到指定的時間就結束 ([docker events](https://docs.docker.com/reference/cli/docker/system/events/))。`logs` 讀取容器的輸出，見 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。
+
+## 進入沒有 shell 的容器
+
+`exec` 在容器中執行一個新的程式，所以只能執行映像檔中有的程式。下面的映像檔只有 musl 與 busybox，以 `nc` 監聽 8080 port，沒有 `sh`。建立專案目錄:
+
+```sh
+mkdir -p ~/nosh
+cd ~/nosh
+```
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/alpine:3.25 AS base
+
+FROM scratch
+COPY --from=base /lib/ld-musl-x86_64.so.1 /lib/
+COPY --from=base /bin/busybox /busybox
+ENTRYPOINT ["/busybox", "nc", "-lk", "-p", "8080", "-e", "/busybox", "echo", "hi"]
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -q -t nosh .
+    podman run -d --name nosh nosh
+    ```
+
+    {/* lab: exit=127 */}
+
+    ```sh
+    podman exec nosh sh
+    ```
+
+    ```text
+    Error: crun: executable file `sh` not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f Containerfile -t nosh .
+    sudo docker run -d --name nosh nosh
+    ```
+
+    {/* lab: exit=126 */}
+
+    ```sh
+    sudo docker exec nosh sh
+    ```
+
+    ```text
+    OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH: unknown
+    ```
+  </TabItem>
+</Tabs>
+
+找不到 `sh` 時，`docker exec` 的結束碼是 126，`podman exec` 是 127。
+
+`nsenter` 從主機進入容器的 namespace，再執行主機上的程式，所以不需要映像檔中有任何工具。以主機的 `ss` 檢查容器的網路 namespace 中是否有程式在監聽:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    PID=$(podman inspect --format '{{.State.Pid}}' nosh)
+    podman unshare nsenter -t "$PID" -n ss -ltn
+    ```
+
+    ```text
+    State  Recv-Q Send-Q Local Address:Port Peer Address:Port
+    LISTEN 0      1                  *:8080            *:*
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    PID=$(sudo docker inspect --format '{{.State.Pid}}' nosh)
+    sudo nsenter -t "$PID" -n ss -ltn
+    ```
+
+    ```text
+    State  Recv-Q Send-Q Local Address:Port Peer Address:Port
+    LISTEN 0      1                  *:8080            *:*
+    ```
+  </TabItem>
+</Tabs>
+
+`-t` 指定目標行程，`-n` 只進入它的網路 namespace，檔案系統仍是主機的，所以 `ss` 來自主機。rootless 容器的網路 namespace 屬於 Podman 的 user namespace，一般使用者直接進入會失敗:
+
+{/* lab: exit=1 */}
+
+```sh
+nsenter -t "$(podman inspect --format '{{.State.Pid}}' nosh)" -n ss -ltn
+```
+
+```text
+nsenter: reassociate to namespaces failed: Operation not permitted
+```
+
+`podman unshare` 先進入 Podman 的 user namespace，在其中使用者擁有進入容器 namespace 所需的權限。容器的根檔案系統可以從主機的 `/proc/<PID>/root` 讀取:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman unshare ls "/proc/$(podman inspect --format '{{.State.Pid}}' nosh)/root/"
+    ```
+
+    ```text
+    busybox
+    dev
+    etc
+    lib
+    proc
+    run
+    sys
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo ls "/proc/$(sudo docker inspect --format '{{.State.Pid}}' nosh)/root/"
+    ```
+
+    ```text
+    busybox
+    dev
+    etc
+    lib
+    proc
+    sys
+    ```
+  </TabItem>
+</Tabs>
+
+## 清理
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman rm -f -t 0 quick web p1 nosh
+    podman rmi nosh
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker rm -f quick web p1 nosh
+    sudo docker rmi nosh
+    ```
+  </TabItem>
+</Tabs>
+
+```sh
+cd ~
+rm -rf ~/nosh
+```
