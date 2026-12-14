@@ -1,0 +1,90 @@
+---
+title: 網路
+description: QEMU 的網卡由前端與後端組成。本頁比較 user-mode，passt，stream，dgram，tap 與 bridge 這些後端，說明哪些需要 root，guest 能連到哪裡，以及在本手冊主機上量到的效能。
+sidebar:
+  order: 4
+---
+
+QEMU 模擬 guest 的網卡，並把它接到主機上的一個網路後端 ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html))。前端是 guest 看到的裝置，例如 `virtio-net-pci`。後端決定封包在主機上去哪裡。
+
+## 前端與後端
+
+| 寫法 | 作用 |
+| --- | --- |
+| `-nic user,model=virtio-net-pci,...` | 一個旗標同時建立前端與後端 |
+| `-netdev dgram,id=lan,...` 加 `-device virtio-net-pci,netdev=lan` | 分別建立後端與前端，以 `id` 連接 |
+
+`-nic` 較短，但不接受 `local.port` 這類有層次的選項。在本手冊的主機上以 `-nic dgram,...,local.port=20001` 開機，QEMU 印出 `Invalid parameter 'local.port'`。沒有任何網路旗標時，QEMU 建立一張接到 user-mode 後端的網卡。`-nic none` 取消這張網卡 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。
+
+## 後端
+
+| 後端 | 需要 root | guest 連得到 | 適合 |
+| --- | --- | --- | --- |
+| `user` | 否 | 主機與外部網路，經過 NAT。主機只能經由 `hostfwd` 連進 guest | 一台 VM 對外連線與 SSH。沒有網路旗標時的預設 |
+| `passt` | 否 | 同 `user`，但 guest 拿到主機的位址 | `user` 的替代品 |
+| `stream` | 否 | 另一個 QEMU，經由 TCP 或 UNIX stream socket | 兩台 VM 互連，一端等待連線 |
+| `socket` | 否 | 另一個 QEMU 經由 TCP，或 UDP multicast 位址上的多個 QEMU | 與 `stream` 和 `dgram` 相同 |
+| `dgram` | 否 | 另一個 QEMU，經由 UDP 或 UNIX datagram socket。或 multicast 位址上的多個 QEMU | 兩台以上的 VM 互連 |
+| `tap` | 建立 tap 介面需要權限 | 主機上的一張網路介面 | 讓 VM 成為主機網路的一部分 |
+| `bridge` | 經由需要 root 權限的 `qemu-bridge-helper` | 主機上的一個 bridge | 讓 VM 與實體網路或其他 VM 在同一個 Ethernet 網段 |
+
+([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))
+
+## user-mode 網路
+
+user-mode 網路是 QEMU 在使用者空間實作的網路堆疊，不需要 root。guest 看到的網路如下 ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack)):
+
+| 位址 | 角色 |
+| --- | --- |
+| `10.0.2.15` | guest，由內建的 DHCP 伺服器分配 |
+| `10.0.2.2` | 閘道，代表主機 |
+| `10.0.2.3` | DNS 伺服器 |
+
+每台 VM 都有自己的一份這個網路，所以兩台 VM 的位址都是 `10.0.2.15`，彼此連不到。guest 就像在一個擋下所有連入連線的防火牆後面，主機只能經由 `hostfwd` 轉送的 port 連進來。ICMP 一般不能通過，但 ping `10.0.2.2` 會有回應。
+
+guest 連到 `10.0.2.2` 時，連線送到主機的 loopback。在本手冊的主機上，一個只綁在主機 `127.0.0.1:22850` 的 HTTP 伺服器，guest 以 `curl http://10.0.2.2:22850/` 就能讀到它的內容。所以主機上只對 `127.0.0.1` 開放的服務，guest 也連得到。`restrict=on` 讓 guest 連不到主機與外部網路，`hostfwd` 的轉送不受影響 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。加上 `restrict=on` 後，同一個 `curl` 失敗，guest 也無法解析名稱，主機仍能經由 `hostfwd` 以 SSH 登入。
+
+## passt
+
+passt 是取代 user-mode 網路的獨立程式，不需要任何權限。它完整支援 IPv6，並以獨立的 daemon 執行，不在 QEMU 的行程中，QEMU 的文件因此說它較安全 ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-passt-as-the-user-mode-network-stack))。QEMU 11.1 的 `-nic passt` 自己啟動 passt，例如 `-nic passt,model=virtio-net-pci,tcp-ports=127.0.0.1/2222:22`。`tcp-ports` 與 `hostfwd` 一樣把主機 `127.0.0.1` 的 port 2222 轉到 guest 的 port 22。在本手冊的主機上，QEMU 啟動的 passt 是一個獨立的行程，QEMU 結束後它也結束。guest 拿到的位址與主機的位址相同。
+
+## 連接兩個 QEMU
+
+| 後端 | 連線 | 開機順序 |
+| --- | --- | --- |
+| `stream` | TCP 或 UNIX stream socket。一端 `server=on` 等待，另一端連線 | 連線的一端先開機時，沒有 `reconnect-ms` 就不會再連線。加上 `reconnect-ms` 後，連不上或斷線時重試 |
+| `dgram` | UDP 或 UNIX datagram socket。`local` 與 `remote` 各指定一個位址 | 沒有關係。對方沒有執行時，封包直接遺失 |
+| `socket` | `listen` 與 `connect` 之間的 TCP 連線，或 `mcast` 的 UDP multicast | `connect` 的一端先開機就不會再連線，沒有重試的選項。`mcast` 沒有關係 |
+
+([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))
+
+這些後端本身只轉送 Ethernet 封包，不提供 DHCP。在本手冊的主機上，接在 `dgram` 上的網卡設定 `dhcp4: true` 後，開機 30 秒仍沒有 IPv4 位址。所以 guest 的位址要自己設定。[不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) 以 cloud-init 的 `network-config` 設定固定位址。
+
+## tap 與 bridge
+
+tap 是主機 kernel 中的一個虛擬網路介面，QEMU 從它收送 guest 的封包。建立 tap 需要權限，一般帳號以 `-netdev tap` 開機時，QEMU 印出:
+
+```text
+qemu-system-x86_64: -netdev tap,id=t0: could not configure /dev/net/tun: Operation not permitted
+```
+
+`-netdev bridge` 讓 QEMU 執行 `qemu-bridge-helper`，由它設定 tap 並接到 bridge ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。本手冊的主機上，這個程式是 setuid root。它只接受 `/etc/qemu/bridge.conf` 允許的 bridge，否則印出 `access denied by acl file` ([qemu-bridge-helper.c](https://gitlab.com/qemu-project/qemu/-/blob/master/qemu-bridge-helper.c))。本手冊主機上的 `bridge.conf` 是 `allow virbr0`。`virbr0` 是 libvirt 安裝並啟動後建立的預設虛擬交換器 ([Virtual Networking](https://wiki.libvirt.org/VirtualNetworking.html))。bridge 本身仍要由 root 或 libvirt 建立。
+
+## 效能
+
+在本手冊的主機上，兩台 VM 以 `iperf3` 量測 5 秒的 TCP 吞吐量，並以 `ping` 量測延遲:
+
+| 路徑 | 吞吐量 | TCP 重傳 | ping 平均延遲 |
+| --- | --- | --- | --- |
+| VM a 到 VM b，`dgram` | 2093 Mbit/s | 5895 次 | 0.215 ms |
+| VM b 到 VM a，`dgram` | 2180 Mbit/s | 6167 次 | |
+| VM a 經由主機到 VM b，兩段 user-mode 網路 | 2090 Mbit/s | 0 次 | |
+| VM a 到 `10.0.2.2`，user-mode | | | 0.094 ms |
+
+兩種路徑的吞吐量相近，所以選 `dgram` 的理由是 VM 之間直接以 Ethernet 互連，不是速度。
+
+## 怎麼選
+
+- 只需要對外連線與 SSH: `user`，或已經安裝 passt 時用 `passt`。guest 會執行不信任的程式時，加上 `restrict=on`，或確認主機的 loopback 上沒有不該讓 guest 連到的服務。
+- 同一台主機上的幾台 VM 互連，不想用 root: 每台 VM 保留一張 `user` 網卡，再加上 `dgram` 或 `stream` 的網卡。
+- VM 要出現在實體網路上，或需要 DHCP，NAT 與防火牆都由主機管理: bridge，通常交給 libvirt 設定。

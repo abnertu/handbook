@@ -1,0 +1,218 @@
+---
+title: "練習 3: 兩台 VM 的網路"
+description: 開兩台以 dgram 網路互連的 VM。一台以 cloud-init 安裝 nginx 提供 HTTP，另一台以名稱 web 連到它，最後從 nginx 的紀錄確認連線來自哪個位址。
+sidebar:
+  label: "3. 兩台 VM 的網路"
+  order: 3
+lab:
+  env: host
+  versions: [qemu]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+:::
+
+每台 VM 的 user-mode 網路各自獨立，兩台 VM 的位址都是 `10.0.2.15`，彼此連不到 ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack))。這個練習開兩台 VM: `web` 提供 HTTP，`app` 以名稱 `web` 連到它。兩台 VM 之間是 [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) 的 `dgram` 網路，設定全部放在 seed 中，開機後不必登入修改。
+
+## 目標
+
+完成後你能:
+
+- 為兩台 VM 寫各自的 user-data 與 network-config。
+- 以 `/etc/hosts` 讓一台 VM 用名稱找到另一台。
+- 從 `web` 的 nginx 紀錄確認連線經過哪個網路。
+
+## 先決條件
+
+- 完成 [練習 2](/handbook/zh-tw/virtualization/qemu-kvm/labs/02-overlay-and-reset/)。
+- 讀過 [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) 與 [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/)。
+- 約 2 GiB 可用記憶體。兩台 VM 各以 `-m 1G` 開機。一台 `-m 1G` 的 VM 開機並安裝一個套件後，QEMU 行程約占 766 MiB ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#vm-與容器的隔離邊界))。`web` 安裝套件時需要連上 Debian 的套件庫。
+
+## 步驟
+
+<Steps>
+  1. 下載並核對映像檔:
+
+     {/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+     ```sh
+     mkdir -p ~/vm/images && cd ~/vm/images
+     [ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+     curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+     sha512sum --ignore-missing -c SHA512SUMS
+     ```
+
+     ```text
+     debian-13-genericcloud-amd64.qcow2: OK
+     ```
+
+     Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+  2. 為兩台 VM 建立 overlay，金鑰與 `meta-data`:
+
+     ```sh
+     mkdir -p ~/vm/lab3/seed-web ~/vm/lab3/seed-app && cd ~/vm/lab3
+     ssh-keygen -q -t ed25519 -N '' -C lab3 -f vm_key
+     for v in web app; do
+       qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 $v.qcow2 10G
+       printf 'instance-id: %s-1\nlocal-hostname: %s\n' $v $v >seed-$v/meta-data
+     done
+     ```
+
+  3. 寫 `web` 的 user-data。它安裝 nginx，並寫入一個首頁:
+
+     {/* lab: file=web.yaml */}
+
+     ```yaml title="web.yaml"
+     #cloud-config
+     ssh_authorized_keys:
+       - PUBKEY
+     packages:
+       - nginx
+     write_files:
+       - path: /var/www/html/index.html
+         content: |
+           hello from web
+     ```
+
+  4. 寫 `app` 的 user-data。它在 `/etc/hosts` 加上 `web` 的位址:
+
+     {/* lab: file=app.yaml */}
+
+     ```yaml title="app.yaml"
+     #cloud-config
+     ssh_authorized_keys:
+       - PUBKEY
+     write_files:
+       - path: /etc/hosts
+         append: true
+         content: |
+           192.168.100.10 web
+     ```
+
+     `append: true` 把內容加在檔案的最後，不取代原本的內容 ([Write Files](https://docs.cloud-init.io/en/latest/reference/modules.html#write-files))。
+
+  5. 把兩份 user-data 中的 `PUBKEY` 換成公鑰，放進各自的 seed:
+
+     ```sh
+     for v in web app; do
+       sed "s|PUBKEY|$(cat vm_key.pub)|" $v.yaml >seed-$v/user-data
+     done
+     ```
+
+  6. 寫 `web` 的 network-config，再以它產生 `app` 的:
+
+     {/* lab: file=seed-web/network-config */}
+
+     ```yaml title="seed-web/network-config"
+     network:
+       version: 2
+       ethernets:
+         wan:
+           match:
+             macaddress: "52:54:00:12:34:56"
+           dhcp4: true
+         lan:
+           match:
+             macaddress: "52:54:00:00:00:0a"
+           addresses:
+             - 192.168.100.10/24
+     ```
+
+     ```sh
+     sed 's/00:0a/00:0b/; s/100\.10\//100.20\//' seed-web/network-config >seed-app/network-config
+     grep 192 seed-app/network-config
+     ```
+
+     ```text
+     - 192.168.100.20/24
+     ```
+
+  7. 建立兩個 seed:
+
+     {/* lab: hook=guest-apt-cache dir=vm/lab3/seed-web */}
+
+     {/* lab: hook=guest-apt-cache dir=vm/lab3/seed-app */}
+
+     ```sh
+     for v in web app; do
+       xorriso -as mkisofs -quiet -o seed-$v.iso -V cidata -J -r seed-$v
+     done
+     ```
+
+  8. 開機。`web` 的 SSH 在主機的 port 2222，`app` 在 2223:
+
+     ```sh
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=web.qcow2,format=qcow2 \
+       -drive if=virtio,file=seed-web.iso,format=raw,readonly=on \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+       -netdev dgram,id=lan,local.type=inet,local.host=127.0.0.1,local.port=20001,remote.type=inet,remote.host=127.0.0.1,remote.port=20002 \
+       -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0a \
+       -display none -serial file:web.log -daemonize -pidfile web.pid
+     qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+       -drive if=virtio,file=app.qcow2,format=qcow2 \
+       -drive if=virtio,file=seed-app.iso,format=raw,readonly=on \
+       -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2223-:22 \
+       -netdev dgram,id=lan,local.type=inet,local.host=127.0.0.1,local.port=20002,remote.type=inet,remote.host=127.0.0.1,remote.port=20001 \
+       -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0b \
+       -display none -serial file:app.log -daemonize -pidfile app.pid
+     for port in 2222 2223; do
+       timeout 120 sh -c "until ssh -n -i vm_key -p $port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done"
+     done
+     ```
+
+  9. 等 `web` 裝好 nginx:
+
+     ```sh
+     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'cloud-init status --wait >/dev/null; systemctl is-active nginx'
+     ```
+
+     ```text
+     active
+     ```
+
+  10. 從 `app` 以名稱連到 `web`:
+
+      ```sh
+      ssh -i vm_key -p 2223 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'getent hosts web; curl -s http://web/'
+      ```
+
+      ```text
+      192.168.100.10 web
+      hello from web
+      ```
+
+      `getent hosts` 以系統的名稱解析查詢 `web`，得到 cloud-init 加進 `/etc/hosts` 的位址。
+</Steps>
+
+## 確認結果
+
+nginx 的存取紀錄中，請求來自 `app` 在 `dgram` 網路上的位址，而不是 user-mode 網路的 `10.0.2.15` ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack)):
+
+```sh
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo tail -n 1 /var/log/nginx/access.log | cut -d " " -f 1'
+```
+
+```text
+192.168.100.20
+```
+
+## 清理
+
+```sh
+for port in 2222 2223; do
+  ssh -i vm_key -p $port -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+done
+timeout 60 sh -c 'while [ -e web.pid ] || [ -e app.pid ]; do sleep 1; done'
+rm -rf ~/vm/lab3
+```
+
+## 延伸挑戰
+
+- 拿掉 `app.yaml` 中的 `/etc/hosts` 項目，重建 `app` 後以 `resolvectl query web` 查詢，看 systemd-resolved 的 LLMNR 能不能在 `dgram` 網路上找到 `web`。
+- 把 `dgram` 換成 `-netdev stream`，`web` 以 `server=on` 等待連線，`app` 加上 `reconnect-ms`。比較兩台 VM 的開機順序對連線的影響。
+- 在 `web` 開機並裝好 nginx 後，以 `restrict=on` 的 user-mode 網卡重新開機，確認 `app` 仍能連到它，而 `web` 不能再連到主機的服務。`restrict=on` 也擋住套件庫，所以第一次開機不能加上它。

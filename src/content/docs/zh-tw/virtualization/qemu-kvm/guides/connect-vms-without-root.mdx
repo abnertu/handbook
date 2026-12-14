@@ -1,0 +1,202 @@
+---
+title: 不用 root 連接兩台 VM
+description: 每台 VM 加上第二張網卡，以 QEMU 的 dgram 網路後端在主機的 127.0.0.1 上互相傳送封包。不建立 bridge 或 tap，以 cloud-init 的 network-config 設定固定位址。
+sidebar:
+  order: 4
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+:::
+
+每台 VM 的 user-mode 網路是各自獨立的: 兩台 VM 的位址都是 `10.0.2.15`，彼此看不到。要讓它們互連，常見的做法是在主機上建立 bridge，但那需要 root。本頁改用 QEMU 的 `dgram` 網路後端: 每台 VM 的第二張網卡把 Ethernet 封包放進主機 `127.0.0.1` 上的 UDP 封包，送給另一台 VM 的 QEMU。代價是一條連線只連接兩台 VM，第二個網路沒有 DHCP，每台 VM 要在 `network-config` 寫上固定位址。原因與其他後端的比較見 [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/)。
+
+```text
+VM a: enp0s2 (user-mode，SSH 與對外連線)   enp0s3 192.168.100.1 ─┐
+                                                             UDP 127.0.0.1:20001 ⇄ 127.0.0.1:20002
+VM b: enp0s2 (user-mode，SSH 與對外連線)   enp0s3 192.168.100.2 ─┘
+```
+
+## 先決條件
+
+- 完成 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)。
+- 約 2 GiB 可用記憶體。兩台 VM 各以 `-m 1G` 開機。一台 `-m 1G` 的 VM 開機並安裝一個套件後，QEMU 行程約占 766 MiB ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#vm-與容器的隔離邊界))。
+
+## 準備磁碟與 seed
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+mkdir -p ~/vm/pair/seed-a ~/vm/pair/seed-b && cd ~/vm/pair
+ssh-keygen -q -t ed25519 -N '' -C pair -f vm_key
+for v in a b; do
+  qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 $v.qcow2 10G
+  printf 'instance-id: %s-1\nlocal-hostname: %s\n' $v $v >seed-$v/meta-data
+  printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed-$v/user-data
+done
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。
+
+兩台 VM 共用一把金鑰，各有自己的 overlay 與 seed。seed 除了 `meta-data` 與 `user-data`，還可以有 `network-config` ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html#network-config-optional))。把 VM `a` 的網路設定存成 `seed-a/network-config`:
+
+{/* lab: file=seed-a/network-config */}
+
+```yaml title="seed-a/network-config"
+network:
+  version: 2
+  ethernets:
+    wan:
+      match:
+        macaddress: "52:54:00:12:34:56"
+      dhcp4: true
+    lan:
+      match:
+        macaddress: "52:54:00:00:00:0a"
+      addresses:
+        - 192.168.100.1/24
+```
+
+這是 cloud-init 的第 2 版網路設定格式 ([Networking config Version 2](https://docs.cloud-init.io/en/latest/reference/network-config-format-v2.html))。`wan` 與 `lan` 只是設定的名稱，`match` 以 MAC 位址選出網卡。第一張網卡沒有指定 MAC 時，QEMU 給它 `52:54:00:12:34:56`。有了 `network-config`，cloud-init 就照它設定網路，所以第一張網卡也要寫上 `dhcp4: true`。VM `b` 的設定只差 MAC 與位址:
+
+```sh
+sed 's/00:0a/00:0b/; s/100\.1\//100.2\//' seed-a/network-config >seed-b/network-config
+grep -E 'macaddress|192' seed-b/network-config
+```
+
+```text
+macaddress: "52:54:00:12:34:56"
+macaddress: "52:54:00:00:00:0b"
+- 192.168.100.2/24
+```
+
+{/* lab: hook=guest-apt-cache dir=vm/pair/seed-a */}
+
+{/* lab: hook=guest-apt-cache dir=vm/pair/seed-b */}
+
+```sh
+xorriso -as mkisofs -quiet -o seed-a.iso -V cidata -J -r seed-a
+xorriso -as mkisofs -quiet -o seed-b.iso -V cidata -J -r seed-b
+```
+
+## 開機
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=a.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed-a.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -netdev dgram,id=lan,local.type=inet,local.host=127.0.0.1,local.port=20001,remote.type=inet,remote.host=127.0.0.1,remote.port=20002 \
+  -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0a \
+  -display none -serial file:a.log -daemonize -pidfile a.pid
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=b.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed-b.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2223-:22 \
+  -netdev dgram,id=lan,local.type=inet,local.host=127.0.0.1,local.port=20002,remote.type=inet,remote.host=127.0.0.1,remote.port=20001 \
+  -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0b \
+  -display none -serial file:b.log -daemonize -pidfile b.pid
+```
+
+| 旗標 | 作用 |
+| --- | --- |
+| `-netdev dgram,id=lan,...` | 主機端的後端。`local` 是這個 QEMU 收送封包的 UDP 位址，`remote` 是對方 QEMU 的位址 |
+| `-device virtio-net-pci,netdev=lan,mac=...` | guest 看到的網卡，接到 `id=lan` 的後端 |
+
+`-nic` 不接受 `local.port` 這類有層次的選項，所以第二張網卡要分成 `-netdev` 與 `-device` 兩個旗標 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。兩台 VM 的 SSH 轉送到不同的主機 port。
+
+等兩台 VM 都可以登入:
+
+```sh
+for port in 2222 2223; do
+  timeout 120 sh -c "until ssh -n -i vm_key -p $port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done"
+done
+```
+
+## 確認連線
+
+```sh
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'ip -br -4 address show enp0s3; ping -c 3 192.168.100.2'
+```
+
+```text
+enp0s3 UP 192.168.100.1/24
+3 packets transmitted, 3 received, 0% packet loss, …
+```
+
+`…` 省略每次執行都不同的耗時。
+
+`enp0s3` 是第二張網卡，位址來自 `network-config`。在主機上，兩個 QEMU 各開了一個 UDP socket:
+
+```sh
+ss -lun '( sport = :20001 or sport = :20002 )'
+```
+
+```text
+UNCONN 0 0 127.0.0.1:20001 0.0.0.0:*
+UNCONN 0 0 127.0.0.1:20002 0.0.0.0:*
+```
+
+兩個 socket 只綁在 `127.0.0.1`，其他主機送不進來。但同一台主機上的任何行程都能送封包到這兩個 port，也就是能把 Ethernet 封包送進這個網路。
+
+## 一台 VM 停止時
+
+UDP 沒有連線。對方的 QEMU 沒有執行時，封包直接被丟掉，guest 看到的是封包遺失，不是錯誤。把 `b` 關機，再從 `a` ping 它:
+
+```sh
+ssh -i vm_key -p 2223 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+timeout 60 sh -c 'while [ -e b.pid ]; do sleep 1; done'
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'ping -c 2 -W 1 192.168.100.2'
+```
+
+```text
+2 packets transmitted, 0 received, 100% packet loss, …
+```
+
+所以兩台 VM 不必依照順序開機，`b` 再開機後就能連上:
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
+  -drive if=virtio,file=b.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed-b.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2223-:22 \
+  -netdev dgram,id=lan,local.type=inet,local.host=127.0.0.1,local.port=20002,remote.type=inet,remote.host=127.0.0.1,remote.port=20001 \
+  -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0b \
+  -display none -serial file:b.log -daemonize -pidfile b.pid
+timeout 120 sh -c 'until ssh -n -i vm_key -p 2223 -o UserKnownHostsFile=known_hosts -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'ping -c 2 192.168.100.2'
+```
+
+```text
+2 packets transmitted, 2 received, 0% packet loss, …
+```
+
+## 三台以上的 VM
+
+`dgram` 的 `local` 與 `remote` 只連接兩個端點。三台以上的 VM 可以把 `remote` 設成同一個 multicast 位址，形成一條共用的匯流排 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))。本手冊沒有實測這個做法。需要正式的交換器，DHCP 或與實體網路相連時，改用 bridge，見 [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/)。
+
+## 關機與清理
+
+```sh
+for port in 2222 2223; do
+  ssh -i vm_key -p $port -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+done
+timeout 60 sh -c 'while [ -e a.pid ] || [ -e b.pid ]; do sleep 1; done'
+rm -rf ~/vm/pair
+```
