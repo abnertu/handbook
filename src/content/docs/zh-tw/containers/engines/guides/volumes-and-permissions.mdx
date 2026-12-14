@@ -1,0 +1,327 @@
+---
+title: volume 與權限
+description: 以具名 volume，bind mount 與 tmpfs 保存或暫存容器的資料。重現非 root 容器寫入 bind mount 時的 Permission denied，並以 volume，keep-id，:U 或指定 UID 解決。
+sidebar:
+  order: 4
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+:::
+
+容器的寫入層隨容器刪除，要保留的資料要放在掛載點。掛載點有三種:
+
+| 種類 | 資料在哪裡 | 適合 |
+| --- | --- | --- |
+| 具名 volume | 引擎管理的目錄 | 資料庫，上傳檔案這類要保留的資料 |
+| bind mount | 主機上你指定的目錄 | 開發時的原始碼，主機要讀寫的設定檔 |
+| tmpfs | 記憶體 | 暫存檔，不能寫進磁碟的資料 |
+
+以非 root 使用者執行的容器寫入 bind mount 時，常遇到的錯誤是 `Permission denied`。每一種解法改變檔案的擁有者或容器行程的 UID，各有代價: 具名 volume 不方便主機上的程式讀寫，`:U` 留下你的使用者無法刪除的檔案。
+
+## 先決條件
+
+- 一台裝有 Podman 與 Docker 的 Linux 主機。多數步驟以分頁並列兩個引擎，兩個分頁的區塊都要依序執行，因為保留 bind mount 的一節依序使用兩個引擎建置的映像檔。Docker 的指令以 `sudo` 執行。
+- 讀過 [rootless 容器](/handbook/zh-tw/containers/engines/concepts/rootless/)。rootless Podman 的 UID 對應是本頁錯誤的原因之一。
+
+## 範例映像檔
+
+範例映像檔以 UID 101 執行，每次啟動在 `/data/log` 加一行，再印出行數。建立專案目錄與 Containerfile:
+
+```sh
+mkdir -p ~/writer
+cd ~/writer
+```
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/alpine:3.25
+RUN mkdir /data && chown 101:101 /data
+USER 101:101
+CMD ["sh", "-c", "date +%s >>/data/log && wc -l </data/log"]
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -q -t writer .
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f Containerfile -t writer .
+    ```
+  </TabItem>
+</Tabs>
+
+## bind mount 的權限錯誤
+
+建立一個目錄，掛載到容器的 `/data`:
+
+```sh
+mkdir -p ~/writer/data
+```
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    {/* lab: exit=1 */}
+
+    ```sh
+    podman run --rm -v "$HOME/writer/data:/data" writer
+    ```
+
+    ```text
+    sh: line 0: can't create /data/log: Permission denied
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    {/* lab: exit=1 */}
+
+    ```sh
+    sudo docker run --rm -v "$HOME/writer/data:/data" writer
+    ```
+
+    ```text
+    sh: line 0: can't create /data/log: Permission denied
+    ```
+  </TabItem>
+</Tabs>
+
+目錄屬於你的使用者，權限是 `755`，只有擁有者能寫入。容器以 UID 101 執行，不是擁有者。兩個引擎的原因不同:
+
+- Docker: 容器的 UID 就是主機的 UID。目錄屬於主機的 UID 1000，容器是 UID 101。
+- rootless Podman: 主機的 UID 1000 在容器中是 root，所以目錄在容器中屬於 root。容器的 UID 101 在主機上是 100100。
+
+bind mount 不改變目錄的擁有者，也不改變權限。
+
+## 改用具名 volume
+
+具名 volume 是空的時候，引擎在掛載時把映像檔中同一個路徑的內容複製進去，包括擁有者 ([Volumes](https://docs.docker.com/engine/storage/volumes/#mounting-a-volume-over-existing-data))。映像檔的 `/data` 屬於 101，所以 volume 也屬於 101:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run --rm -v wdata:/data writer
+    podman run --rm -v wdata:/data writer
+    ```
+
+    ```text
+    1
+    2
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run --rm -v wdata:/data writer
+    sudo docker run --rm -v wdata:/data writer
+    ```
+
+    ```text
+    1
+    2
+    ```
+  </TabItem>
+</Tabs>
+
+`-v` 的來源不是路徑時，引擎把它當作 volume 的名稱，不存在就建立。第二個容器讀到第一個容器寫的行，資料在容器刪除後仍在。volume 的位置由引擎決定:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman volume inspect --format '{{.Mountpoint}}' wdata
+    ```
+
+    ```text
+    /home/lab/.local/share/containers/storage/volumes/wdata/_data
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker volume inspect --format '{{.Mountpoint}}' wdata
+    ```
+
+    ```text
+    /var/lib/docker/volumes/wdata/_data
+    ```
+  </TabItem>
+</Tabs>
+
+資料要給主機上的其他程式讀寫時，才需要 bind mount。
+
+## 保留 bind mount
+
+rootless Podman 可以改變 user namespace 的對應。`--userns keep-id:uid=101,gid=101` 把你的 UID 對應到容器中的 101 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))，容器寫入的檔案在主機上屬於你:
+
+```sh
+podman run --rm --userns keep-id:uid=101,gid=101 -v "$HOME/writer/data:/data" writer
+ls -ln ~/writer/data
+```
+
+```text
+1
+total 4
+-rw-r--r-- 1 1000 1000 11 … log
+```
+
+`ls` 的輸出依序是權限，連結數，擁有者的 UID 與 GID，大小，時間與名稱。Docker 沒有對應可以改，改以 `--user` 讓容器以你的 UID 執行:
+
+```sh
+sudo docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/writer/data:/data" writer
+```
+
+```text
+2
+```
+
+輸出是 `2`，因為上一步的 Podman 容器已經寫入第一行。以 `--user` 執行時，容器中沒有這個 UID 的使用者名稱，`id` 只印出數字:
+
+```sh
+sudo docker run --rm --user "$(id -u):$(id -g)" writer id
+```
+
+```text
+uid=1000 gid=1000 groups=1000
+```
+
+需要寫入家目錄或依名稱檢查使用者的程式，可能因此失敗。
+
+Podman 的 `:U` 選項把掛載的目錄改給容器的使用者 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。改變的是主機上的擁有者:
+
+```sh
+mkdir -p ~/writer/u
+podman run --rm -v "$HOME/writer/u:/data:U" writer
+ls -ldn ~/writer/u
+```
+
+```text
+1
+drwxr-xr-x 2 100100 100100 … /home/lab/writer/u
+```
+
+目錄現在屬於 100100，你的使用者無法刪除其中的檔案:
+
+{/* lab: exit=1 */}
+
+```sh
+rm -rf ~/writer/u
+```
+
+```text
+rm: cannot remove '/home/lab/writer/u/log': Permission denied
+```
+
+要在 Podman 的 user namespace 中刪除:
+
+```sh
+podman unshare rm -rf ~/writer/u
+```
+
+| 解法 | 主機上的擁有者 | 限制 |
+| --- | --- | --- |
+| 具名 volume | 映像檔中的擁有者 | 主機上的程式不方便讀寫 |
+| `--userns keep-id:uid=…` | 你的使用者 | 只有 rootless Podman |
+| `--user "$(id -u):$(id -g)"` | 你的使用者 | 容器中沒有對應的使用者名稱 |
+| `:U` | 容器使用者的 subordinate UID | 你的使用者無法直接刪除 |
+
+在啟用 SELinux 的主機上，bind mount 還要加 `:z` 或 `:Z`，讓容器有權限讀取 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。本頁的 Debian 主機沒有啟用 SELinux，所以不需要:
+
+```sh
+podman info --format '{{.Host.Security.SELinuxEnabled}}'
+```
+
+```text
+false
+```
+
+## tmpfs
+
+tmpfs 掛載的內容只在記憶體中，容器停止就消失 ([tmpfs mounts](https://docs.docker.com/engine/storage/tmpfs/))。`size` 限制它能用的記憶體:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run --rm --tmpfs /scratch:size=16m docker.io/library/alpine:3.25 df -h /scratch
+    ```
+
+    ```text
+    Filesystem                Size      Used Available Use% Mounted on
+    tmpfs                    16.0M         0     16.0M   0% /scratch
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker run --rm --tmpfs /scratch:size=16m docker.io/library/alpine:3.25 df -h /scratch
+    ```
+
+    ```text
+    Filesystem                Size      Used Available Use% Mounted on
+    tmpfs                    16.0M         0     16.0M   0% /scratch
+    ```
+  </TabItem>
+</Tabs>
+
+`--read-only` 讓容器的根檔案系統唯讀，程式只能寫入掛載點。Podman 預設在 `/tmp`，`/var/tmp` 與 `/run` 掛上 tmpfs (`--read-only-tmpfs`)，Docker 不會:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman run --rm --read-only docker.io/library/alpine:3.25 sh -c 'touch /etc/x; touch /tmp/x && echo tmp ok'
+    ```
+
+    ```text
+    touch: /etc/x: Read-only file system
+    tmp ok
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    {/* lab: exit=1 */}
+
+    ```sh
+    sudo docker run --rm --read-only docker.io/library/alpine:3.25 sh -c 'touch /etc/x; touch /tmp/x && echo tmp ok'
+    ```
+
+    ```text
+    touch: /etc/x: Read-only file system
+    touch: /tmp/x: Read-only file system
+    ```
+  </TabItem>
+</Tabs>
+
+Docker 要自己加 `--tmpfs /tmp`。
+
+## 清理
+
+volume 在容器刪除後仍存在，要另外刪除。仍被容器使用的 volume 無法刪除。
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman volume rm wdata
+    podman rmi writer
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker volume rm wdata
+    sudo docker rmi writer
+    ```
+  </TabItem>
+</Tabs>
+
+```sh
+cd ~
+rm -rf ~/writer
+```

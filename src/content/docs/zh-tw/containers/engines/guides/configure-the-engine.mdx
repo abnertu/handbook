@@ -1,0 +1,255 @@
+---
+title: 設定引擎
+description: 以私有 CA 簽發的 registry mirror 為例，設定 Docker 的 daemon.json 與 Podman 的 registries.conf，certs.d 和 containers.conf，再為 rootless Podman 啟用 API socket 與 linger。
+sidebar:
+  order: 5
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15，取代 1 個讀者自訂值
+:::
+
+Docker 的設定集中在 `/etc/docker/daemon.json`，由 dockerd 在啟動時讀取。Podman 沒有 daemon，每個 `podman` 指令讀取一組設定檔，每個檔案有系統與使用者兩層，路徑與優先順序見 [設定檔](/handbook/zh-tw/containers/engines/reference/config-files/)。修改設定有代價: `/etc/containers` 下的檔案影響主機上的每一個使用者，dockerd 的 `log-driver` 要重啟 dockerd 才生效，沒有 `live-restore` 時，重啟會停止所有執行中的容器 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/))。
+
+## 先決條件
+
+- 一台裝有 Podman 與 Docker 的 Linux 主機，有 `openssl`，`curl` 與 `jq`。Docker 的指令以 `sudo` 執行。
+- 讀過 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。
+
+## 架設 mirror
+
+mirror 是一個 registry，它把收到的拉取請求轉給 Docker Hub，並快取結果。以私有 CA 為它簽發憑證，名稱是 `registry.lab`:
+
+```sh
+mkdir -p ~/mirror
+cd ~/mirror
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj /CN=lab-ca 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout registry.key -out registry.csr -subj /CN=registry.lab 2>/dev/null
+printf 'subjectAltName=DNS:registry.lab\n' >san.ext
+openssl x509 -req -in registry.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out registry.crt -days 30 -extfile san.ext 2>/dev/null
+```
+
+實際環境的 mirror 有自己的 DNS 名稱。本頁以 `/etc/hosts` 把 `registry.lab` 指向主機的第一個 IP 位址。不使用 127.0.0.1，是因為 Docker 不驗證 127.0.0.0/8 上 registry 的憑證 ([dockerd](https://docs.docker.com/reference/cli/dockerd/#insecure-registries))，會看不到後面的錯誤:
+
+```sh
+IP=$(hostname -I | cut -d ' ' -f 1)
+echo "$IP registry.lab" | sudo tee -a /etc/hosts
+```
+
+以 Docker 執行 `registry:3`。環境變數 `REGISTRY_PROXY_REMOTEURL` 設定 `proxy.remoteurl`，讓它成為 Docker Hub 的 pull-through cache ([Registry as a pull through cache](https://distribution.github.io/distribution/recipes/mirror/#run-a-registry-as-a-pull-through-cache))。`--restart always` 讓它在 dockerd 重啟後回來:
+
+{/* lab: replace="https://registry-1.docker.io http://10.0.2.2:22810" */}
+
+```sh
+sudo docker run -d --name mirror --restart always -p "$IP:5000:5000" -v "$PWD:/certs:ro" \
+  -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/registry.crt -e REGISTRY_HTTP_TLS_KEY=/certs/registry.key \
+  -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io docker.io/library/registry:3
+sleep 3
+curl -s --cacert ca.crt https://registry.lab:5000/v2/_catalog
+```
+
+```text
+{"repositories":[]}
+```
+
+## 信任私有 CA
+
+兩個引擎都不信任這個 CA 簽發的憑證，拉取失敗。後面的步驟兩個引擎都會用到，依序執行兩者:
+
+{/* lab: exit=125 */}
+
+```sh
+podman pull registry.lab:5000/library/alpine:3.25
+```
+
+```text
+Error: initializing source docker://registry.lab:5000/library/alpine:3.25: pinging container registry registry.lab:5000: Get "https://registry.lab:5000/v2/": tls: failed to verify certificate: x509: certificate signed by unknown authority
+```
+
+{/* lab: exit=1 */}
+
+```sh
+sudo docker pull registry.lab:5000/library/alpine:3.25
+```
+
+```text
+Error response from daemon: Get "https://registry.lab:5000/v2/": tls: failed to verify certificate: x509: certificate signed by unknown authority
+```
+
+兩個引擎都在 `certs.d` 下以 registry 的 `host:port` 為名的目錄中，把 `.crt` 檔案當作 CA 憑證。Podman 讀取 `/etc/containers/certs.d` 與使用者的 `~/.config/containers/certs.d` ([`containers-certs.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-certs.d.5.md))，Docker 讀取 `/etc/docker/certs.d` ([Verify repository client with certificates](https://docs.docker.com/engine/security/certificates/))。複製後立刻生效，不需要重啟:
+
+```sh
+mkdir -p ~/.config/containers/certs.d/registry.lab:5000
+cp ca.crt ~/.config/containers/certs.d/registry.lab:5000/
+podman pull -q registry.lab:5000/library/alpine:3.25
+```
+
+```sh
+sudo mkdir -p /etc/docker/certs.d/registry.lab:5000
+sudo cp ca.crt /etc/docker/certs.d/registry.lab:5000/
+sudo docker pull -q registry.lab:5000/library/alpine:3.25
+```
+
+Podman 也讀取 `/etc/docker/certs.d`，所以 Docker 信任的 CA，Podman 也信任。
+
+## 設定 Podman
+
+Podman 從 `registries.conf` 決定每個 registry 的 mirror ([`containers-registries.conf(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.5.md))。使用者的 `~/.config/containers/registries.conf` 存在時，Podman 不讀取系統的 `registries.conf` 與 `/etc/containers/registries.conf.d`，只讀取使用者的 `registries.conf.d` ([`containers-registries.conf.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.d.5.md))。這台主機沒有使用者的檔案。系統層級的修改放在 `registries.conf.d` 的 drop-in，不必修改發行版提供的 `/etc/containers/registries.conf`:
+
+{/* lab: file=60-mirror.conf */}
+
+```toml title="60-mirror.conf"
+[[registry]]
+  prefix = "docker.io"
+  location = "docker.io"
+
+  [[registry.mirror]]
+    location = "registry.lab:5000"
+```
+
+drop-in 依檔名順序讀取，後讀取的 `prefix` 相同的項目取代先前的項目。安裝它，再確認 Podman 讀到的設定:
+
+```sh
+sudo cp 60-mirror.conf /etc/containers/registries.conf.d/
+podman info --format '{{json .Registries}}' | jq -c '."docker.io".Mirrors'
+```
+
+```text
+[{"Location":"registry.lab:5000","Insecure":false,"PullFromMirror":""}]
+```
+
+拉取 Docker Hub 的映像檔，mirror 的目錄中出現同名的 repository:
+
+```sh
+podman pull -q docker.io/library/busybox:1.37
+curl -s --cacert ca.crt https://registry.lab:5000/v2/_catalog
+```
+
+```text
+…
+{"repositories":["library/alpine","library/busybox"]}
+```
+
+mirror 無法連線時，Podman 改向 `location` 拉取，所以 mirror 故障不會讓拉取失敗，只是變慢。
+
+每個容器的預設值來自 `containers.conf`。使用者的 `containers.conf` 與 `containers.conf.d` 在系統的檔案之後讀取，後讀取的檔案只覆寫它列出的欄位 ([`containers.conf(5)`](https://github.com/containers/common/blob/2875bdaafdf916815f46e0c3966cdde1ffa6854b/docs/containers.conf.5.md))。以 drop-in 把預設的 log driver 改為 `k8s-file`，不動你已有的 `containers.conf`:
+
+```sh
+mkdir -p ~/.config/containers/containers.conf.d
+printf '[containers]\nlog_driver = "k8s-file"\n' >~/.config/containers/containers.conf.d/60-log.conf
+podman info --format '{{.Host.LogDriver}}'
+```
+
+```text
+k8s-file
+```
+
+`podman info` 顯示的是合併後的設定，修改設定檔後先以它確認。
+
+## 設定 Docker
+
+dockerd 只讀取一個設定檔，所以要寫出完整的內容。已有 `/etc/docker/daemon.json` 時，先備份:
+
+```sh
+if [ -f /etc/docker/daemon.json ]; then sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.bak; fi
+```
+
+{/* lab: file=daemon.json */}
+
+```json title="daemon.json"
+{
+  "registry-mirrors": ["https://registry.lab:5000"],
+  "log-driver": "local",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true
+}
+```
+
+`registry-mirrors` 只用於 Docker Hub 的映像檔 ([Mirror the Docker Hub library](https://docs.docker.com/docker-hub/image-library/mirror/#gotcha))。`log-driver` 與 `log-opts` 只影響之後建立的容器 ([Configure logging drivers](https://docs.docker.com/engine/logging/configure/#configure-the-default-logging-driver))。安裝前，以 `--validate` 檢查檔案，dockerd 拒絕不認得的鍵:
+
+```sh
+sudo dockerd --validate --config-file daemon.json
+```
+
+```text
+configuration OK
+```
+
+有些鍵可以以 `systemctl reload docker.service` 套用，但 `log-driver` 要重啟 dockerd 才生效。重啟後確認設定:
+
+```sh
+sudo cp daemon.json /etc/docker/daemon.json
+sudo systemctl restart docker.service
+sudo docker info --format '{{json .RegistryConfig.Mirrors}} {{.LoggingDriver}} live-restore={{.LiveRestoreEnabled}}'
+```
+
+```text
+["https://registry.lab:5000/"] local live-restore=true
+```
+
+這次重啟時 `live-restore` 還沒生效，mirror 容器被停止 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/))，再由重啟策略啟動。拉取一個 Docker Hub 的映像檔:
+
+```sh
+sleep 3
+sudo docker pull -q docker.io/library/memcached:1.6-alpine
+curl -s --cacert ca.crt https://registry.lab:5000/v2/_catalog
+```
+
+```text
+docker.io/library/memcached:1.6-alpine
+{"repositories":["library/alpine","library/busybox","library/memcached"]}
+```
+
+`docker info` 只顯示設定，不表示拉取經過 mirror。要確認 mirror 有作用，像這裡一樣讀取 mirror 的目錄或 log。
+
+## rootless 的 API socket 與 linger
+
+需要 Docker API 的工具，例如 Compose，可以改連 Podman 的 API socket，它提供與 Docker 相容的 API ([`podman-system-service(1)`](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html))。先記下 socket 原本的狀態，清理時才知道要不要停用。再啟用使用者的 `podman.socket`，讓 `docker` 指令以 `DOCKER_HOST` 連上它:
+
+```sh
+systemctl --user is-enabled podman.socket >~/mirror/socket.before || true
+systemctl --user enable --now podman.socket
+DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock" docker version --format '{{.Server.Version}}'
+```
+
+```text
+Created symlink '/home/lab/.config/systemd/user/sockets.target.wants/podman.socket' → '/usr/lib/systemd/user/podman.socket'.
+5.4.2
+```
+
+伺服器的版本是 Podman 的 5.4.2，這個 `docker` 指令不需要 `sudo`，建立的容器都是 rootless 容器。
+
+使用者的 systemd 在使用者最後一個 session 結束時停止，socket 與容器一起停止。啟用 linger 後，systemd 在開機時啟動使用者的 systemd，登出後也不停止 ([`loginctl(1)`](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html))。同樣先記下原本的狀態，再啟用 linger:
+
+```sh
+loginctl show-user "$(id -un)" --property=Linger --value >~/mirror/linger.before
+sudo loginctl enable-linger "$(id -un)"
+loginctl show-user "$(id -un)" --property=Linger
+```
+
+```text
+Linger=yes
+```
+
+## 清理
+
+```sh
+podman rmi registry.lab:5000/library/alpine:3.25 docker.io/library/busybox:1.37
+sudo docker rm -f mirror
+sudo docker rmi registry.lab:5000/library/alpine:3.25 docker.io/library/memcached:1.6-alpine docker.io/library/registry:3
+if [ -f /etc/docker/daemon.json.bak ]; then sudo mv /etc/docker/daemon.json.bak /etc/docker/daemon.json; else sudo rm /etc/docker/daemon.json; fi
+sudo systemctl restart docker.service
+sudo rm -r /etc/docker/certs.d/registry.lab:5000 /etc/containers/registries.conf.d/60-mirror.conf
+sudo sed -i '/ registry.lab$/d' /etc/hosts
+if [ "$(cat ~/mirror/linger.before)" = no ]; then sudo loginctl disable-linger "$(id -un)"; fi
+if [ "$(cat ~/mirror/socket.before)" != enabled ]; then systemctl --user disable --now podman.socket; fi
+rm -r ~/.config/containers/certs.d/registry.lab:5000 ~/.config/containers/containers.conf.d/60-log.conf
+cd ~
+rm -rf ~/mirror
+```

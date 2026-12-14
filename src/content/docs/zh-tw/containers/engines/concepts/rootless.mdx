@@ -1,0 +1,100 @@
+---
+title: rootless 容器
+description: rootless 容器以一般使用者執行，容器中的 root 對應到這個使用者，其他 UID 對應到 subordinate ID。這個對應決定了檔案的擁有者，網路與資源限制，也決定 rootless 做不到哪些事。
+sidebar:
+  order: 4
+---
+
+以 root 執行的 dockerd 建立的容器，容器中的 root 就是主機的 UID 0，隔離只靠 [namespace，capability，seccomp 與 AppArmor 這類 kernel 機制](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)。rootless 容器由一般使用者建立，容器中的 root 只對應到這個使用者: 引擎或 runtime 的漏洞被利用時，攻擊者最多取得這個使用者的權限 ([Rootless mode](https://docs.docker.com/engine/security/rootless/))。代價是使用者能做的事有限，容器也一樣。本頁以 Debian 13 的 Podman 5.4.2 說明這些限制從哪裡來。
+
+## user namespace 與 subordinate ID
+
+一個使用者只有一個 UID，但容器的映像檔可能使用很多個 UID，例如 root 與 nginx 的 101。kernel 的 user namespace 讓一個行程看到的 UID 與主機的 UID 不同，每個 user namespace 有一張對應表 ([`user_namespaces(7)`](https://man7.org/linux/man-pages/man7/user_namespaces.7.html))。
+
+一般使用者只能把自己的 UID 寫進對應表。其他 UID 來自 `/etc/subuid` 與 `/etc/subgid` 分配給這個使用者的範圍 ([`subuid(5)`](https://man7.org/linux/man-pages/man5/subuid.5.html))，由 setuid 的 `newuidmap` 與 `newgidmap` 寫入:
+
+```sh
+grep "^$(id -un):" /etc/subuid /etc/subgid
+```
+
+```text
+/etc/subuid:lab:100000:65536
+/etc/subgid:lab:100000:65536
+```
+
+使用者 `lab` (UID 1000) 分配到從 100000 開始的 65536 個 UID。`podman unshare` 在 Podman 的 user namespace 中執行指令，讀取它的對應表:
+
+```sh
+podman unshare cat /proc/self/uid_map
+```
+
+```text
+         0       1000          1
+         1     100000      65536
+```
+
+每一行依序是 namespace 中的起點，主機上的起點與長度。容器中的 UID 0 對應到主機的 1000，UID 1 到 65536 對應到 100000 到 165535。容器中的 UID 101 在主機上是 100100。
+
+## 檔案的擁有者
+
+主機上的檔案經過同一張對應表顯示在容器中。使用者 `lab` 擁有的目錄掛載到容器中，擁有者顯示為 root:
+
+```text
+drwxr-xr-x 2 1000 1000 4096 Dec 14 17:19 /home/lab/vol/data
+drwxr-xr-x    2 0        0             4096 Dec 14 17:19 /data
+```
+
+第一行在主機上，第二行在容器中。反過來，容器中以 UID 101 建立的檔案，在主機上的擁有者是 100100。這個 UID 不是 `lab`，所以 `lab` 不能刪除這些檔案，要在 `podman unshare` 中刪除。在掛載的目錄中處理這些權限，見 [volume 與權限](/handbook/zh-tw/containers/engines/guides/volumes-and-permissions/)。
+
+映像檔與容器的檔案存放在使用者的家目錄。`podman info` 顯示儲存位置與驅動程式:
+
+```text
+/home/lab/.local/share/containers/storage overlay /run/user/1000/containers
+```
+
+三個欄位依序是 layer 與 volume 的位置，驅動程式，以及執行期間的暫存位置。
+
+## 網路
+
+建立 veth 與修改主機的防火牆規則需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有這個 capability。Podman 5 的 rootless 容器預設以 pasta 連上網路 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。pasta 在使用者空間轉送封包，容器的網路介面複製主機介面的名稱與位址:
+
+```text
+2: enp0s3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 65520 qdisc fq_codel state UNKNOWN qlen 1000
+    inet 10.0.2.15/24 brd 10.0.2.255 scope global enp0s3
+```
+
+主機的 `enp0s3` 也是 `10.0.2.15/24`。容器連出的封包由 pasta 以使用者 `lab` 的 socket 送出，所以在主機看來，連線來自使用者 `lab` 的行程。
+
+發布 port 時，pasta 在主機上以使用者的權限監聽。kernel 只允許 root 或有 `CAP_NET_BIND_SERVICE` 的行程綁定 `net.ipv4.ip_unprivileged_port_start` 以下的 port ([IP Sysctl](https://docs.kernel.org/networking/ip-sysctl.html))，Debian 的預設值是 1024:
+
+```sh
+podman run -d --name low -p 127.0.0.1:80:80 docker.io/library/alpine:3.25 sleep 600
+```
+
+```text
+Error: pasta failed with exit code 1:
+Failed to bind port 80 (Permission denied) for option '-t 127.0.0.1/80-80:80-80'
+```
+
+改為發布 1024 以上的 port，或由主機上的反向代理轉送。降低 `ip_unprivileged_port_start` 也可以，但它影響主機上所有使用者的所有程式。
+
+## 資源限制
+
+rootless 容器的 cgroup 在使用者的 systemd 之下。systemd 只把部分 controller 委派給使用者，Debian 13 的預設是 `cpu`，`memory` 與 `pids`。需要其他 controller 的旗標會失敗，例如以 `--cpuset-cpus` 指定 CPU，或以 `--device-read-bps` 限制磁碟讀取速度:
+
+```text
+Error: OCI runtime error: crun: controller `cpuset` is not available under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-….scope/container/cgroup.controllers
+```
+
+委派更多 controller 要修改 `user@.service` 的 `Delegate=` 設定 ([`systemd.resource-control(5)`](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#Delegate=))，這是主機管理員的決定。
+
+## rootless 做不到的事
+
+| 需求 | rootless 的結果 | 替代做法 |
+| --- | --- | --- |
+| 發布 1024 以下的 port | pasta 綁定失敗 | 發布高 port，由反向代理轉送 |
+| `cpuset` 或 `io` 的限制 | crun 找不到 controller | 管理員委派 controller，或以 root 執行 |
+| 主機使用者讀寫容器建立的檔案 | 檔案屬於 subordinate UID | `--userns keep-id`，或在 `podman unshare` 中處理 |
+| 登出後繼續執行容器 | 使用者的 systemd 隨最後一個 session 結束 | `loginctl enable-linger` |
+
+Docker 也有 rootless 模式，以一般使用者執行 dockerd ([Rootless mode](https://docs.docker.com/engine/security/rootless/))。本手冊的 Docker 範例都使用 Debian 套件預設以 root 執行的 dockerd。

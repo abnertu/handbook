@@ -1,0 +1,85 @@
+---
+title: 設定檔
+description: Docker 與 Podman 每個設定檔的路徑，root 與 rootless 的差別，多個檔案的優先順序與常用鍵。路徑以 Debian 13 的套件為準。
+sidebar:
+  order: 1
+---
+
+Debian 13 的 `docker.io` 26.1.5 從一個 `daemon.json` 讀取 daemon 的設定，`podman` 5.4.2 從系統與使用者兩層的多個檔案讀取。修改的步驟見 [設定引擎](/handbook/zh-tw/containers/engines/guides/configure-the-engine/)。修改後，以 `podman info` 或 `docker info` 確認引擎讀到的值。
+
+## Docker
+
+| 檔案 | 讀取者 | 內容 |
+| --- | --- | --- |
+| `/etc/docker/daemon.json` | dockerd | daemon 的設定 |
+| `/etc/docker/certs.d/<host:port>/` | dockerd | registry 的 CA (`.crt`) 與用戶端憑證 (`.cert`，`.key`) |
+| `~/.docker/config.json` | `docker` 指令 | registry 的登入資訊與指令的預設值 |
+
+dockerd 只讀取一個 `daemon.json`，沒有 drop-in 目錄。同一個鍵不能同時出現在檔案與 dockerd 的命令列旗標，否則 dockerd 拒絕啟動 ([dockerd](https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file))。`dockerd --validate --config-file <檔案>` 只檢查檔案，不啟動 dockerd。
+
+| 鍵 | 用途 | 生效方式 |
+| --- | --- | --- |
+| `registry-mirrors` | Docker Hub 的 mirror，只能 mirror Docker Hub ([Mirror the Docker Hub library](https://docs.docker.com/docker-hub/image-library/mirror/)) | reload |
+| `insecure-registries` | 不驗證憑證或使用 HTTP 的 registry | reload |
+| `log-driver`，`log-opts` | 新容器的預設 log driver 與選項 | 重啟，只影響新容器 |
+| `live-restore` | dockerd 停止時保留容器 | reload |
+| `data-root` | 映像檔，容器與 volume 的位置，預設 `/var/lib/docker` | 重啟 |
+| `default-address-pools` | 新網路的位址範圍 | 重啟 |
+| `dns` | 容器預設的 DNS 伺服器 | 重啟 |
+
+生效方式是 reload 的鍵，以 `systemctl reload docker.service` 即可套用 ([Configuration reload behavior](https://docs.docker.com/reference/cli/dockerd/#configuration-reload-behavior))，其他鍵要重啟 dockerd。
+
+## Podman
+
+Podman 與 Buildah，Skopeo 共用 containers 專案的設定檔。每個檔案有系統與使用者兩層:
+
+| 檔案 | 系統 (root 與 rootless 都讀) | 使用者 (rootless) | 多個檔案時 |
+| --- | --- | --- | --- |
+| `containers.conf` | `/usr/share/containers/containers.conf`，`/etc/containers/containers.conf`，`/etc/containers/containers.conf.d/*.conf` | `~/.config/containers/containers.conf`，`~/.config/containers/containers.conf.d/*.conf` | 依序讀取，後讀取的欄位覆寫先前的值 |
+| `storage.conf` | `/etc/containers/storage.conf`，不存在時讀 `/usr/share/containers/storage.conf` | `~/.config/containers/storage.conf` | 使用者的檔案覆寫系統的檔案 |
+| `registries.conf` | `/etc/containers/registries.conf`，`/etc/containers/registries.conf.d/*.conf` | `~/.config/containers/registries.conf`，`~/.config/containers/registries.conf.d/*.conf` | 見下方說明 |
+| `certs.d` | `/etc/containers/certs.d/<host:port>/`，`/etc/docker/certs.d/<host:port>/` | `~/.config/containers/certs.d/<host:port>/` | 每個 registry 一個目錄 |
+| `policy.json` | `/etc/containers/policy.json` | `~/.config/containers/policy.json` | 使用者的檔案存在時，只讀它 |
+| `auth.json` | 無 | `$XDG_RUNTIME_DIR/containers/auth.json` | `podman login` 寫入這裡 |
+
+`containers.conf` 與 `storage.conf` 的使用者路徑以 `$XDG_CONFIG_HOME` 為準，未設定時是 `~/.config`。`registries.conf`，`certs.d` 與 `policy.json` 的使用者路徑固定在 `$HOME/.config/containers/`。來源: [`containers.conf(5)`](https://github.com/containers/common/blob/2875bdaafdf916815f46e0c3966cdde1ffa6854b/docs/containers.conf.5.md)，[`containers-storage.conf(5)`](https://github.com/containers/storage/blob/0dda9c21d191998706f6e68238e6b02318a6b105/docs/containers-storage.conf.5.md)，[`containers-registries.conf.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.d.5.md)，[`containers-certs.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-certs.d.5.md)，[`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md) 與 [`containers-auth.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-auth.json.5.md)。
+
+`registries.conf` 的讀取順序:
+
+1. `~/.config/containers/registries.conf` 存在時讀取它，否則讀取 `/etc/containers/registries.conf`。
+2. 讀取的是系統的檔案時，依檔名順序讀取 `/etc/containers/registries.conf.d/*.conf`。
+3. 依檔名順序讀取 `~/.config/containers/registries.conf.d/*.conf`。
+
+後讀取的欄位覆寫先前的值。`[[registry]]` 表格以 `prefix` 合併: `prefix` 相同的表格取代先前的表格，新的 `prefix` 則加入。
+
+環境變數 `CONTAINERS_CONF` 指定一個 `containers.conf` 時，Podman 不讀取其他系統與使用者的 `containers.conf`。
+
+### 儲存位置
+
+`podman info` 顯示 `storage.conf` 的位置與它決定的目錄:
+
+| | root | rootless |
+| --- | --- | --- |
+| `storage.conf` | `/usr/share/containers/storage.conf` | `~/.config/containers/storage.conf` |
+| 映像檔，容器與 volume (`graphroot`) | `/var/lib/containers/storage` | `~/.local/share/containers/storage` |
+| 執行期間的暫存 (`runroot`) | `/run/containers/storage` | `/run/user/<UID>/containers` |
+
+### 常用鍵
+
+| 檔案 | 鍵 | 用途 |
+| --- | --- | --- |
+| `containers.conf` | `[containers] log_driver` | 新容器的 log driver |
+| `containers.conf` | `[containers] log_size_max` | 容器 log 檔的大小上限，負數表示不限制 |
+| `containers.conf` | `[containers] default_capabilities` | 容器預設的 capabilities |
+| `containers.conf` | `[network] default_rootless_network_cmd` | rootless 的網路工具，`pasta` 或 `slirp4netns` |
+| `containers.conf` | `[engine] cgroup_manager` | `systemd` 或 `cgroupfs` |
+| `containers.conf` | `[engine] events_logger` | 事件寫入 `journald` 或 `file`，`none` 表示不記錄 |
+| `containers.conf` | `[engine] runtime` | OCI runtime，例如 `crun` |
+| `storage.conf` | `[storage] driver` | 儲存驅動程式，例如 `overlay` |
+| `storage.conf` | `[storage] graphroot`，`runroot` | 儲存位置。系統的檔案中是 root 的位置，使用者的 `storage.conf` 中是該使用者的位置 |
+| `storage.conf` | `[storage] rootless_storage_path` | 所有 rootless 使用者的儲存位置 |
+| `registries.conf` | `unqualified-search-registries` | 短名稱 (例如 `alpine`) 依序搜尋的 registry |
+| `registries.conf` | `short-name-mode` | 短名稱有多個候選時的行為，預設 `permissive` |
+| `registries.conf` | `[[registry]] prefix`，`location` | 映像檔名稱的前綴與實際的位置 |
+| `registries.conf` | `[[registry]] insecure`，`blocked` | 允許 HTTP 或未驗證的憑證，或禁止拉取 |
+| `registries.conf` | `[[registry.mirror]] location` | 這個 registry 的 mirror，依序嘗試，最後才是 `location` |
