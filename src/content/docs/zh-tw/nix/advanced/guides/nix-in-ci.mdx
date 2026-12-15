@@ -136,7 +136,7 @@ these 27 paths will be fetched (6.9 MiB download, 38.0 MiB unpacked):
 these 28 paths will be fetched (8.0 MiB download, 44.2 MiB unpacked):
 ```
 
-這三行是本手冊的 VM 的 store 還缺的量。runner 的 store 內容不一定相同，量可能不同，但三行之間的比較仍然成立。runner 還要取得 Nixpkgs 的原始碼。`flake.lock` 記錄了它的 `narHash`，Nix 先向 substituter 查詢，沒有時才從 GitHub 下載壓縮檔 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types)，[fetchers.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libfetchers/fetchers.cc#L324-L365))。它不是建置的路徑，不在這三行中。store 中已經有這些路徑時，Nix 不必下載，`grep` 找不到任何一行。
+這三行是本手冊的 VM 的 store 還缺的量。runner 的 store 內容不一定相同，量可能不同，但三行之間的比較仍然成立。runner 還要取得 Nixpkgs 的原始碼。`flake.lock` 記錄了它的 `narHash`，Nix 先向 substituter 查詢，沒有時才從 GitHub 下載壓縮檔 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types)，[fetchers.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libfetchers/fetchers.cc#L324-L365))。它是 flake 的輸入，Nix 先取得並求值輸入，再把它傳給 `outputs` ([Flake inputs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#flake-inputs))。所以它在求值時就取得，不是建置需要的路徑，不在這三行中。store 中已經有這些路徑時，Nix 不必下載，`grep` 找不到任何一行。
 
 ## 安裝 Nix
 
@@ -148,6 +148,10 @@ workflow 以 action 安裝 Nix。本頁使用 [`cachix/install-nix-action`](http
 | --- | --- | --- |
 | `experimental-features` | 設為 `nix-command flakes` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L36-L37)) | 可以使用 `nix` 指令與 flake |
 | 安裝方式 | runner 有 systemd 時，以 `--daemon` 做多使用者安裝 ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L74-L85)) | 建置由 build user 執行，sandbox 可以使用。`sandbox` 沒有修改，維持 Linux 上的預設值 `true` ([sandbox](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox))，與本手冊的 VM 相同 |
+| `show-trace` | 設為 `true` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L32-L33)) | 求值錯誤印出完整的堆疊 ([show-trace](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-show-trace))，比本機預設的錯誤訊息長 |
+| `max-jobs` | 設為 `auto` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L34-L35)) | 本機最多同時建置的 derivation 數等於 CPU 數 ([max-jobs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-max-jobs)) |
+| `always-allow-substitutes` | 設為 `true` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L38-L40)) | 設定 `allowSubstitutes = false` 的 derivation 也從 substituter 取得 ([always-allow-substitutes](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-always-allow-substitutes)) |
+| `trusted-users` | `set_as_trusted_user` 預設為 `true`，這時設為 `root` 與執行 job 的帳號 ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L46-L49)) | 執行 job 的帳號可以指定其他 substituter，匯入沒有簽章的路徑 ([trusted-users](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-users)) |
 | `substituters` | 不修改 | 維持預設的 `https://cache.nixos.org/` ([substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-substituters)) |
 | `access-tokens` | 沒有指定 `github_access_token` 時，填入 job 的 `GITHUB_TOKEN` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L50-L62)) | Nix 以這個 token 取得 `github:` 輸入，避開沒有 token 時較低的速率限制 ([access-tokens](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-access-tokens)) |
 | KVM | 以 udev 規則把 `/dev/kvm` 設成 `0666` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L9-L18)) | NixOS VM 測試可以使用 KVM，見 [退回 TCG 的 VM 測試](/handbook/zh-tw/nix/advanced/guides/write-checks-and-vm-tests/#退回-tcg-的-vm-測試) |
@@ -358,7 +362,7 @@ echo "checks=$checks"
 checks=["format","greet"]
 ```
 
-`builtins.attrNames` 依字母排序，所以 `format` 在前。
+`builtins.attrNames` 依字母排序 ([builtins.attrNames](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-attrNames))，所以 `format` 在前。
 
 matrix 對每個名稱各執行一次 `build_check` 的指令，每次在不同的 runner 上。在本機依序執行:
 
@@ -530,7 +534,7 @@ error: failed to build attribute 'checks.x86_64-linux.greet', build of '/nix/sto
        Reason: builder failed with exit code 1.
 ```
 
-`--print-build-logs` 讓 check 的輸出以 `greet-test>` 開頭印出，job 的 log 中就有原因。`format` 的 derivation 沒有改變，store 已經有它的結果，所以不再建置。
+輸出開頭從 `evaluating flake...` 到 `running 2 flake checks...` 的各行，以及錯誤中 `Reason` 之後的 `Output paths`，`Last 1 log lines` 與 `For full logs, run:` 三段，這裡都省略。`--print-build-logs` 讓 check 的輸出以 `greet-test>` 開頭印出，job 的 log 中就有原因。`format` 的 derivation 沒有改變，store 已經有它的結果，所以不再建置。
 
 `greet-src` 的新 commit 改變了輸出，`greet` 這個 check 擋下了它，這個 pull request 不該合併。不合併時，預設分支的 `flake.lock` 仍是更新前的版本。以 `git restore` 從 index 取回它，check 再次通過:
 
@@ -542,6 +546,8 @@ nix flake check --no-update-lock-file --print-build-logs
 ```text
 all checks passed!
 ```
+
+`all checks passed!` 之前從 `evaluating flake...` 到 `running 0 flake checks...` 的各行，這裡省略。
 
 ## 清理
 

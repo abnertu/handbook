@@ -41,7 +41,7 @@ pkgs.hello.overrideAttrs (o: {
 })
 ```
 
-`src` 與 `hello` 的 derivation 都變了，兩者的輸出路徑都沒有變。四列的 `src` 輸出都是 `/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz`，`aarch64-linux` 的也一樣。`fetchurl` 產生固定輸出的 derivation，它的輸出路徑只由名稱，宣告的雜湊與雜湊的方式決定 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/)。計算 `hello` 的路徑時，Nix 把固定輸出的輸入換成它的 content address，不使用產生它的 derivation 的路徑 ([Input masking](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html#input-masked-drv))。所以換下載網址或 mirror 列表，不會讓相依的套件重新建置。手冊以 glibc 為例: Linux 上幾乎所有套件都相依 glibc，如果改了它的原始碼網址就要全部重新建置，代價太大，而這個改變不會影響任何結果 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))。
+`src` 與 `hello` 的 derivation 都變了，兩者的輸出路徑都沒有變。四列的 `src` 輸出都是 `/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz`。`fetchurl` 產生固定輸出的 derivation，它的輸出路徑只由名稱，宣告的雜湊與雜湊的方式決定 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/)。計算 `hello` 的路徑時，Nix 把固定輸出的輸入換成它的 content address，不使用產生它的 derivation 的路徑 ([Input masking](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html#input-masked-drv))。所以換下載網址或 mirror 列表，不會讓相依的套件重新建置。手冊以 glibc 為例: Linux 上幾乎所有套件都相依 glibc，如果改了它的原始碼網址就要全部重新建置，代價太大，而這個改變不會影響任何結果 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))。
 
 一般的 derivation 也可以讓輸出使用 content addressing，輸出的內容沒變時，相依它的套件就不必重新建置。這是 Nix 2.36 的實驗功能 `ca-derivations`，要在 `experimental-features` 中啟用 ([ca-derivations](https://nix.dev/manual/nix/2.36/development/experimental-features.html#xp-feature-ca-derivations)，[Floating content-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#floating))。
 
@@ -105,7 +105,7 @@ binary cache 也只能給 store 目錄相同的 Nix 使用。store 目錄算在 
 
 ## 簽章與信任
 
-substituter 傳回的內容無法以路徑驗證，因為 input addressing 的路徑來自 derivation，不來自內容。所以 Nix 檢查簽章: `require-sigs` 預設為 `true`，從其他 store 複製進來的路徑，只要不使用 content addressing，就必須有 `trusted-public-keys` 中某一把公鑰的簽章 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。使用 content addressing 的路徑，例如固定輸出的 derivation 的輸出，不需要簽章 ([trusted-public-keys](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-public-keys))。
+substituter 傳回的內容無法以路徑驗證，因為 input addressing 的路徑來自 derivation，不來自內容。所以 Nix 檢查簽章: `require-sigs` 預設為 `true`，從其他 store 複製進來的路徑，只要不使用 content addressing，就必須有一把可信公鑰的簽章。可信公鑰是 `trusted-public-keys` 列出的公鑰，或 `secret-key-files` 中私鑰對應的公鑰 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。使用 content addressing 的路徑，例如固定輸出的 derivation 的輸出，不需要簽章 ([trusted-public-keys](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-public-keys))。
 
 下載之後，本機的 store 保留 `hello` 的簽章:
 
@@ -134,14 +134,13 @@ path '/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3' is untrusted
 exit 2
 ```
 
-多使用者安裝中，建置由 daemon 執行。一般使用者不能加入 substituter，也不能匯入沒有簽章的路徑。只有 `trusted-users` 中的使用者 (預設只有 `root`) 有這些權限，`trusted-substituters` 列出的 store 則任何使用者都能指定為 substituter ([trusted-users](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-users)，[trusted-substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-substituters))。手冊警告，把使用者加入 `trusted-users` 基本上等於給他 root 權限 (同上)。
+多使用者安裝中，建置由 daemon 執行。一般使用者不能加入 substituter，也不能匯入沒有簽章的路徑。只有 `trusted-users` 中的使用者 (預設只有 `root`) 有這些權限，`trusted-substituters` 列出的 store 則任何使用者都能指定為 substituter ([trusted-users](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-users)，[trusted-substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-substituters))。手冊警告，把使用者加入 `trusted-users` 基本上等於給他 root 權限 ([trusted-users](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-users))。
 
 下面的 `tiny.nix` 不使用 Nixpkgs，輸出一行文字:
 
 {/* lab: parse=expr */}
 
-```nix
-# tiny.nix
+```nix title="tiny.nix"
 derivation {
   name = "tiny";
   system = builtins.currentSystem;
@@ -236,7 +235,7 @@ Nix 假設相同的 derivation 產生相同的輸出，但無法保證，因為 
 
 求值時讀取外部狀態的函式讓 derivation 本身改變。`builtins.currentTime` 傳回第一次求值時的 Unix 時間，相依它的 derivation 每次求值都得到不同的 store 路徑，除非兩次求值在同一秒內 ([currentTime](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-currentTime))。`builtins.getEnv` 讀取環境變數，手冊提醒它會讓運算式依賴執行的環境 ([getEnv](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getEnv))。`builtins.fetchurl` 在求值時下載檔案 ([fetchurl](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-fetchurl))，下載的檔案在 `tarball-ttl` 秒 (預設 3600) 內視為最新，之後 Nix 再向伺服器確認檔案是否改變 ([tarball-ttl](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-tarball-ttl))。沒有宣告雜湊時，結果取決於下載當時伺服器上的檔案。
 
-pure evaluation 拒絕這些來源: `currentTime` 這類不純的常數被停用，`fetchurl` 與 `fetchTarball` 必須有 `sha256` 雜湊 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。flake 以 pure evaluation 求值，見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。`nix eval --expr` 也是，沒有雜湊的 `fetchurl` 因此失敗:
+pure evaluation 停用 `currentTime` 這類不純的常數，並要求 `fetchurl` 與 `fetchTarball` 有 `sha256` 雜湊 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。flake 以 pure evaluation 求值，見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。`nix eval --expr` 也是，沒有雜湊的 `fetchurl` 因此失敗:
 
 {/* lab: exit=nonzero */}
 
@@ -350,8 +349,8 @@ checking outputs of '/nix/store/h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.dr
 
 ## 取捨
 
-`trusted-public-keys` 中每一把公鑰的私鑰持有者，都能讓 Nix 接受他簽過的內容作為 input addressing 路徑的建置結果，這些程式之後在本機執行。私人 binary cache 的私鑰因此是信任的根: 加入一把公鑰之前，先確認它的持有者值得交付這台機器上執行的程式。`require-sigs = false` 則不論來源，信任所有不使用 content addressing 的路徑 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。
+在 `trusted-public-keys` 加入一把公鑰之前，先確認它的私鑰持有者值得交付這台機器上執行的程式。`require-sigs = false` 則不論來源，信任所有不使用 content addressing 的路徑 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。
 
-binary cache 只對沒有改過的路徑有用。修改一個許多套件相依的套件，例如在系統設定中以 overlay 修改 openssl，相依它的套件都在本機建置。查不到的結果在本機保留一小時，store 不在 `/nix/store` 時完全用不到 `cache.nixos.org`。`ca-derivations` 可以減少輸出沒變時的重新建置，但在 Nix 2.36 仍是實驗功能。
+binary cache 只對沒有改過的路徑有用。修改一個許多套件相依的套件，例如在系統設定中以 overlay 修改 openssl，相依它的套件都在本機建置。`ca-derivations` 可以減少輸出沒變時的重新建置，但在 Nix 2.36 仍是實驗功能。
 
 Nix 不主動檢查建置能否重現。`--rebuild` 只在被要求時檢查一個 derivation，代價是再建置一次，通過只代表這台機器上的兩次建置結果相同。

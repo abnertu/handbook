@@ -17,7 +17,7 @@ Nixpkgs 的套件不必複製它的定義就能修改。`overrideAttrs` 改變�
 ## 先決條件
 
 - 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。`builtins.getFlake` 只在啟用 `flakes` 時可用 ([getFlake](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getFlake))。
-- `tar`，`sed` 與 GNU diffutils 的 `diff`。
+- `tar`，`sed`，`grep`，`head`，`wc` 與 GNU diffutils 的 `diff`。
 - 連上網際網路。`pkgs.nix` 從 GitHub 取得 Nixpkgs，建置從 binary cache 下載相依，換版本一節另外從 GNU 的 mirror 下載原始碼。
 - 讀過 [覆寫套件與 overlay](/handbook/zh-tw/nix/advanced/concepts/overlays-and-overrides/) 與 [打包一個程式](/handbook/zh-tw/nix/basics/guides/package-a-program/)。
 
@@ -47,7 +47,7 @@ import nixpkgs {
 }
 ```
 
-`config` 與 `overlays` 都明確傳入。沒有傳入時，Nixpkgs 讀取 `~/.config/nixpkgs/config.nix` ([impure.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/impure.nix#L25-L40)) 與 `~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))，結果依使用者的設定而不同。
+`config` 與 `overlays` 都明確傳入。沒有傳入 `config` 時，Nixpkgs 先讀取 `$NIXPKGS_CONFIG` 指向的檔案，沒有這個檔案時讀取 `~/.config/nixpkgs/config.nix` ([impure.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/impure.nix#L25-L40))。沒有傳入 `overlays` 時，Nixpkgs 讀取 `~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))。兩者都讓結果依使用者的設定而不同。
 
 ## 產生 patch
 
@@ -143,6 +143,8 @@ error: Cannot build '/nix/store/fc90dw612y5vmdv9kxx32mdfwnjgmlm5-hello-2.12.3.dr
        > # FAIL:  1
        > make: *** [Makefile:5632: check] Error 2
 ```
+
+預期輸出省略了下列的行: 35 個路徑中 `gcc-16.2.0` 以外的路徑，`copying path` 與 `building` 開頭的下載與建置過程，錯誤中的 `Output paths:` 與輸出路徑，log 中的分隔線，值為 0 的 `# XFAIL`，`# XPASS` 與 `# ERROR` 三列，`See ./test-suite.log` 與 `Some test(s) failed` 開頭的說明，`make[1]` 到 `make[4]` 的訊息，以及最後提示以 `nix log` 讀取完整 log 的兩行。
 
 建置在執行測試時失敗: 7 個測試中有 1 個失敗，`make check` 以錯誤結束。Nixpkgs 的 `hello` 設定 `doCheck = true` ([package.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/he/hello/package.nix#L39))，所以預設的 `checkPhase` 執行 `make $checkTarget`，也就是套件的測試 ([The check phase](https://nixos.org/manual/nixpkgs/stable/#ssec-check-phase))。錯誤訊息只附上 log 的最後 25 行，看不出是哪個測試失敗。`nix log` 印出這次建置完整的 log，再以 `grep` 找出失敗的測試:
 
@@ -252,6 +254,8 @@ error: Cannot build '/nix/store/n8bpvknb3f29gyx73rv1h6kp0i71v2xs-hello-2.12.2.dr
        > lib/string.h:777:20: error: expected identifier or '(' before '_Generic'
        > make: *** [Makefile:2624: all] Error 2
 ```
+
+預期輸出省略了下列的行: 建置前的 `this derivation will be built` 與 `building` 開頭的行，錯誤中的 `Output paths:`，輸出路徑與 `Last 25 log lines:`，include 鏈中 `features.h:540` 與 `lib/stdlib.h:51` 以外的行，編譯器引用的原始碼行，重複出現的編譯錯誤，`make[1]` 與 `make[2]` 的訊息，以及最後提示以 `nix log` 讀取完整 log 的兩行。
 
 2.12.2 的原始碼在 `lib/` 中附帶的標頭檔，與這個 Nixpkgs 的 glibc 2.44 的標頭檔衝突，編譯失敗。舊的原始碼不一定能以這個 Nixpkgs 的編譯器與 glibc 建置。所以換版本分成兩步確認: 先確認 `src` 能取得且雜湊相符，再確認整個套件能建置。
 

@@ -12,7 +12,7 @@ lab:
 實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
 :::
 
-flake 的 `checks` 輸出中每個 derivation 都是一個 check，`nix flake check` 建置它們，全部建置成功才通過 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))。以 `runCommand` 寫的 check 在 sandbox 中執行幾行 shell 指令，成本是一次小型的建置。NixOS VM 測試也是 check，代價卻高得多: 建置前要取得 VM 的整個 NixOS 系統與 QEMU，每次執行都在 QEMU 中啟動 NixOS ([Running Tests](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests))，而且建置的機器要有 `kvm` 這個 system feature ([System Requirements](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests-requirements))。所以程式本身的行為以 `runCommand` 測試，只有要 service，帳號或網路才能觀察的行為才寫成 VM 測試。
+flake 的 `checks` 輸出中每個 derivation 都是一個 check，`nix flake check` 建置它們，全部建置成功才通過 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))。以 `runCommand` 寫的 check 在 sandbox 中執行幾行 shell 指令，成本是一次小型的建置。NixOS VM 測試也是 check，代價卻高得多: 建置前要取得 VM 的整個 NixOS 系統與 QEMU，每次執行都在 QEMU 中啟動 NixOS ([Running Tests](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests))，而且建置的機器要有 `kvm` 這個 system feature ([System Requirements](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests-requirements))。所以程式本身的行為以 `runCommand` 測試，只有要 service，帳號或網路才能觀察的行為才寫成 VM 測試。本頁讓 VM 測試使用 KVM 的作法，是把 `/dev/kvm` 的權限改成 `0666`，主機上的每個帳號因此都能開啟它。
 
 ## 先決條件
 
@@ -105,6 +105,8 @@ esac
 
 `runCommand` 的第三個參數是建置時執行的指令 ([runCommand](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-runCommand))。stdenv 以 `bash -e` 執行 builder ([make-derivation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/make-derivation.nix#L129-L133))，指令失敗時，建置就停在那裡。所以測試非 0 的結束碼時，先把 `status` 設為 0，以 `|| status=$?` 記下結束碼，再比較 `status`。`fail` 先印出哪一項不符，再以 1 結束，check 失敗時 log 中就有原因。
 
+`writeShellApplication` 預設開啟 bash 的 `errexit`，`nounset` 與 `pipefail` 選項 ([writeShellApplication](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeShellApplication))，`kv get` 依賴其中的 `pipefail`: 找不到 key 時 `grep` 以 1 結束，`pipefail` 讓整個管線以 1 結束，`if !` 才進入錯誤分支。把 `kv.sh` 包成沒有 `pipefail` 的腳本時，管線的結束碼是最後一個指令 `tail` 的 0 ([bash Pipelines](https://tiswww.case.edu/php/chet/bash/bash.html#lbAM))，`kv get` 找不到 key 也以 0 結束。
+
 ```sh
 git add kv.sh flake.nix
 nix flake check
@@ -147,7 +149,7 @@ error: Cannot build '/nix/store/…-kv-test.drv'.
        > FAIL: kv get size: exit 1, want 2
 ```
 
-log 的最後一行是 `fail` 印出的原因。以 `git restore` 從 index 取回 `git add` 時的 `kv.sh`，check 再次通過:
+輸出的開頭列出要建置的 2 個 derivation 與它們的 `building` 行，錯誤中 `Reason` 之後的 `Output paths` 與最後的 `For full logs, run:` 兩段，這裡都省略。log 的最後一行是 `fail` 印出的原因。以 `git restore` 從 index 取回 `git add` 時的 `kv.sh`，check 再次通過:
 
 ```sh
 git restore kv.sh
@@ -233,7 +235,7 @@ nix path-info --closure-size --human-readable .#checks.x86_64-linux.web.driver
 /nix/store/…-nixos-test-driver-web 2.1 GiB
 ```
 
-測試的過程記錄在建置 log 中。driver 在每個步驟結束時印出一行以 `(finished:` 開頭的訊息，記錄步驟花的時間 ([logger.py](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/test-driver/src/test_driver/logger.py#L259-L271)):
+測試的過程記錄在建置 log 中。driver 在每個步驟結束時印出一行以 `(finished: …)` 結尾的訊息，記錄步驟花的時間 ([logger.py](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/test-driver/src/test_driver/logger.py#L259-L271)):
 
 ```sh
 nix log .#checks.x86_64-linux.web | grep 'finished:'
@@ -374,7 +376,7 @@ got build log for 'git+file://…/check-lab#checks.x86_64-linux.web' from 'daemo
 
 一個 check 值得留，是因為它保護的行為壞掉時它會失敗。前面把結束碼改成 1 時，`kv` 的 check 就失敗了。比較一個產生的值與產生它的運算式的 check，值改變時預期值也跟著改變，check 照樣通過。只確認檔案存在的 check，在檔案內容錯誤時也通過。這類 check 只增加建置的時間。
 
-程式的輸出，結束碼與寫出的檔案都能在 sandbox 中觀察，以 `runCommand` 測試就夠了。VM 測試第一次要下載 634.0 MiB，建置 217 個 derivation，`driver` 的 closure 是 2.1 GiB。之後每次執行都要啟動 VM，KVM 下也要 14.673 秒。所以只有要 systemd 啟動 service，要多個帳號，或要 VM 之間的網路才能觀察的行為，才寫成 VM 測試。
+程式的輸出，結束碼與寫出的檔案都能在 sandbox 中觀察，以 `runCommand` 測試就夠了。本頁的執行中，VM 測試第一次要下載 634.0 MiB，建置 217 個 derivation，`driver` 的 closure 是 2.1 GiB。之後每次執行都要啟動 VM，KVM 下也要 14.673 秒。所以只有要 systemd 啟動 service，要多個帳號，或要 VM 之間的網路才能觀察的行為，才寫成 VM 測試。
 
 Nacre 的 [`checks/default.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/checks/default.nix#L73-L79) 以同樣的寫法測試一個錯誤的結束碼 (節錄)。它不必有一台真的機器，就確認程式在變更系統之前拒絕不支援的參數組合:
 
@@ -423,3 +425,5 @@ crw-rw---- 1 root kvm 10, 232 … /dev/kvm
 ```sh
 cd ~ && rm -rf ~/check-lab
 ```
+
+`~/check-lab` 中的 `result` 是 GC root，刪除後本頁下載與建置的路徑，包括 `driver` 的 2.1 GiB closure，留在 store 中，直到垃圾回收刪除它們，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/#垃圾回收)。

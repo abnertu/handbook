@@ -172,7 +172,7 @@ There are … unread and relevant news items.
 Read them by running the command "home-manager news".
 ```
 
-設定在上一次已經建置，這次只執行 activation。每一行 `Activating` 是 activation 的一步，`checkLinkTargets` 改名擋路的檔案，`installPackages` 把 `home-manager-path` 安裝到使用者 profile，`linkGeneration` 建立家目錄中的 symlink。最後兩行是 Home Manager 的 news，`…` 是還沒讀的則數，`home-manager news` 顯示它們。本頁不讀 news。
+設定在上一次已經建置，這次只執行 activation。`installing 'home-manager-path'` 之後還有一行建置 `user-environment` 的 `building` 行，這裡省略。每一行 `Activating` 是 activation 的一步，`checkLinkTargets` 改名擋路的檔案，`installPackages` 把 `home-manager-path` 安裝到使用者 profile，`linkGeneration` 建立家目錄中的 symlink。最後兩行是 Home Manager 的 news，`…` 是還沒讀的則數，`home-manager news` 顯示它們。本頁不讀 news。
 
 ## Home Manager 接管了什麼
 
@@ -292,7 +292,7 @@ Cleaning up orphan links from /home/lab
 Creating home file links in /home/lab
 ```
 
-只有 `home.packages` 改變，所以只重新建置三個 derivation: 套件的合成，activation 腳本，以及整個 generation。家目錄的檔案沒有改變，Nix 不重新建置 `home-manager-files`。這裡省略 `building` 行與其他的 `Activating` 行。
+只有 `home.packages` 改變，所以只重新建置三個 derivation: 套件的合成，activation 腳本，以及整個 generation。家目錄的檔案沒有改變，Nix 不重新建置 `home-manager-files`。這裡省略下載 `hello` 的 `copying path` 行，`building` 行，其他的 `Activating` 行，以及最後兩行 news。
 
 ```sh
 type -ap hello
@@ -336,7 +336,7 @@ Cleaning up orphan links from /home/lab
 Creating home file links in /home/lab
 ```
 
-沒有 `building` 行: 第 1 個 generation 的內容已經在 store 中。
+這裡同樣省略其他的 `Activating` 行。輸出中沒有 `building` 行: 第 1 個 generation 的內容已經在 store 中。
 
 ```sh
 home-manager generations
@@ -370,7 +370,7 @@ Activating uninstall
 uninstalling 'home-manager-path'
 ```
 
-`linkGeneration` 刪除舊的 symlink，`uninstall` 這一步從使用者 profile 移除 `home-manager-path`。
+這裡省略要建置的 5 個 derivation，`building` 行與其他的 `Activating` 行。省略的 `Activating installPackages` 之後是 `replacing old 'home-manager-path'` 與 `installing 'home-manager-path'`: 這一步先把這個 generation 的 `home-manager-path` 裝進使用者 profile。`linkGeneration` 刪除舊的 symlink，`uninstall` 這一步再從使用者 profile 移除 `home-manager-path`。
 
 ```sh
 find ~ -lname '/nix/store/*-home-manager-files/*'

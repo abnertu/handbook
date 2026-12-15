@@ -101,6 +101,8 @@ overlay 是一個有 `final` 與 `prev` 兩個參數的函式，回傳要新增�
 
      這時 overlay 只加入 `greet`，沒有改動 `cowsay`，`greet` 印出的是 `cowsay` 原本的圖案。
 
+     `flake.nix` 加入了 Git 但沒有 commit，所以讀取這個 flake 的每個 `nix` 指令都先印出 `warning: Git tree '…/nix-adv-lab02' is dirty`，`…` 是家目錄的路徑。第 4 步改了 `flake.nix` 而沒有再執行 `git add`，Nix 讀取工作目錄中改過的 `flake.nix`，也同樣印出這個警告。本頁的預期輸出省略這個警告，第一次求值建立 `flake.lock` 的訊息，建置時列出的 derivation 與要下載的路徑，以及 `copying path` 與 `building` 開頭的行。
+
   4. 在 overlay 中修改 `cowsay`。新的 `flake.nix` 在 overlay 中多了 `cowsay`，其他部分不變:
 
      {/* lab: file=flake.nix check=nix-parse */}

@@ -11,7 +11,7 @@ Nix 把每個套件放在 `/nix/store` 下自己的目錄，目錄名稱以一�
 
 store 路徑由三部分組成: store 目錄 (通常是 `/nix/store`)，20 bytes 的 digest，以及給人讀的名稱。digest 以 Nix32 編碼成 32 個字元，與名稱之間以 `-` 連接 ([Store Path](https://nix.dev/manual/nix/2.36/store/store-path.html))。
 
-Nixpkgs 的套件大多是 input addressing: 路徑由產生它的 derivation 決定，不是由輸出的內容決定。兩個內容相同的輸出，只要建置方式不同，路徑就不同 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。原始碼，相依套件，編譯旗標都算在建置方式內 ([Profiles](https://nix.dev/manual/nix/2.36/package-management/profiles.html))。
+Nixpkgs 的套件大多是 input addressing: 路徑由產生它的 derivation 決定，不是由輸出的內容決定。兩個內容相同的輸出，只要建置方式不同，路徑就不同 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。原始碼，相依套件，編譯旗標都算在建置方式內 ([Profiles](https://nix.dev/manual/nix/2.36/package-management/profiles.html))。例外是使用 content addressing 的輸出: 下載原始碼這類預先宣告雜湊的固定輸出的 derivation，以及要啟用實驗功能 `ca-derivations` 才能使用的 floating content addressing ([Content-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html))。
 
 ```sh
 nix eval --raw nixpkgs#hello.outPath

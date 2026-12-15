@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-16
 :::
 
 內建的 `derivation` 函式描述一個 store derivation，也就是一個建置步驟 ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html))。Nixpkgs 的 `stdenv.mkDerivation` 是用來代替直接呼叫它的函式 ([Using stdenv](https://nixos.org/manual/nixpkgs/stable/#sec-using-stdenv))。這個練習不用 Nixpkgs，只用 `derivation` 與 sandbox 中的 `/bin/sh` 建置一個檔案，再讓第二個 derivation 使用它。sandbox 預設有沒有 `/bin/sh`，依 Nix 的建置方式而定 ([sandbox-paths](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox-paths))。本手冊實測用官方安裝程式安裝的 Nix，它的 sandbox 中有 `/bin/sh`。
@@ -134,7 +134,7 @@ import { Steps } from '@astrojs/starlight/components';
      /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
      ```
 
-     新的輸出有新的路徑，舊的輸出還在 store 中。`result` 改指向新的輸出。
+     新的輸出有新的路徑，舊的輸出還在 store 中。`result` 改指向新的輸出。store 中有其他以 `-greeting` 結尾的路徑時，`ls` 也會列出它們。
 
   8. 在檔案開頭加一行註解，再算一次輸出路徑:
 
@@ -193,6 +193,7 @@ import { Steps } from '@astrojs/starlight/components';
       ```text
       /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
       /nix/store/7kyqli32h2m06cxfgh1g05zajzqz4w15-greeting-world
+      └───/nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
       ```
 
       `nix why-depends` 從第二個輸出畫出到第一個輸出的路徑。第二個輸出的內容含有第一個輸出的路徑，所以建置後 Nix 把它記為 reference。
@@ -213,12 +214,15 @@ nix path-info --recursive ./result-second
 
 ## 清理
 
-刪掉 `result` 連結後，從 GC root 到達不了這些輸出，`nix store delete` 才能刪除它們:
+練習建立了三個輸出: 第 5 步的輸出，以及 `result-second` 的 closure 中的兩個輸出。`/nix/store/*-greeting` 這類萬用字元也會選到 store 中其他以 `-greeting` 結尾的路徑，所以先把這三個路徑存進 `paths.txt`。第 5 步的輸出路徑由 `first.nix` 改回原本的內容後求出。刪掉 `result` 連結後，從 GC root 到達不了這些輸出，`nix store delete` 才能刪除它們:
 
 ```sh
 cd ~/nix-lab01
+sed -i 's/echo hello again >/echo hello >/' first.nix
+printf '%s\n' "$(nix eval --raw --file first.nix outPath)" >paths.txt
+nix path-info --recursive ./result-second >>paths.txt
 rm result result-second
-nix store delete /nix/store/*-greeting-world /nix/store/*-greeting
+xargs nix store delete <paths.txt
 cd ~ && rm -r ~/nix-lab01
 ```
 

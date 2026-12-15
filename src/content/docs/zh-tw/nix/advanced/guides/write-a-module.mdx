@@ -270,7 +270,7 @@ error: The option `service.configText' is read-only, but it's set multiple times
 - In `…/service-module/service.nix':
 ```
 
-錯誤列出兩個定義與它們所在的檔案。其他模組因此無法以自己的定義取代模組算出的值，連 `mkForce` 也不行。
+錯誤列出兩個定義與它們所在的檔案。其他模組因此無法以自己的定義取代模組算出的值，連 `mkForce` 也不行。預期輸出省略 `service.nix` 那一項之後的值，它是內容為 `port = 8443` 與 `users = alice,bob` 兩行的字串。
 
 ## 清理
 

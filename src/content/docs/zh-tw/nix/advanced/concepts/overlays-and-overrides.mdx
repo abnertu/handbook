@@ -9,7 +9,7 @@ Nixpkgs 中的 `jq` 是兩次函式呼叫的結果: `callPackage` 以套件集�
 
 ## 兩次函式呼叫
 
-`jq` 的 [`package.nix`](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/jq/jq/package.nix) 節錄如下。節錄保留函式的參數 (第 1 到 13 行)，`pname`，`version` 與 `src` (第 15 到 23 行)，以及 `buildInputs` (第 66 行)，省略其他屬性:
+`jq` 的 [`package.nix`](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/jq/jq/package.nix) 節錄如下。節錄保留函式的參數 (第 1 到 13 行)，`pname`，`version` 與 `src` (第 15 到 23 行)，`buildInputs` (第 66 行)，以及結束 `mkDerivation` 呼叫的 `})` (第 141 行)，省略其他屬性:
 
 {/* lab: parse=expr */}
 
@@ -32,6 +32,7 @@ stdenv.mkDerivation (finalAttrs: {
   pname = "jq";
   version = "1.8.2";
 
+  # Note: do not use fetchpatch or fetchFromGitHub to keep this package available in __bootPackages
   src = fetchurl {
     url = "https://github.com/jqlang/jq/releases/download/jq-${finalAttrs.version}/jq-${finalAttrs.version}.tar.gz";
     hash = "sha256-cbjW6PX+gfbG0NEQ44kiUfbOdu0JWr0xXibm4Rk6868=";
@@ -63,16 +64,18 @@ in
 {
   pkgs = import nixpkgs.outPath {
     system = "x86_64-linux";
+    config = { };
     overlays = [ ];
   };
   withOverlay = import nixpkgs.outPath {
     system = "x86_64-linux";
+    config = { };
     overlays = [ (import ./overlay.nix) ];
   };
 }
 ```
 
-`pkgs` 也傳入空的 `overlays`。沒有這個參數時，Nixpkgs 從 `<nixpkgs-overlays>`，`~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` 找出 overlay 套用 ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))，結果會受程式碼以外的檔案影響。
+兩個集合都傳入空的 `config`，`pkgs` 也傳入空的 `overlays`。沒有 `config` 時，Nixpkgs 讀取 `$NIXPKGS_CONFIG` 指向的檔案，沒有這個檔案時讀取 `~/.config/nixpkgs/config.nix` ([impure.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/impure.nix#L25-L40))。沒有 `overlays` 時，Nixpkgs 從 `<nixpkgs-overlays>`，`~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` 找出 overlay 套用 ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))。少了任何一個參數，結果都會受程式碼以外的檔案影響。
 
 ## override: 換掉函式的參數
 
@@ -106,7 +109,7 @@ nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.override { onigurumaSuport = f
        Did you mean onigurumaSupport?
 ```
 
-第一行的 `…` 省略錯誤前面的 Nix 錯誤堆疊。錯誤指向 store 中 Nixpkgs 原始碼的 `package.nix` 第 1 行，也就是函式參數的開頭，並提示正確的名稱。沒有 `...` 的函式在 Nixpkgs 更新後改了參數名稱時，舊的 `override` 也以同樣的錯誤停止，不會悄悄失去作用。代價是要讀 `package.nix` 才知道有哪些參數，Nixpkgs 沒有查詢套件選項的方法 ([Customising Packages](https://nixos.org/manual/nixos/stable/#sec-customising-packages))。維護者也不會測試每一種選項組合，改成非預設值的選項可能建置失敗 ([`<pkg>.override`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。
+第一行的 `…` 省略錯誤前面求值的堆疊。錯誤指向 store 中 Nixpkgs 原始碼的 `package.nix` 第 1 行，也就是函式參數的開頭，並提示正確的名稱。沒有 `...` 的函式在 Nixpkgs 更新後改了參數名稱時，舊的 `override` 也以同樣的錯誤停止，不會悄悄失去作用。代價是要讀 `package.nix` 才知道有哪些參數，Nixpkgs 沒有查詢套件選項的方法 ([Customising Packages](https://nixos.org/manual/nixos/stable/#sec-customising-packages))。維護者也不會測試每一種選項組合，改成非預設值的選項可能建置失敗 ([`<pkg>.override`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。
 
 ## overrideAttrs: 換掉 mkDerivation 的屬性
 
@@ -208,12 +211,12 @@ overlay 在建立套件集合時傳入，例如 `sets.nix` 的 `import nixpkgs.o
 
 ## final 與 prev
 
-Nixpkgs 自己的套件定義也是一層層 `self: super:` 形式的函式。它把使用者的 overlay 接在這些層之後，以 `lib.fix` 求出最後的集合 ([stage.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/stage.nix#L359-L381))。每一層以 `lib.extends` 接上，它的結果是 `prev // overlay final prev` ([lib/fixed-points.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/fixed-points.nix#L325-L334))。所以 overlay 的兩個參數是:
+Nixpkgs 自己的套件定義也是一層層 `self: super:` 形式的函式。使用者的 overlay 接在 Nixpkgs 的套件定義之後，只有 `stdenvOverrides` 這一層排在使用者的 overlay 後面，再以 `lib.fix` 求出最後的集合 ([stage.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/stage.nix#L359-L381))。每一層以 `lib.extends` 接上，它的結果是 `prev // overlay final prev` ([lib/fixed-points.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/fixed-points.nix#L325-L334))。所以 overlay 的兩個參數是:
 
 - `prev`: 前面各層的結果，包括 Nixpkgs 本身與排在前面的 overlay，不包括這個 overlay 與排在後面的 overlay ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。
 - `final`: `lib.fix` 的結果，也就是套用所有 overlay 之後的集合 (同上)。Nix 是惰性的，所以函式可以取用自己參與產生的結果，只要取用的部分不依賴它自己 ([fix](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.fixedPoints.fix))。
 
-`//` 以 overlay 傳回的屬性整個取代同名的屬性，不合併屬性內層的值 ([composeManyExtensions](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.fixedPoints.composeManyExtensions))。Nixpkgs 手冊因此建議: 要修改的套件與 `callPackage` 這類函式取自 `prev`，相依的套件取自 `final` ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。這樣排在後面的 overlay 對相依套件的修改也會生效。
+`//` 以 overlay 傳回的屬性整個取代同名的屬性，不合併屬性內層的值 ([composeManyExtensions](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.fixedPoints.composeManyExtensions))。Nixpkgs 手冊建議: 要修改的套件與 `callPackage` 這類函式取自 `prev`，相依的套件取自 `final` ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。這樣排在後面的 overlay 對相依套件的修改也會生效。
 
 下面的 `layers.nix` 不用 Nixpkgs 的套件，以字串代表套件，再以同樣的 `lib.fix` 與 `lib.extends` 組合三層:
 
@@ -280,7 +283,7 @@ nix eval --raw --file sets.nix withOverlay.jq.outPath
             3| }
 ```
 
-第一行的 `…` 省略錯誤前面的 Nix 錯誤堆疊，`…/overlay.nix` 中的 `…` 是讀者寫入 `overlay.nix` 的目錄。錯誤指向第 2 行的 `final.oniguruma`。
+第一行的 `…` 省略錯誤前面求值的堆疊，`…/overlay.nix` 中的 `…` 是讀者寫入 `overlay.nix` 的目錄。錯誤指向第 2 行的 `final.oniguruma`。
 
 `final` 中的其他名稱可以使用，`layers.nix` 的 `app` 就是這樣取得 `libfoo`。只有定義 `oniguruma` 本身時，要以 `prev.oniguruma` 取得前一層的值。
 

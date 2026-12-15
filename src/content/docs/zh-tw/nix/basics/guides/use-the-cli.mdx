@@ -45,7 +45,7 @@ Path:          /nix/store/plv709pf2qpqbqbzs22ymisasyxryy4k-source
 Revision:      ff8c1669a92f2e940794464130164ea73ed8c9a6
 ```
 
-`nix flake show` 列出 flake 的輸出。Nixpkgs 的套件在 `legacyPackages` 下，它太大，所以只顯示名稱:
+`nix flake show` 列出 flake 的輸出。下面的 `grep` 只留下第一層的輸出名稱。Nixpkgs 的套件在 `legacyPackages` 下，沒有加上 `--legacy` 時，`nix flake show` 不列出它的內容 ([nix flake show](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-show.html#opt-legacy)):
 
 ```sh
 nix flake show nixpkgs | grep -E '^(├|└)───'

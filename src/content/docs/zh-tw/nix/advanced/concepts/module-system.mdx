@@ -158,7 +158,7 @@ motd = "maintenance at 22:00";
        Use `lib.mkForce value` or `lib.mkDefault value` to change the priority on any of these definitions.
 ```
 
-第一行的 `…` 代表錯誤前面省略的幾行，路徑開頭的 `…` 是執行例子的帳號的家目錄 `/home/lab`，四個檔案放在其中的 `modsys` 目錄。錯誤列出兩個定義所在的檔案，並建議以 `lib.mkForce` 或 `lib.mkDefault` 改變其中一個的優先順序。把 `tools.nix` 的定義改成 `lib.mkForce "hello"` 後，它的優先順序是 50，`motd` 是 `hello`。
+第一行的 `…` 代表錯誤前面省略的幾行，路徑開頭的 `…` 是執行例子的帳號的家目錄 `/home/lab`，四個檔案放在其中的 `modsys` 目錄。錯誤列出兩個定義所在的檔案，並建議以 `lib.mkForce` 或 `lib.mkDefault` 改變其中一個的優先順序。`lib.mkForce` 要從模組的參數取得 `lib`，所以先把 `tools.nix` 改成 `{ lib, ... }:` 形式的函式，再把定義改成 `lib.mkForce "hello"`。改完後它的優先順序是 50，`motd` 是 `hello`。
 
 ## 條件: mkIf 與 mkMerge
 
@@ -238,6 +238,6 @@ nix eval --json --file eval.nix options.motd.files
 
 `…` 是家目錄 `/home/lab`。`web.nix` 的 `lib.mkDefault` 被丟棄，所以不在其中。
 
-`lib.mkForce` 丟棄同一個 option 所有數字較大的定義，不只是想蓋過的那一個。用在列表上時，其他模組加入的元素也一起消失: `tools.nix` 寫成 `packages = lib.mkForce [ "curl" ];` 後，`packages` 只剩 `curl`，`web.nix` 的 `nginx` 與 `host.nix` 的 `git` 都被丟棄。只想改變元素的先後時，用不丟棄任何定義的 `lib.mkBefore` 與 `lib.mkAfter`。
+`lib.mkForce` 丟棄同一個 option 所有數字較大的定義，不只是想蓋過的那一個。用在列表上時，其他模組加入的元素也一起消失: 函式形式的 `tools.nix` 寫成 `packages = lib.mkForce [ "curl" ];` 後，`packages` 只剩 `curl`，`web.nix` 的 `nginx` 與 `host.nix` 的 `git` 都被丟棄。只想改變元素的先後時，用不丟棄任何定義的 `lib.mkBefore` 與 `lib.mkAfter`。
 
 generation 只包含 store 中的程式與設定。store 以外的資料不屬於任何 generation，例如 PostgreSQL 預設放在 `/var/lib/postgresql/$psqlSchema` 的資料庫 ([Configuring](https://nixos.org/manual/nixos/stable/#module-services-postgres-configuring))，回復不會把它們還原成舊 generation 當時的內容。舊的 generation 被刪除後也不能再回復: `nix-collect-garbage -d` 刪除舊的 GC root，同時移除回復到它們的能力 ([Cleaning the Nix Store](https://nixos.org/manual/nixos/stable/#sec-nix-gc))。

@@ -35,7 +35,7 @@ set -eu
 cowsay "hello, ${1:-world}"
 ```
 
-`package.nix` 是一個函式，參數是它需要的套件。`callPackage` 從 Nixpkgs 找出同名的套件傳進來:
+`package.nix` 是一個函式，參數是它需要的套件。`callPackage` 從 Nixpkgs 找出同名的套件傳進來 ([callPackageWith](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.customisation.callPackageWith)):
 
 {/* lab: file=package.nix check=nix-parse */}
 
@@ -82,6 +82,8 @@ pkgs.callPackage ./package.nix { }
 ```
 
 ## 建置並執行
+
+`--file` 隱含 `--impure` ([nix build](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-file))，所以 `default.nix` 能使用 pure evaluation 中不存在的 `builtins.currentSystem`:
 
 ```sh
 nix build --file default.nix
@@ -166,6 +168,8 @@ nix path-info --recursive ./result | grep -E 'bash|cowsay|wrapper'
 
 `.greet-wrapped` 的直譯器是 `bash-interactive-5.3p20`，見上方 log 中 `interpreter directive changed` 那一行。Nixpkgs 的 `bash` 就是 `bash-interactive`，`bashInteractive` 是它的別名 ([all-packages.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/all-packages.nix#L2723-L2730))。
 
+`bash-5.3p20` 是 `greet` 本身的直譯器。`wrapProgram` 以 `#! @shell@ -e` 寫出 `greet` 的第一行 ([make-wrapper.sh 第 122 行](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/setup-hooks/make-wrapper.sh#L122))，`makeWrapper` 這個 setup hook 建置時把 `@shell@` 換成 `runtimeShell` ([all-packages.nix 第 708 到 725 行](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/all-packages.nix#L708-L725))。`runtimeShell` 來自 `bashNonInteractive`，它以 `interactive = false` 建置，名稱沒有 `-interactive` ([all-packages.nix 第 2720 到 2729 行](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/all-packages.nix#L2720-L2729)，[5.nix 第 37 行](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/shells/bash/5.nix#L37))。
+
 ## 放錯清單的相依
 
 非交叉編譯時，`stdenv` 預設容許相依放錯清單，執行時才需要的相依只放在 `nativeBuildInputs` 通常也能用。`strictDeps = true` 關閉這個容許，放錯時在建置中就失敗 ([strictDeps](https://nixos.org/manual/nixpkgs/stable/#var-stdenv-strictDeps))。把 `bash` 移到 `nativeBuildInputs`:
@@ -191,7 +195,7 @@ nix build --file default.nix
        > /nix/store/…-greet-0.1.0/bin/greet: /nix/store/…-greet-0.1.0/bin/.greet-wrapped: /usr/bin/env: bad interpreter: No such file or directory
 ```
 
-`fixupPhase` 以 `patchShebangs` 修正安裝的腳本，它的 `--host` 只找執行時可用的指令 ([patch-shebangs.sh](https://nixos.org/manual/nixpkgs/stable/#patch-shebangs.sh))。安裝的腳本需要的直譯器因此要放在 `buildInputs` ([Specifying dependencies](https://nixos.org/manual/nixpkgs/stable/#ssec-stdenv-dependencies-overview))。`strictDeps` 關閉了容許，只在 `nativeBuildInputs` 中的 `bash` 不算，所以 `#!/usr/bin/env bash` 沒有被修正。`fixupPhase` 本身沒有失敗，sandbox 中沒有 `/usr/bin/env`，錯誤到 install check 執行程式時才出現。
+`fixupPhase` 以 `patchShebangs --host` 修正 `out` 輸出中安裝的腳本 ([patch-shebangs.sh 第 156 到 168 行](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/setup-hooks/patch-shebangs.sh#L156-L168))。`--host` 只找執行時可用的指令 ([patch-shebangs.sh](https://nixos.org/manual/nixpkgs/stable/#patch-shebangs.sh))。安裝的腳本需要的直譯器因此要放在 `buildInputs` ([Specifying dependencies](https://nixos.org/manual/nixpkgs/stable/#ssec-stdenv-dependencies-overview))。`strictDeps` 關閉了容許，只在 `nativeBuildInputs` 中的 `bash` 不算，所以 `#!/usr/bin/env bash` 沒有被修正。`fixupPhase` 本身沒有失敗，sandbox 中沒有 `/usr/bin/env`，錯誤到 install check 執行程式時才出現。
 
 還原 `package.nix`:
 

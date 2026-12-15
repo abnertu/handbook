@@ -28,7 +28,7 @@ sidebar:
 
 | 語法 | 例子 | 結果 | 說明 |
 | --- | --- | --- | --- |
-| [`let`](https://nix.dev/manual/nix/2.36/language/syntax.html#let-expressions) | `let a = 1; in { inherit a; b = a + 1; }` | `{ a = 1; b = 2; }` | 繫結可以互相引用，名稱在 `let` 與 `in` 之後都可用 ([Nix language basics](https://nix.dev/tutorials/nix-language.html#let-in)) |
+| [`let`](https://nix.dev/manual/nix/2.36/language/syntax.html#let-expressions) | `let a = 1; b = a + 1; in b` | `2` | 繫結可以互相引用，名稱在 `let` 與 `in` 之後都可用 ([Nix language basics](https://nix.dev/tutorials/nix-language.html#let-in)) |
 | [`rec`](https://nix.dev/manual/nix/2.36/language/syntax.html#recursive-sets) | `rec { a = 1; b = a + 1; }` | `{ a = 1; b = 2; }` | 屬性可以引用同一個 set 的屬性 |
 | [`inherit`](https://nix.dev/manual/nix/2.36/language/syntax.html#inheriting-attributes) | `{ inherit x; }`，`{ inherit (s) x; }` | | 等於 `x = x;` 與 `x = s.x;` |
 | [`with`](https://nix.dev/manual/nix/2.36/language/syntax.html#with-expressions) | `with s; x + y` | | `s` 的屬性可以直接使用，但不遮住 `let` 與參數定義的名稱 |
@@ -116,7 +116,7 @@ in
 | [`throw`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-throw) | `throw "boom"` | 求值時以錯誤 `boom` 失敗 |
 | [`import`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-import) | `import ./greeting.nix` | 檔案中運算式的值 |
 
-下列內建值與函式依賴執行環境。`--expr` 與 flake 預設以 pure evaluation 求值，這時 `currentSystem` 不存在，`getEnv` 傳回 `""` 而不報錯 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))，`readFile` 只能讀取以雜湊指定的檔案，例如 flake 中的檔案，不能讀取 `--expr` 中的本機路徑 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。下表是加上 `--impure` 時的結果:
+下列內建值與函式依賴執行環境。`--expr` 與 flake 預設以 pure evaluation 求值。這時 `currentSystem` 不存在。pure evaluation 中，`getEnv` 傳回 `""` 而不報錯 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))。pure evaluation 中，`readFile` 只能讀取以雜湊指定的檔案，例如 flake 中的檔案，不能讀取 `--expr` 中的本機路徑 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。下表是加上 `--impure` 時的結果:
 
 | 內建值與函式 | `--impure` 時的例子 | 結果 |
 | --- | --- | --- |

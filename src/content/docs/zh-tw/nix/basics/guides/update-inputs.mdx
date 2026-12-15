@@ -188,7 +188,7 @@ sha256sum --check --quiet lock.sha256 && echo "flake.lock is unchanged"
 flake.lock is unchanged
 ```
 
-`path:` 讀取目錄目前的內容，不需要加入 Git，見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。不加 `--override-input` 時，`flake.lock` 中的 `mylib` 鎖定 v2 的 commit，所以沒有 commit 的修改不會出現在結果中。
+`path:` 讀取目錄目前的內容，不需要加入 Git。代價是 Nix 把整個目錄複製進 store，`mylib` 的 `.git` 也在其中 ([flake 的代價](/handbook/zh-tw/nix/basics/concepts/flakes/#代價))。Nix 求值時改從原位置讀取來源，但 `path:` 輸入不在這項改變的範圍內 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。不加 `--override-input` 時，`flake.lock` 中的 `mylib` 鎖定 v2 的 commit，所以沒有 commit 的修改不會出現在結果中。
 
 ## 清理
 

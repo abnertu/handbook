@@ -224,7 +224,7 @@ printf '%s\n' ':?' | nix repl 2>/dev/null | grep -E '^  :(lf|p|te),'
   :te, :trace-enable [bool]    Enable, disable or toggle showing traces for
 ```
 
-標準輸入不是終端機時，`nix repl` 逐行讀取指令，不顯示提示符號 ([repl-interacter.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libcmd/repl-interacter.cc#L215-L224))。下面以管線送入指令，直接執行 `nix repl` 再逐行輸入也一樣。這段指令載入目前目錄的 flake，列出 derivation 收到的屬性，再單獨以整數與字串呼叫 `banner.nix` 的函式:
+標準輸入不是終端機時，`nix repl` 逐行讀取指令，不顯示提示符號 ([repl-interacter.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libcmd/repl-interacter.cc#L215-L224))。下面以管線送入指令。這段指令載入目前目錄的 flake，列出 derivation 收到的屬性，再單獨以整數與字串呼叫 `banner.nix` 的函式:
 
 ```sh
 printf '%s\n' \
@@ -271,9 +271,9 @@ error:
        error: expected an integer but found a string: "2"
 ```
 
-`:lf .` 加入的 10 個變數是 flake 的輸出 `packages`，`inputs`，以及 `sourceInfo` 這類 metadata，所以可以直接寫 `packages.x86_64-linux.default` 與 `inputs.nixpkgs.lib`。
+`:lf .` 加入的 10 個變數是 flake 的輸出 `packages`，它的 `inputs`，以及 `sourceInfo` 這類 metadata，所以可以直接寫 `packages.x86_64-linux.default` 與 `inputs.nixpkgs.lib`。
 
-`drvAttrs` 是傳給 `derivation` 的屬性 ([derivation.nix](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops/derivation.nix#L29-L44))。實際的列表有 34 個名稱，上面只保留其中 6 個。`stdenv.mkDerivation` 加上了 `cmakeFlags` 這類 `package.nix` 沒有寫的屬性，`banner` 也在其中。`derivation` 把這類屬性當成環境變數傳給 builder ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html#optional))，所以 `buildPhase` 能讀取 `$banner`。
+`drvAttrs` 是傳給 `derivation` 的屬性 ([derivation.nix](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops/derivation.nix#L29-L44))。實際的列表有 34 個名稱，上面只保留其中 6 個。列表中有 `package.nix` 寫的 `banner`，也有 `stdenv.mkDerivation` 加上的 `cmakeFlags` 這類 `package.nix` 沒有寫的屬性。`derivation` 把這類屬性當成環境變數傳給 builder ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html#optional))，所以 `buildPhase` 能讀取 `$banner`。
 
 函式收到整數時回傳 `"== test =="`，收到字串時得到同樣的錯誤。在 repl 直接呼叫函式時，堆疊的外層比較少，`banner.nix` 的位置在截斷之前就出現。所以要改的是 `package.nix` 傳入的值，不是 `banner.nix`。把 `width` 改成整數，再求出 `banner`:
 
@@ -346,7 +346,7 @@ check failed: test/actual.txt differs from test/expected.txt
 
 ## 保留建置目錄: --keep-failed
 
-`--keep-failed` 在建置失敗時保留建置目錄，並印出它的路徑 ([--keep-failed](https://nix.dev/manual/nix/2.36/command-ref/opt-common.html#opt-keep-failed))。建置目錄預設在 `/nix/var/nix/builds` 之下 ([build-dir](https://nix.dev/manual/nix/2.36/store/types/local-store.html#store-local-store-build-dir))。下面加上 `-L` 一起執行。Nix 把 log 與錯誤印在標準錯誤，`2>&1 | tee` 把它們同時存進 `build.log`:
+`--keep-failed` 在建置失敗時保留建置目錄，並印出它的路徑 ([--keep-failed](https://nix.dev/manual/nix/2.36/command-ref/opt-common.html#opt-keep-failed))。建置目錄預設在 `/nix/var/nix/builds` 之下 ([build-dir](https://nix.dev/manual/nix/2.36/store/types/local-store.html#store-local-store-build-dir))。下面加上 `-L` 一起執行。Nix 把 log 與錯誤印在 stderr，`2>&1 | tee` 把它們同時存進 `build.log`:
 
 ```sh
 nix build -L --keep-failed 2>&1 | tee build.log
@@ -366,7 +366,7 @@ note: keeping build directory "/nix/var/nix/builds/nix-…/build"
 error: Cannot build '/nix/store/hfdq25abjc7pwsnn58vizdmahzy7klk8-report-0.2.0.drv'.
 ```
 
-`-L` 印出的每一行前面有 `report>`。`note: keeping build directory` 之後是保留的目錄。`nix-…` 的 `…` 是行程編號與一個計數器，每次建置都不同 ([file-system.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libutil/file-system.cc#L539-L545))，下面的輸出也一樣。從 `build.log` 取出路徑，列出目錄與測試目錄的內容:
+輸出的開頭還有要建置的 derivation 與 `building` 行，`error: Cannot build` 之後還有與上一節相同的 `Reason` 到 `nix log` 的各行，這裡都省略。`-L` 印出的每一行前面有 `report>`。`note: keeping build directory` 之後是保留的目錄。`nix-…` 的 `…` 是行程編號與一個計數器，每次建置都不同 ([file-system.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libutil/file-system.cc#L539-L545))，下面的輸出也一樣。從 `build.log` 取出路徑，列出目錄與測試目錄的內容:
 
 ```sh
 kept=$(grep -o '/nix/var/nix/builds/[^"]*' build.log)

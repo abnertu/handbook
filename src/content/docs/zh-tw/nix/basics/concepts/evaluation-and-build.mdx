@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-`nix build` 分兩個階段。求值 (evaluation) 執行 Nix 語言，得到 derivation 並寫進 store，手冊稱為 instantiation。建置執行 derivation 的 builder，得到輸出，手冊稱為 realisation ([Glossary](https://nix.dev/manual/nix/2.36/glossary.html#gloss-instantiate))。兩個階段的輸入，限制與錯誤都不同，看出錯誤出在哪個階段，就知道要改哪裡。
+`nix build` 分兩個階段。求值 (evaluation) 執行 Nix 語言，得到 derivation 並寫進 store，手冊稱為 instantiation ([Glossary](https://nix.dev/manual/nix/2.36/glossary.html#gloss-instantiate))。建置執行 derivation 的 builder，得到輸出。手冊把取得輸出稱為 realisation，方式是建置，或從 substituter 下載 ([Glossary](https://nix.dev/manual/nix/2.36/glossary.html#gloss-realise))。兩個階段的輸入，限制與錯誤都不同，看出錯誤出在哪個階段，就知道要改哪裡。
 
 ## 求值得到 derivation
 

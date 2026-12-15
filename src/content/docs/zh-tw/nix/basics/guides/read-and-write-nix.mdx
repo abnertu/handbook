@@ -108,7 +108,7 @@ nix eval --expr 'rec { a = 1; b = a + 1; }'
 { a = 1; b = 2; }
 ```
 
-`rec` 的 set 中，每個屬性都遮住外面同名的變數。`let` 把可以互相引用的名稱與輸出的 set 分開，比較容易看出一個名稱來自哪裡。
+`rec` 的 set 中，每個屬性都遮住外面同名的變數 ([Recursive sets](https://nix.dev/manual/nix/2.36/language/syntax.html#recursive-sets))。`let` 把可以互相引用的名稱與輸出的 set 分開，比較容易看出一個名稱來自哪裡。
 
 ## 函式
 
@@ -272,7 +272,7 @@ error: boom
 }
 ```
 
-`--file` 求出檔案的值，`--apply` 再對這個值套用一個函式:
+`--file` 求出檔案的值，`--apply` 再對這個值套用一個函式。`--file` 隱含 `--impure`，所以可以讀取本機的檔案 ([nix eval](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-file)):
 
 ```sh
 nix eval --file greeting.nix --apply 'f: f { name = "lab"; }'
@@ -304,7 +304,7 @@ nix eval --impure --expr '(import ./greeting.nix { name = "lab"; }).greeting'
 "hello, lab"
 ```
 
-flake 也以 pure evaluation 求值，但可以讀取 flake 自己的檔案，所以 flake 中的檔案以相對路徑 `import`，不需要 `--impure` ([flake](/handbook/zh-tw/nix/basics/concepts/flakes/))。
+flake 也以 pure evaluation 求值。pure evaluation 允許讀取以雜湊指定的檔案 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))，Nix 計算 flake 整個檔案樹的雜湊，flake 自己的檔案因此也在其中 ([flake 的代價](/handbook/zh-tw/nix/basics/concepts/flakes/#代價))。所以 flake 中的檔案以相對路徑 `import`，不需要 `--impure`。
 
 ## 清理
 

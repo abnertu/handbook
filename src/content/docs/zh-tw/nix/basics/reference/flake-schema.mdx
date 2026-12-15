@@ -10,7 +10,7 @@ flake 的輸出是一個 attribute set，`nix build`，`nix run`，`nix develop`
 
 ## 輸出
 
-`nix flake check` 求出每個輸出，確認它的型別 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))，並建置 `checks` 中的 derivation。
+`nix flake check` 求出每個輸出，確認它的型別 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))，並建置 `checks` 中的 derivation。輸出能從 substituter 下載的 check 不建置也不下載，因為 `nix flake check` 只確認 check 能建置 ([flake.cc 第 816 到 830 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/nix/flake.cc#L816-L830))。
 
 | 輸出 | 型別 | 使用它的地方 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ flake 的輸出是一個 attribute set，`nix build`，`nix run`，`nix develop`
 | `legacyPackages.<system>.<name>` | 巢狀的 attribute set，Nixpkgs 以它提供套件 | 與 `packages` 相同，順序在 `packages` 之後 |
 | `apps.<system>.<name>` | `{ type = "app"; program = "<路徑>"; }` | `nix run` |
 | `devShells.<system>.<name>` | derivation，通常以 `mkShell` 建立 | `nix develop` |
-| `checks.<system>.<name>` | derivation | `nix flake check` 建置它們 |
+| `checks.<system>.<name>` | derivation | `nix flake check` 建置它們，能下載的除外 |
 | `formatter.<system>` | derivation，例如 `nixfmt-tree` | `nix fmt` |
 | `overlays.<name>` | Nixpkgs overlay，`final: prev: { … }` | 其他 flake 以它修改 Nixpkgs |
 | `nixosModules.<name>` | NixOS 模組 | NixOS 設定 |
@@ -87,7 +87,7 @@ git+file:///home/lab/schema
     └───default: template: A starting point
 ```
 
-在這個 flake 中，`nix run . -- moo` 執行 `cowsay`，`nix build` 建置 `hello`，`nix develop` 的環境有 `jq`。
+在這個 flake 中，`nix run . -- moo` 執行 `cowsay`，`nix build` 得到 `hello`，`nix develop` 的環境有 `jq`。`checks.x86_64-linux.hello` 能從 substituter 下載，所以 `nix flake check` 印出 `running 0 flake checks...`，沒有下載 `hello`。本頁執行時，之後的 `nix build` 才下載它。
 
 ## 指令找屬性的順序
 
