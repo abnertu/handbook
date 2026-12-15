@@ -1,0 +1,73 @@
+---
+title: "Nix 基礎"
+description: 從 store 與 derivation 開始，讀寫 Nix 語言，使用 nix 指令，打包一個程式，寫出有 check 的 flake 並更新它的輸入。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Nix 把每個建置結果放在 `/nix/store` 中以雜湊命名的目錄，建置完成後不再改變 ([Introduction](https://nix.dev/manual/nix/2.36/introduction.html))。所以同一個套件的多個版本可以並存，切換或回復版本也不會覆寫既有的檔案。代價是 Nix 有自己的語言與 store，讀懂一個 `flake.nix` 之前要先學會這兩者。
+
+## Nix，Nixpkgs 與 NixOS
+
+這三個名稱指不同的東西:
+
+- **Nix** 是套件管理器，包括 Nix 語言，store 與 `nix` 指令 ([Introduction](https://nix.dev/manual/nix/2.36/introduction.html))。
+- **Nixpkgs** 是給 Nix 使用的套件集合，以 Nix 語言寫成，放在 `nixpkgs` repository 中 ([Nixpkgs Reference Manual](https://nixos.org/manual/nixpkgs/stable/))。
+- **NixOS** 是以 Nix 為基礎的 Linux 發行版，它也以 Nix 管理系統設定，例如 `/etc` 中的設定檔 ([Introduction](https://nix.dev/manual/nix/2.36/introduction.html))。
+
+本手冊在一般的 Linux 發行版上使用 Nix 與 Nixpkgs，不安裝 NixOS。
+
+## 讀者
+
+本手冊寫給會使用 Linux shell 與 Git，想以 Nix 取得工具，打包程式或寫 flake 的開發者。讀完後，你能讀懂並寫出一個有 `packages`，`devShells` 與 `checks` 的 flake，說明 store，derivation 與求值各自是什麼，並能更新 flake 的輸入。
+
+## 適用版本
+
+本手冊的可執行頁面在 Debian 13.8 VM 中實機執行，最後執行日期為 2026-12-15。Nix 以官方安裝程式的 `--daemon` 做多使用者安裝 ([Multi User Installation](https://nix.dev/manual/nix/2.36/installation/installing-binary.html#multi-user-installation))，sandbox 是啟用的:
+
+| 軟體 | 版本 |
+| --- | --- |
+| Nix | 2.36.1 |
+| Nixpkgs | `nixos-26.11` 分支的 commit `ff8c1669a92f2e940794464130164ea73ed8c9a6` |
+
+頁面中的 flake 都把 `nixpkgs` 固定在這個 commit，結果才與頁面相同。每個操作指南與實作練習開頭的驗證區塊記錄該頁實際執行的環境與版本。
+
+:::caution[版本差異]
+`nix` 指令與 flake 仍是 Nix 的實驗功能 ([nix-command](https://nix.dev/manual/nix/2.36/development/experimental-features.html#xp-feature-nix-command)，[flakes](https://nix.dev/manual/nix/2.36/development/experimental-features.html#xp-feature-flakes))，輸出與錯誤訊息會隨 Nix 的版本改變。內容與你的環境不符時，以頁面中連結的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 **概念**，從 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/) 開始，再讀求值與建置，以及 flake。
+2. 依 **操作指南** 讀寫 Nix 語言，使用 `nix` 指令，打包一個程式，寫一個 flake，最後更新它的輸入。
+3. 需要查詢語法或 flake 的輸出時使用 **參考**。
+4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+
+<CardGrid>
+  <LinkCard title="store 與 derivation" description="store 路徑怎麼算出來，derivation 記載了什麼，closure 與回復。" href="/handbook/zh-tw/nix/basics/concepts/store-and-derivations/" />
+
+  <LinkCard title="寫一個 flake" description="從空目錄寫出有 packages，devShells，checks 與 formatter 的 flake。" href="/handbook/zh-tw/nix/basics/guides/write-a-flake/" />
+
+  <LinkCard title="Nix 語言速查" description="型別，語法，運算子與常用內建函式。" href="/handbook/zh-tw/nix/basics/reference/language-cheatsheet/" />
+
+  <LinkCard title="練習 1: 第一個 derivation" description="不用 Nixpkgs 寫出 derivation，觀察 store 路徑何時改變。" href="/handbook/zh-tw/nix/basics/labs/01-first-derivation/" />
+</CardGrid>
+
+學完本手冊後，[Nix 進階](/handbook/zh-tw/nix/advanced/) 說明模組系統，覆寫套件，check 與 CI。
+
+## 本手冊不涵蓋
+
+- NixOS 的安裝與管理。
+- 沒有 flake 的舊式工作流程，例如 channel 與 `nix-env`。[flake](/handbook/zh-tw/nix/basics/concepts/flakes/) 只說明兩者的差別。
+- 自建 binary cache，遠端建置，`nix-darwin` 與交叉編譯。
+
+## 參考來源
+
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
+
+- [Nix Reference Manual 2.36](https://nix.dev/manual/nix/2.36/)，特別是 [Nix 語言](https://nix.dev/manual/nix/2.36/language/) 與 [nix 指令](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix.html)
+- [Nixpkgs Reference Manual](https://nixos.org/manual/nixpkgs/stable/)
+- [nix.dev](https://nix.dev/)

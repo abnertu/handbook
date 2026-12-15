@@ -25,6 +25,8 @@ The home page of the published site at <https://abnertu.github.io/handbook/>.
 | Containers | Container engines: Docker and Podman | <https://abnertu.github.io/handbook/zh-tw/containers/engines/> |
 | Containers | Compose: multi-container applications | <https://abnertu.github.io/handbook/zh-tw/containers/compose/> |
 | Virtualization | QEMU and KVM: virtual machines | <https://abnertu.github.io/handbook/zh-tw/virtualization/qemu-kvm/> |
+| Nix | Nix basics | <https://abnertu.github.io/handbook/zh-tw/nix/basics/> |
+| Nix | Nix advanced | <https://abnertu.github.io/handbook/zh-tw/nix/advanced/> |
 
 ## Install
 

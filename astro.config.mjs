@@ -137,6 +137,57 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Nix',
+					items: [
+						{
+							label: 'Nix 基礎',
+							collapsed: true,
+							items: [
+								{ slug: 'nix/basics' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'nix/basics/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'nix/basics/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'nix/basics/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'nix/basics/labs' } }],
+								},
+							],
+						},
+						{
+							label: 'Nix 進階',
+							collapsed: true,
+							items: [
+								{ slug: 'nix/advanced' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'nix/advanced/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'nix/advanced/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'nix/advanced/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'nix/advanced/labs' } }],
+								},
+							],
+						},
+					],
+				},
+				{
 					label: '貢獻指南',
 					items: [{ autogenerate: { directory: 'contributing' } }],
 				},

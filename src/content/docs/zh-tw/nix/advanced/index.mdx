@@ -1,0 +1,65 @@
+---
+title: "Nix 進階"
+description: 以模組系統組合設定，以 override 與 overlay 修改套件，除錯求值與建置，寫出 check 與 VM 測試，在 CI 中執行它們，並以 Home Manager 管理家目錄。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+NixOS 與 Home Manager 的設定都由模組系統求值，覆寫 Nixpkgs 的套件也要經過 override 或 overlay。只用別人寫好的模組與套件時，這些都看不到。自己寫模組，修改套件，或要解釋一次建置為什麼沒有命中 binary cache 時，就要知道它們怎麼運作。
+
+## 讀者
+
+本手冊寫給讀完 [Nix 基礎](/handbook/zh-tw/nix/basics/)，會寫 flake 的開發者與維運人員。讀完後，你能以 `lib.evalModules` 寫出有型別與 assertion 的模組，以 overlay 修改一個套件並確認 closure 的變化，寫出會在 CI 中執行的 check，並能解釋建置為什麼沒有命中 binary cache。
+
+## 適用版本
+
+本手冊的可執行頁面在 Debian 13.8 VM 中實機執行，最後執行日期為 2026-12-15。Nix 以官方安裝程式做多使用者安裝，sandbox 是啟用的:
+
+| 軟體 | 版本 |
+| --- | --- |
+| Nix | 2.36.1 |
+| Nixpkgs | `nixos-26.11` 分支的 commit `ff8c1669a92f2e940794464130164ea73ed8c9a6` |
+| Home Manager | `release-26.11` 分支的 commit `3be7d9ff828ecc71ea5f1228ccaa235e59c510a0` |
+
+每一頁開頭的驗證區塊記錄該頁實際執行的環境與版本。[在 CI 中使用 Nix](/handbook/zh-tw/nix/advanced/guides/nix-in-ci/) 的 workflow 以 actionlint 檢查，workflow 中的 Nix 指令在 VM 中執行，workflow 本身沒有在 GitHub 上執行。
+
+:::caution[版本差異]
+`lib` 的函式與 Home Manager 的 option 會隨 Nixpkgs 與 Home Manager 的版本改變。內容與你的環境不符時，以頁面中連結的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 **概念**，從 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/) 開始，再讀覆寫套件與 overlay，以及可重現性與 binary cache。
+2. 依 **操作指南** 寫一個模組，修補與覆寫套件，除錯求值與建置，寫 check 與 VM 測試，在 CI 中執行它們，最後以 Home Manager 管理家目錄。
+3. 需要查詢 `lib` 的函式或 option 的型別時使用 **參考**。
+4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+
+<CardGrid>
+  <LinkCard title="模組系統" description="option 的宣告與定義，合併，優先順序與 generation。" href="/handbook/zh-tw/nix/advanced/concepts/module-system/" />
+
+  <LinkCard title="寫 check 與 VM 測試" description="以 runCommand 測試程式，以 runNixOSTest 在 VM 中測試服務。" href="/handbook/zh-tw/nix/advanced/guides/write-checks-and-vm-tests/" />
+
+  <LinkCard title="lib 函式與 option 型別速查" description="模組系統的函式，常用的 lib 函式與 option 型別的合併。" href="/handbook/zh-tw/nix/advanced/reference/lib-functions/" />
+
+  <LinkCard title="練習 1: 從零寫模組" description="寫兩個互相設定的模組，觀察合併與優先順序。" href="/handbook/zh-tw/nix/advanced/labs/01-module-from-scratch/" />
+</CardGrid>
+
+## 本手冊不涵蓋
+
+- NixOS 的安裝與管理。系統設定的模型只在 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/) 說明。
+- 自建 binary cache 與遠端建置。
+- 內容定址的 derivation，`nix-darwin` 與交叉編譯。
+- 以 Nix 建置容器映像檔。
+
+## 參考來源
+
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
+
+- [Nix Reference Manual 2.36](https://nix.dev/manual/nix/2.36/)
+- [Nixpkgs Reference Manual](https://nixos.org/manual/nixpkgs/stable/)，特別是 [overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays) 與 [`lib` 的函式](https://nixos.org/manual/nixpkgs/stable/#chap-functions)
+- [NixOS Manual](https://nixos.org/manual/nixos/stable/)，特別是 [模組的寫法](https://nixos.org/manual/nixos/stable/#sec-writing-modules)
+- [Home Manager Manual](https://nix-community.github.io/home-manager/)
+- [GitHub Actions 文件](https://docs.github.com/en/actions)
