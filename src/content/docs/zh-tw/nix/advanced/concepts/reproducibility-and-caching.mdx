@@ -1,0 +1,357 @@
+---
+title: 可重現性與 binary cache
+description: Nix 以 derivation 算出 store 路徑，再以這個路徑向 substituter 查詢建置好的結果。本頁說明 input addressing，什麼會改變路徑，substituter 的查詢與簽章，不純的來源，以及如何檢查建置能否重現。
+sidebar:
+  order: 3
+---
+
+本手冊的 VM 執行 `nix build nixpkgs#hello` 時，Nix 從 substituter 下載 1 個路徑 (63.4 KiB)，沒有建置任何東西。在 `hello` 加上一個建置過程不讀取的屬性之後，同一個建置要先下載 36 個路徑 (85.5 MiB)，也就是建置工具與原始碼，再在本機建置 `hello`。Nix 以 store 路徑向 substituter 查詢，而 store 路徑由 derivation 決定，不由輸出的內容決定 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。所以除了固定輸出的 derivation (見下文)，任何一個輸入改變，這個套件與相依它的每個套件都得到新的路徑，除非有人已經建置並上傳過這些路徑，否則全部要在本機建置。substituter 的另一個代價是信任: Nix 不能從內容驗證這種路徑，只檢查簽章，所以 `trusted-public-keys` 中的每一把公鑰，都讓它的持有者能提供這種路徑的內容。Nix 也不保證建置可以重現，它只假設相同的 derivation 產生相同的輸出 ([purity](https://nix.dev/manual/nix/2.36/glossary.html#gloss-purity))。
+
+## input addressing
+
+以 input addressing 決定路徑時，輸出的 store 路徑是產生它的 derivation 的函數，與輸出的內容無關。兩個內容相同的輸出，只要產生的方式不同，路徑就不同 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。store 路徑的組成見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+計算路徑時，Nix 把 derivation 以 ATerm 格式序列化後取 SHA-256，再與輸出名稱，store 目錄與名稱一起算出路徑中的 digest ([Store Path Specification](https://nix.dev/manual/nix/2.36/protocols/store-path.html#fingerprint))。derivation 記載名稱，輸入，系統類型，以及 builder 的執行檔，參數與環境變數 ([Store Derivation](https://nix.dev/manual/nix/2.36/store/derivation/index.html#parts-of-a-derivation))。原始碼與相依套件都是它的輸入。其中任何一項改變，路徑就改變，例外是下一節的固定輸出 derivation。
+
+本手冊的 VM 以固定的 Nixpkgs 求出四種 `hello`，沒有建置。表中是每個路徑 digest 的前 8 個字元:
+
+| `hello` | `hello` 的 derivation | `src` 的 derivation | `src` 的輸出 | `hello` 的輸出 |
+| --- | --- | --- | --- | --- |
+| 原本的 | `h3xwlj5r` | `sn2nkas2` | `wj7phsmi` | `s8pga4pj` |
+| 加上屬性 `DEMO = 1` | `cn4l351f` | `sn2nkas2` | `wj7phsmi` | `8r5llif1` |
+| `src` 改用另一個網址 | `lil6n3pl` | `ylq5nsj3` | `wj7phsmi` | `s8pga4pj` |
+| `aarch64-linux` 的 | `an6c8idf` | `kpd5vvfv` | `wj7phsmi` | `b318wvbl` |
+
+`DEMO` 是傳給 builder 的屬性，沒有任何建置步驟讀取它，但 `hello` 的 derivation 與輸出路徑都變了，`src` 的兩個路徑則沒有變。`aarch64-linux` 的 `hello` 是另一個 `system` 的 derivation，連 `src` 的 derivation 都不同。
+
+相依套件的輸出路徑也記載在 derivation 中，所以一個套件的路徑改變後，相依它的每個套件跟著改變，一路傳到最上層 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))。[覆寫套件與 overlay](/handbook/zh-tw/nix/advanced/concepts/overlays-and-overrides/) 以 overlay 修改 oniguruma 之後，`jq` 也要在本機建置。
+
+## 固定輸出的 derivation 是例外
+
+上表第三列以另一個網址下載同一個檔案，宣告同一個雜湊:
+
+{/* lab: parse=expr free=pkgs */}
+
+```nix
+pkgs.hello.overrideAttrs (o: {
+  src = pkgs.fetchurl {
+    url = "https://example.org/hello-2.12.3.tar.gz";
+    hash = o.src.outputHash;
+  };
+})
+```
+
+`src` 與 `hello` 的 derivation 都變了，兩者的輸出路徑都沒有變。四列的 `src` 輸出都是 `/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz`，`aarch64-linux` 的也一樣。`fetchurl` 產生固定輸出的 derivation，它的輸出路徑只由名稱，宣告的雜湊與雜湊的方式決定 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/)。計算 `hello` 的路徑時，Nix 把固定輸出的輸入換成它的 content address，不使用產生它的 derivation 的路徑 ([Input masking](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html#input-masked-drv))。所以換下載網址或 mirror 列表，不會讓相依的套件重新建置。手冊以 glibc 為例: Linux 上幾乎所有套件都相依 glibc，如果改了它的原始碼網址就要全部重新建置，代價太大，而這個改變不會影響任何結果 ([Design rationale](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#design-rationale))。
+
+一般的 derivation 也可以讓輸出使用 content addressing，輸出的內容沒變時，相依它的套件就不必重新建置。這是 Nix 2.36 的實驗功能 `ca-derivations`，要在 `experimental-features` 中啟用 ([ca-derivations](https://nix.dev/manual/nix/2.36/development/experimental-features.html#xp-feature-ca-derivations)，[Floating content-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#floating))。
+
+## substituter 的查詢
+
+substituter 是 Nix 用來取得 store 物件，以免自己建置的另一個 store，通常是 binary cache ([substituter](https://nix.dev/manual/nix/2.36/glossary.html#gloss-substituter))。binary cache 以 `.narinfo` 檔存放每個 store 物件的 metadata 與簽章，內容放在壓縮過的 NAR 檔 ([Binary Cache](https://nix.dev/manual/nix/2.36/protocols/binary-cache/index.html))。`.narinfo` 以 store 路徑的 digest 命名 ([.narinfo Format](https://nix.dev/manual/nix/2.36/protocols/binary-cache/narinfo.html))，所以 Nix 算出路徑後就能查詢: 檔案存在就下載，不存在就建置 ([Transparent source/binary deployment](https://nix.dev/manual/nix/2.36/introduction.html#transparent-sourcebinary-deployment))。
+
+`substituters` 列出要查詢的 store，依各自的 priority 排序，數字小的先查。預設只有 priority 40 的 `https://cache.nixos.org` ([substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-substituters))。`nix.conf` 沒有設定下列各鍵時，Nix 使用這些預設值:
+
+```sh
+for k in substituters trusted-substituters trusted-public-keys require-sigs trusted-users secret-key-files; do
+  printf '%s = ' "$k"
+  nix config show "$k"
+done
+```
+
+```text
+substituters = https://cache.nixos.org/
+trusted-substituters =
+trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+require-sigs = true
+trusted-users = root
+secret-key-files =
+```
+
+`trusted-substituters` 與 `secret-key-files` 預設是空的。`hello` 的路徑是 `/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3`，它在 `cache.nixos.org` 上的 `.narinfo`:
+
+```sh
+curl -s https://cache.nixos.org/s8pga4pj15p7yhx2ksgcy12rif9xqbrc.narinfo
+```
+
+```text
+StorePath: /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+URL: nar/1kwxq00ck0jzwavwq4zm0p4zj725csbr7a4h7c5vz1myw5vr67fs.nar.zst
+Compression: zstd
+FileHash: sha256:1984jm6a0iz1yhbn60baj61318j2kz97pszy023aslmhirjra1i3
+FileSize: 64920
+NarHash: sha256:1kwxq00ck0jzwavwq4zm0p4zj725csbr7a4h7c5vz1myw5vr67fs
+NarSize: 279592
+References: fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79 s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+Deriver: h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.drv
+Sig: cache.nixos.org-1:poBkYlBuY9VKbTiwDOcXsfgDBWijzTFL0TXBxLi2MSLoAAbCOAtAoawD/kIs1EVA7wENBwfFnP1EXxP+I/N9Bw==
+```
+
+`StorePath` 是完整的路徑，`URL` 是 NAR 檔的位置，`FileSize` 是下載的大小，`NarHash` 與 `NarSize` 是 NAR 的雜湊與大小，`References` 列出 reference，`Deriver` 是產生它的 derivation，`Sig` 是簽章 ([.narinfo Format](https://nix.dev/manual/nix/2.36/protocols/binary-cache/narinfo.html))。64920 bytes 就是 `nix build` 印出的 63.4 KiB 下載量，279592 bytes 是解開後的 273.0 KiB。`Deriver` 是上表原本的 `hello` 的 derivation，`References` 是 glibc 與 `hello` 自己。加上 `DEMO` 的 `hello` 沒有 `.narinfo`:
+
+```sh
+demo=$(nix eval --raw nixpkgs#hello --apply 'h: (h.overrideAttrs (o: { DEMO = 1; })).outPath')
+echo "$demo"
+curl -s -o /dev/null -w '%{http_code}\n' "https://cache.nixos.org/$(basename "$demo" | cut -c1-32).narinfo"
+```
+
+```text
+/nix/store/8r5llif1hwi14fgl9aaycnpdy2lcxgkv-hello-2.12.3
+404
+```
+
+Nix 在本機記住查詢的結果。查不到的結果保留 3600 秒 ([narinfo-cache-negative-ttl](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-narinfo-cache-negative-ttl))，所以一個路徑在被查過之後才上傳時，這段時間內 Nix 不再查詢，直接建置它。查到的結果保留 2592000 秒，也就是 30 天 ([narinfo-cache-positive-ttl](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-narinfo-cache-positive-ttl))。
+
+binary cache 也只能給 store 目錄相同的 Nix 使用。store 目錄算在 digest 內 ([Fingerprint](https://nix.dev/manual/nix/2.36/protocols/store-path.html#fingerprint))，binary cache 的 `nix-cache-info` 宣告它的 `StoreDir`，與本機不同時 Nix 拒絕使用 ([StoreDir](https://nix.dev/manual/nix/2.36/protocols/binary-cache/nix-cache-info.html#storedir))。store 不在 `/nix/store` 的安裝用不到 `cache.nixos.org`，每個路徑都要連同它的相依在本機建置 ([Relocating store objects](https://nix.dev/manual/nix/2.36/store/store-path.html#relocating-store-objects))。
+
+## 簽章與信任
+
+substituter 傳回的內容無法以路徑驗證，因為 input addressing 的路徑來自 derivation，不來自內容。所以 Nix 檢查簽章: `require-sigs` 預設為 `true`，從其他 store 複製進來的路徑，只要不使用 content addressing，就必須有 `trusted-public-keys` 中某一把公鑰的簽章 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。使用 content addressing 的路徑，例如固定輸出的 derivation 的輸出，不需要簽章 ([trusted-public-keys](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-public-keys))。
+
+下載之後，本機的 store 保留 `hello` 的簽章:
+
+```sh
+nix path-info --sigs nixpkgs#hello
+```
+
+```text
+/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3	cache.nixos.org-1:poBkYlBuY9VKbTiwDOcXsfgDBWijzTFL0TXBxLi2MSLoAAbCOAtAoawD/kIs1EVA7wENBwfFnP1EXxP+I/N9Bw==
+```
+
+`nix store verify` 檢查路徑是否可信: 有一把可信公鑰的簽章，使用 content addressing，或是在本機建置。有路徑不可信時，結束碼加上 2 ([nix store verify](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-store-verify.html))。下面以 `cache.nixos.org` 為 store 檢查 `hello`，第二次把 `trusted-public-keys` 換成一把全為 0 的假公鑰:
+
+```sh
+h=$(nix eval --raw nixpkgs#hello.outPath)
+nix store verify --store https://cache.nixos.org --no-contents "$h" && echo trusted
+nix store verify --store https://cache.nixos.org --no-contents \
+  --option trusted-public-keys demo-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$h" || echo "exit $?"
+```
+
+```text
+checking '/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3'...
+trusted
+checking '/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3'...
+path '/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3' is untrusted
+exit 2
+```
+
+多使用者安裝中，建置由 daemon 執行。一般使用者不能加入 substituter，也不能匯入沒有簽章的路徑。只有 `trusted-users` 中的使用者 (預設只有 `root`) 有這些權限，`trusted-substituters` 列出的 store 則任何使用者都能指定為 substituter ([trusted-users](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-users)，[trusted-substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-trusted-substituters))。手冊警告，把使用者加入 `trusted-users` 基本上等於給他 root 權限 (同上)。
+
+下面的 `tiny.nix` 不使用 Nixpkgs，輸出一行文字:
+
+{/* lab: parse=expr */}
+
+```nix
+# tiny.nix
+derivation {
+  name = "tiny";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [
+    "-c"
+    "echo tiny > $out"
+  ];
+}
+```
+
+`lab` 帳號建置它，以 `nix copy` 把輸出放進一個目錄形式的 binary cache ([Local Binary Cache Store](https://nix.dev/manual/nix/2.36/store/types/local-binary-cache-store.html))，再從 store 刪除輸出:
+
+```sh
+p=$(nix build --no-link --print-out-paths --file tiny.nix)
+nix copy --to file:///tmp/tiny-cache "$p"
+nix store delete "$p"
+```
+
+接著指定它為 substituter，再建置一次:
+
+```sh
+nix build --no-link --print-out-paths --file tiny.nix --option substituters file:///tmp/tiny-cache
+```
+
+```text
+warning: ignoring untrusted substituter 'file:///tmp/tiny-cache', you are not a trusted user.
+Run `man nix.conf` for more information on the `substituters` configuration option.
+this derivation will be built:
+  /nix/store/rhfzhdnp9k6yvfsc3ar988h1fb3g4jh8-tiny.drv
+building '/nix/store/rhfzhdnp9k6yvfsc3ar988h1fb3g4jh8-tiny.drv'...
+/nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny
+```
+
+`lab` 不在 `trusted-users` 中，daemon 不理會它指定的 substituter，`tiny` 在本機建置。這個 binary cache 的內容:
+
+```sh
+ls /tmp/tiny-cache
+grep -c '^Sig:' /tmp/tiny-cache/*.narinfo
+```
+
+```text
+build-trace-v2
+log
+nar
+nix-cache-info
+zn0vkx7jfb7542br8b83hcxg272ldn0c.narinfo
+0
+```
+
+目錄中有 `nix-cache-info`，以 digest 命名的 `.narinfo` 與放 NAR 檔的 `nar` ([Binary Cache](https://nix.dev/manual/nix/2.36/protocols/binary-cache/index.html))。`grep -c` 印出 `0`: `.narinfo` 中沒有 `Sig:` 行。`tiny` 建置時 `secret-key-files` 是空的，所以它沒有簽章，`nix copy` 只複製已有的簽章 ([binary-cache-store.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libstore/binary-cache-store.cc#L176-L291)，[secret-key-files](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-secret-key-files))。要在複製時簽章，在目的地的網址加上 `secret-key` 參數 ([Local Binary Cache Store](https://nix.dev/manual/nix/2.36/store/types/local-binary-cache-store.html#store-local-binary-cache-store-secret-key))。以 `root` 執行同樣的建置時，Nix 使用這個 substituter:
+
+```sh
+p=$(nix eval --raw --file tiny.nix outPath)
+nix store delete "$p"
+nix build --no-link --print-out-paths --file tiny.nix --option substituters file:///tmp/tiny-cache
+```
+
+```text
+…
+1 store paths deleted, 0.0 KiB freed
+this path will be fetched (0.1 KiB download, 0.1 KiB unpacked):
+  /nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny
+warning: ignoring substitute for '/nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny' from 'file:///tmp/tiny-cache', as it's not signed by any of the keys in 'trusted-public-keys'
+building '/nix/store/rhfzhdnp9k6yvfsc3ar988h1fb3g4jh8-tiny.drv'...
+/nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny
+```
+
+第一行的 `…` 代表 `nix store delete` 在最後一行之前印出的訊息，例如尋找 GC root 與刪除的路徑。Nix 先列出要下載的路徑，下載前發現這個路徑沒有可信的簽章，就不使用它，改在本機建置。簽章與 `trusted-public-keys` 對不上的 substituter，對 input addressing 的路徑來說因此等於不存在。例如換了金鑰卻沒有更新公鑰的私人 binary cache，它提供的這種路徑全部改在本機建置。`--option require-sigs false` 關掉簽章檢查，Nix 就直接複製這個路徑:
+
+```sh
+nix store delete "$p"
+nix build --no-link --print-out-paths --file tiny.nix --option substituters file:///tmp/tiny-cache --option require-sigs false
+```
+
+```text
+…
+1 store paths deleted, 0.0 KiB freed
+this path will be fetched (0.1 KiB download, 0.1 KiB unpacked):
+  /nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny
+copying path '/nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny' from 'file:///tmp/tiny-cache'...
+/nix/store/zn0vkx7jfb7542br8b83hcxg272ldn0c-tiny
+```
+
+第一行的 `…` 同樣代表 `nix store delete` 在最後一行之前印出的訊息。
+
+substituter 有一個路徑，下載卻失敗時，例如伺服器停止回應，建置以錯誤結束。加上 `--fallback` 或設定 `fallback = true`，Nix 才改為在本機建置 ([--fallback](https://nix.dev/manual/nix/2.36/command-ref/opt-common.html#opt-fallback)，[fallback](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-fallback))。
+
+## 不純的來源
+
+Nix 假設相同的 derivation 產生相同的輸出，但無法保證，因為 builder 可以依賴網路或系統時間這類外部輸入 ([purity](https://nix.dev/manual/nix/2.36/glossary.html#gloss-purity))。
+
+求值時讀取外部狀態的函式讓 derivation 本身改變。`builtins.currentTime` 傳回第一次求值時的 Unix 時間，相依它的 derivation 每次求值都得到不同的 store 路徑，除非兩次求值在同一秒內 ([currentTime](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-currentTime))。`builtins.getEnv` 讀取環境變數，手冊提醒它會讓運算式依賴執行的環境 ([getEnv](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getEnv))。`builtins.fetchurl` 在求值時下載檔案 ([fetchurl](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-fetchurl))，下載的檔案在 `tarball-ttl` 秒 (預設 3600) 內視為最新，之後 Nix 再向伺服器確認檔案是否改變 ([tarball-ttl](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-tarball-ttl))。沒有宣告雜湊時，結果取決於下載當時伺服器上的檔案。
+
+pure evaluation 拒絕這些來源: `currentTime` 這類不純的常數被停用，`fetchurl` 與 `fetchTarball` 必須有 `sha256` 雜湊 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。flake 以 pure evaluation 求值，見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。`nix eval --expr` 也是，沒有雜湊的 `fetchurl` 因此失敗:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix eval --expr 'builtins.fetchurl "https://cache.nixos.org/nix-cache-info"'
+```
+
+```text
+error:
+       … while calling the 'fetchurl' builtin
+
+       error: in pure evaluation mode, 'fetchurl' requires a 'sha256' argument
+```
+
+輸出省略了 `… while calling` 那一行下面的錯誤位置與原始碼行。這一行開頭的 `…` 是 Nix 印出的原文。加上 `--impure` 後，同一個運算式下載檔案，傳回它在 store 中的路徑:
+
+```sh
+nix eval --raw --impure --expr 'builtins.fetchurl "https://cache.nixos.org/nix-cache-info"'
+```
+
+```text
+/nix/store/kafk9kay95hx7qnbx56p81qih2282isv-nix-cache-info
+```
+
+這個檔案就是 `cache.nixos.org` 的 `nix-cache-info`:
+
+```sh
+cat "$(nix eval --raw --impure --expr 'builtins.fetchurl "https://cache.nixos.org/nix-cache-info"')"
+```
+
+```text
+StoreDir: /nix/store
+WantMassQuery: 1
+Priority: 40
+```
+
+`StoreDir` 是 binary cache 宣告的 store 目錄，`Priority` 是 `cache.nixos.org` 的 priority 40，兩者都在上面的 substituter 一節說明過。
+
+建置時，sandbox 擋住網路與宣告以外的檔案，只有固定輸出的 derivation 可以連網，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/)。builder 仍然可以把時間戳記或亂數寫進輸出。input addressing 的路徑在建置前就算好了，這些差異不會改變路徑，所以不可重現的建置在兩台機器上得到同一個路徑與不同的內容。
+
+## 檢查建置能否重現
+
+`nix build --rebuild` 再建置一次已經建置過的 derivation，並與 store 中既有的輸出比較 ([--rebuild](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-rebuild))。`rebuild.nix` 以本手冊固定的 Nixpkgs 定義兩個 derivation，一個每次輸出相同的內容，一個輸出 bash 的 `$RANDOM` (節錄):
+
+{/* lab: parse=attrs free=pkgs */}
+
+```nix
+stable = pkgs.runCommand "stable" { } "echo same > $out";
+unstable = pkgs.runCommand "unstable" { } "echo $RANDOM > $out";
+```
+
+先建置兩者:
+
+```sh
+nix build --no-link --file rebuild.nix stable unstable
+```
+
+再以 `--rebuild` 建置 `stable`:
+
+```sh
+nix build --no-link --print-out-paths --rebuild --file rebuild.nix stable
+```
+
+```text
+checking outputs of '/nix/store/1ik0z6wivp002l00sgqh70rm9f4dk19j-stable.drv'...
+/nix/store/s3va6lj9xzslv42q5cw6s4r1k0knkbzn-stable
+```
+
+`unstable` 的輸出每次不同，`--rebuild` 失敗:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build --no-link --rebuild --file rebuild.nix unstable
+```
+
+```text
+checking outputs of '/nix/store/39g6wysi4f8aj4hcwl48kmmz69n22zxj-unstable.drv'...
+error: derivation '/nix/store/39g6wysi4f8aj4hcwl48kmmz69n22zxj-unstable.drv' may not be deterministic: output "/nix/store/9ksd7zf6qw8pfawmw7zxxrdia1lg8cbc-unstable" differs
+```
+
+加上 `--keep-failed` 時，Nix 保留建置目錄，並把第二次建置的輸出留在以 `.check` 結尾的路徑:
+
+```sh
+nix build --no-link --rebuild --keep-failed --file rebuild.nix unstable
+ls -d /nix/store/*-unstable.check
+```
+
+```text
+checking outputs of '/nix/store/39g6wysi4f8aj4hcwl48kmmz69n22zxj-unstable.drv'...
+note: keeping build directory "/nix/var/nix/builds/nix-11278-1928444951/build"
+error: derivation '/nix/store/39g6wysi4f8aj4hcwl48kmmz69n22zxj-unstable.drv' may not be deterministic: output "/nix/store/9ksd7zf6qw8pfawmw7zxxrdia1lg8cbc-unstable" differs from "/nix/store/9ksd7zf6qw8pfawmw7zxxrdia1lg8cbc-unstable.check"
+/nix/store/9ksd7zf6qw8pfawmw7zxxrdia1lg8cbc-unstable.check
+```
+
+`.check` 路徑不受垃圾回收保護，下一次垃圾回收就被刪除 ([Verifying Build Reproducibility](https://nix.dev/manual/nix/2.36/advanced-topics/diff-hook.html#check-dirs-are-unregistered))。
+
+既有的輸出也可以是從 substituter 下載的。前面的 `hello` 是從 `cache.nixos.org` 下載的，下面在本機重新建置它並比較:
+
+```sh
+nix build --no-link --rebuild nixpkgs#hello
+```
+
+```text
+checking outputs of '/nix/store/h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.drv'...
+```
+
+指令沒有印出錯誤，結束碼是 `0`: 這台 VM 建置的 `hello` 與 `cache.nixos.org` 提供的輸出相同。
+
+舊的 CLI 以 `nix-build --check` 或 `nix-store --realise --check` 做同樣的檢查，`--check` 要求輸出已經在 store 中。`diff-hook` 設定一個程式，在兩次結果不同時比較它們 ([Verifying Build Reproducibility](https://nix.dev/manual/nix/2.36/advanced-topics/diff-hook.html#spot-checking-build-determinism))。建置失敗時讀取 log 與保留建置目錄的方法，見 [除錯求值與建置的操作指南](/handbook/zh-tw/nix/advanced/guides/debug-evaluation-and-builds/)。
+
+## 取捨
+
+`trusted-public-keys` 中每一把公鑰的私鑰持有者，都能讓 Nix 接受他簽過的內容作為 input addressing 路徑的建置結果，這些程式之後在本機執行。私人 binary cache 的私鑰因此是信任的根: 加入一把公鑰之前，先確認它的持有者值得交付這台機器上執行的程式。`require-sigs = false` 則不論來源，信任所有不使用 content addressing 的路徑 ([require-sigs](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-require-sigs))。
+
+binary cache 只對沒有改過的路徑有用。修改一個許多套件相依的套件，例如在系統設定中以 overlay 修改 openssl，相依它的套件都在本機建置。查不到的結果在本機保留一小時，store 不在 `/nix/store` 時完全用不到 `cache.nixos.org`。`ca-derivations` 可以減少輸出沒變時的重新建置，但在 Nix 2.36 仍是實驗功能。
+
+Nix 不主動檢查建置能否重現。`--rebuild` 只在被要求時檢查一個 derivation，代價是再建置一次，通過只代表這台機器上的兩次建置結果相同。

@@ -1,0 +1,425 @@
+---
+title: 寫 check 與 VM 測試
+description: 以 runCommand 測試程式的結束碼與寫出的檔案，以 runNixOSTest 在 VM 中測試 nginx，從 log 找出 QEMU 退回 TCG 的原因並以 udev 規則修正，再決定哪些 check 值得留。
+sidebar:
+  order: 4
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+flake 的 `checks` 輸出中每個 derivation 都是一個 check，`nix flake check` 建置它們，全部建置成功才通過 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))。以 `runCommand` 寫的 check 在 sandbox 中執行幾行 shell 指令，成本是一次小型的建置。NixOS VM 測試也是 check，代價卻高得多: 建置前要取得 VM 的整個 NixOS 系統與 QEMU，每次執行都在 QEMU 中啟動 NixOS ([Running Tests](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests))，而且建置的機器要有 `kvm` 這個 system feature ([System Requirements](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests-requirements))。所以程式本身的行為以 `runCommand` 測試，只有要 service，帳號或網路才能觀察的行為才寫成 VM 測試。
+
+## 先決條件
+
+- 依 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 的先決條件準備 Nix 與 `git`。
+- 做過 [練習 2: 以 check 抓出錯誤](/handbook/zh-tw/nix/basics/labs/02-flake-with-checks/)。本頁不再說明 check 的基本寫法。
+- x86_64 的 Linux 主機，有 `/dev/kvm`。本頁的 flake 只定義 `x86_64-linux` 的輸出。
+- `sudo`，用來在 `/etc/udev/rules.d/` 寫入規則檔。本頁在 Debian 13 上執行，其他發行版的 `/dev/kvm` 權限見 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#devkvm-的權限)。
+
+## 以 runCommand 測試程式
+
+被測試的程式是 `kv`。`kv set KEY VALUE` 把一行 `KEY=VALUE` 附加到目前目錄的 `kv.db`，`kv get KEY` 印出一個 key 最後寫入的值，找不到 key 時印出錯誤並以結束碼 2 結束。建立 Git repository 與程式:
+
+```sh
+mkdir -p ~/check-lab && cd ~/check-lab
+git init -q -b main
+```
+
+{/* lab: file=kv.sh */}
+
+```sh title="kv.sh"
+db=kv.db
+case ${1-} in
+  set)
+    printf '%s=%s\n' "$2" "$3" >>"$db"
+    ;;
+  get)
+    if ! line=$(grep "^$2=" "$db" 2>/dev/null | tail -n 1); then
+      echo "kv: $2: no such key" >&2
+      exit 2
+    fi
+    printf '%s\n' "${line#*=}"
+    ;;
+  *)
+    echo "usage: kv set KEY VALUE | kv get KEY" >&2
+    exit 1
+    ;;
+esac
+```
+
+`flake.nix` 以 `writeShellApplication` 把 `kv.sh` 包成指令 `kv`。`checks` 中的 `kv` 以 `runCommand` 測試它的三個行為: `set` 寫出的檔案，`get` 印出的值，以及找不到 key 時的結束碼與錯誤訊息:
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in
+    {
+      packages.${system}.default = pkgs.writeShellApplication {
+        name = "kv";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.gnugrep
+        ];
+        text = builtins.readFile ./kv.sh;
+      };
+      checks.${system} = {
+        kv =
+          pkgs.runCommand "kv-test"
+            { nativeBuildInputs = [ self.packages.${system}.default ]; }
+            ''
+              fail() {
+                echo "FAIL: $*"
+                exit 1
+              }
+
+              kv set color red
+              kv set color blue
+              printf 'color=red\ncolor=blue\n' >expected
+              diff expected kv.db || fail "kv.db differs"
+              test "$(kv get color)" = blue || fail "kv get color"
+
+              status=0
+              kv get size 2>err || status=$?
+              test "$status" -eq 2 || fail "kv get size: exit $status, want 2"
+              grep -qx 'kv: size: no such key' err || fail "kv get size: stderr"
+
+              touch $out
+            '';
+      };
+    };
+}
+```
+
+`runCommand` 的第三個參數是建置時執行的指令 ([runCommand](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-runCommand))。stdenv 以 `bash -e` 執行 builder ([make-derivation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/make-derivation.nix#L129-L133))，指令失敗時，建置就停在那裡。所以測試非 0 的結束碼時，先把 `status` 設為 0，以 `|| status=$?` 記下結束碼，再比較 `status`。`fail` 先印出哪一項不符，再以 1 結束，check 失敗時 log 中就有原因。
+
+```sh
+git add kv.sh flake.nix
+nix flake check
+```
+
+```text
+warning: Git tree '…/check-lab' is dirty
+warning: creating lock file "…/check-lab/flake.lock":
+• Added input 'nixpkgs':
+    'github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D' (2026-12-12)
+evaluating flake...
+checking flake output 'packages'...
+checking derivation packages.x86_64-linux.default...
+derivation evaluated to /nix/store/…-kv.drv
+checking flake output 'checks'...
+checking derivation checks.x86_64-linux.kv...
+derivation evaluated to /nix/store/…-kv-test.drv
+building '/nix/store/…-kv.drv'...
+building '/nix/store/…-kv-test.drv'...
+all checks passed!
+```
+
+檔案加入了 Git 但沒有 commit，所以 Nix 警告 Git tree is dirty。本頁之後的輸出省略這一行。本頁輸出中 `…/check-lab` 的 `…` 是家目錄，`/nix/store/…` 的 `…` 是 store 路徑的雜湊。第二個 `derivation evaluated to` 與第一個 `building` 之間，還有一行執行 check 的數量，以及下載相依的 `copying path` 行，這裡省略。
+
+`kv get size` 以 2 結束，`||` 接住了它，check 通過。
+
+check 要在它保護的行為壞掉時失敗。把找不到 key 時的結束碼改成 1，再以 `nix build` 只建置這一個 check:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sed -i 's/exit 2/exit 1/' kv.sh
+nix build .#checks.x86_64-linux.kv
+```
+
+```text
+error: Cannot build '/nix/store/…-kv-test.drv'.
+       Reason: builder failed with exit code 1.
+       Last 1 log lines:
+       > FAIL: kv get size: exit 1, want 2
+```
+
+log 的最後一行是 `fail` 印出的原因。以 `git restore` 從 index 取回 `git add` 時的 `kv.sh`，check 再次通過:
+
+```sh
+git restore kv.sh
+nix build .#checks.x86_64-linux.kv --print-out-paths
+```
+
+```text
+/nix/store/…-kv-test
+```
+
+## 以 runNixOSTest 寫 VM 測試
+
+`pkgs.testers.runNixOSTest` 接受一個測試模組，傳回執行測試的 derivation ([runNixOSTest](https://nixos.org/manual/nixpkgs/stable/#tester-runNixOSTest))。測試模組中最主要的 option 是 `nodes` 與 `testScript` ([Writing Tests](https://nixos.org/manual/nixos/stable/#sec-writing-nixos-tests))。`web.nix` 啟動一台執行 nginx 的 VM，再確認網頁的內容:
+
+{/* lab: file=web.nix check=nix-parse */}
+
+```nix title="web.nix"
+{
+  name = "web";
+  nodes.machine =
+    { pkgs, ... }:
+    {
+      services.nginx.enable = true;
+      services.nginx.virtualHosts.localhost.root =
+        pkgs.writeTextDir "index.html" "hello from nginx\n";
+    };
+  testScript = ''
+    machine.wait_for_unit("nginx.service")
+    machine.wait_for_open_port(80)
+    machine.succeed("curl -sf http://localhost/ | grep -qx 'hello from nginx'")
+  '';
+}
+```
+
+`nodes` 的每個值是一台 QEMU VM 的 NixOS 模組 ([nodes](https://nixos.org/manual/nixos/stable/#test-opt-nodes))。這裡只有一台 `machine`，它啟用 nginx，`localhost` 這個 virtual host 的根目錄是 `writeTextDir` 建立的目錄，其中只有 `index.html` ([writeTextDir](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeTextDir))。
+
+`testScript` 是 Python 程式，`nodes.machine` 在其中是變數 `machine` ([Writing the test script](https://nixos.org/manual/nixos/stable/#ssec-test-script))。三行各呼叫一個方法 ([Methods available on machine objects](https://nixos.org/manual/nixos/stable/#ssec-machine-objects)):
+
+| 方法 | 作用 |
+| --- | --- |
+| `wait_for_unit` | 等到 systemd unit 進入 active 狀態。unit 失敗或等候逾時時丟出例外 |
+| `wait_for_open_port` | 等到有程式在這個 TCP port 上監聽，位址預設是 `localhost` |
+| `succeed` | 在 VM 中執行 shell 指令。結束碼不是 0 時丟出例外，否則傳回 stdout |
+
+VM 中的 `curl` 來自 NixOS 預設安裝的核心套件 ([system-path.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/modules/config/system-path.nix#L11-L18))。
+
+`runNixOSTest` 把它的參數放進測試模組的 `imports` ([testers/default.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/testers/default.nix#L196-L210))，所以可以直接傳入 `web.nix` 的路徑。在 `checks` 中加入 `web`，再列出所有 check 的名稱:
+
+```sh
+sed -i 's/^\( *\)checks\..* = {$/&\n\1  web = pkgs.testers.runNixOSTest .\/web.nix;/' flake.nix
+git add web.nix
+nix eval .#checks.x86_64-linux --apply builtins.attrNames
+```
+
+```text
+[ "kv" "web" ]
+```
+
+建置這個 check 就是執行測試。第一次執行時，Nix 要先取得 VM 的系統與 QEMU。`time` 量出整個過程的時間:
+
+```sh
+time nix build .#checks.x86_64-linux.web --print-out-paths
+```
+
+```text
+these 217 derivations will be built:
+these 420 paths will be fetched (634.0 MiB download, 2.4 GiB unpacked):
+/nix/store/…-vm-test-run-web
+real …
+user …
+sys …
+```
+
+Nix 下載 420 個路徑，建置 217 個 derivation，其中包括 VM 的整個 NixOS 系統。兩份列表中每個路徑各佔一行，這裡省略。`real` 是經過的時間，本頁的執行中是 1 分 6.251 秒。下載的速度與機器不同，時間也就不同，所以本頁的輸出以 `…` 代替 `time` 印出的三行時間。
+
+測試通過時建置成功，輸出的名稱是 `vm-test-run-` 加上測試的 `name` ([run.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/testing/run.nix#L157-L164))。測試的 derivation 以 `driver` 執行 `testScript` ([run.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/testing/run.nix#L175-L190))，所以 store 中要有 `driver` 的整個 closure:
+
+```sh
+nix path-info --closure-size --human-readable .#checks.x86_64-linux.web.driver
+```
+
+```text
+/nix/store/…-nixos-test-driver-web 2.1 GiB
+```
+
+測試的過程記錄在建置 log 中。driver 在每個步驟結束時印出一行以 `(finished:` 開頭的訊息，記錄步驟花的時間 ([logger.py](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/test-driver/src/test_driver/logger.py#L259-L271)):
+
+```sh
+nix log .#checks.x86_64-linux.web | grep 'finished:'
+```
+
+```text
+got build log for 'git+file://…/check-lab#checks.x86_64-linux.web' from 'daemon'
+[…] (finished: start all VLans, in … seconds)
+[…] machine: (finished: waiting for the VM to finish booting, in … seconds)
+[…] machine: (finished: waiting for unit nginx.service, in … seconds)
+[…] machine: (finished: waiting for TCP port 80 on localhost, in … seconds)
+[…] machine: (finished: must succeed: curl -sf http://localhost/ | grep -qx 'hello from nginx', in … seconds)
+[…] (finished: run the VM test script, in … seconds)
+[…] (finished: cleanup, in … seconds)
+```
+
+第一行說 log 來自本機的 daemon。本機建置的 derivation，log 保存在 `/nix/var/log/nix/drvs` ([nix log](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-log.html))。其餘每一行是一個步驟。開頭 `[…]` 中的 `…` 是測試開始後經過的秒數，`in … seconds` 的 `…` 是步驟花的秒數，每次執行都不同。`testScript` 的三個方法各有一行，它們之前是 VM 開機的步驟 `waiting for the VM to finish booting`。
+
+### 測試失敗時
+
+`succeed` 的指令失敗時，測試失敗，check 的建置也失敗。把 VM 中網頁的內容改掉:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sed -i 's/"index.html" "hello from nginx/"index.html" "hello from apache/' web.nix
+nix build .#checks.x86_64-linux.web
+```
+
+```text
+these 14 derivations will be built:
+error: Cannot build '/nix/store/…-vm-test-run-web.drv'.
+       Reason: builder failed with exit code 1.
+       Last 25 log lines:
+       > […] machine: must succeed: curl -sf http://localhost/ | grep -qx 'hello from nginx'
+       > […] !!!   File "<string>", line 3, in <module>
+       > […] !!! RequestedAssertionFailed: command `curl -sf http://localhost/ | grep -qx 'hello from nginx'` failed (exit code 1)
+```
+
+VM 中的檔案改了，VM 的系統與 `driver` 都要重新建置，這次是 14 個 derivation。`…` 是 store 路徑的雜湊與測試開始後經過的秒數。log 的其他行是 VM 的 console 與 driver 的訊息，這裡省略。
+
+`curl` 取得的內容不是 `hello from nginx`，`grep -qx` 以 1 結束，`succeed` 丟出例外。`line 3` 是 `testScript` 的第 3 行，最後一行是失敗的指令與它的結束碼 ([`machine/__init__.py`](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/test-driver/src/test_driver/machine/__init__.py#L597-L615))。還原 `web.nix`:
+
+```sh
+git restore web.nix
+```
+
+## 退回 TCG 的 VM 測試
+
+前面的測試通過了，但不一定使用了 KVM。NixOS 的測試以 `-machine accel=kvm:tcg` 啟動 QEMU ([qemu-common.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/qemu-common.nix#L39-L42))，KVM 無法使用時，QEMU 改用比較慢的軟體模擬 TCG ([qemu.forceAccel](https://nixos.org/manual/nixos/stable/#test-opt-qemu.forceAccel))。測試照樣通過，訊息只留在 log 中:
+
+```sh
+nix log .#checks.x86_64-linux.web | grep -E 'Could not access KVM|falling back to tcg'
+```
+
+```text
+machine # qemu-system-x86_64: Could not access KVM kernel module: Permission denied
+machine # qemu-system-x86_64: falling back to tcg
+```
+
+以 `machine #` 開頭的行是 `machine` 這台 VM 的 QEMU 與 console 的輸出。QEMU 沒有權限開啟 `/dev/kvm`。測試的 derivation 要求 `kvm` 這個 system feature ([requiredFeatures.kvm](https://nixos.org/manual/nixos/stable/#test-opt-requiredFeatures.kvm))，只有具備這些 feature 的機器能建置它 ([system-features](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-system-features))。這台機器的 Nix 有 `kvm`，所以測試照常建置。但建置以 `nixbld` 群組中的 build user 執行 ([build-users-group](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-build-users-group))。Debian 的 udev 規則把 `/dev/kvm` 設成 `0660`，擁有者 `root`，群組 `kvm`，build user 不在 `kvm` 群組:
+
+```sh
+ls -l /dev/kvm
+id nixbld1
+grep '^KERNEL=="kvm"' /usr/lib/udev/rules.d/50-udev-default.rules
+```
+
+```text
+crw-rw---- 1 root kvm 10, 232 … /dev/kvm
+uid=30001(nixbld1) gid=30000(nixbld) groups=30000(nixbld)
+KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"
+```
+
+本頁 `ls` 輸出中的 `…` 是修改時間。`nixbld1` 只在 `nixbld` 群組中。
+
+修正前先量一次 TCG 下的執行時間。`--rebuild` 讓 Nix 再建置一次已經建置過的 derivation ([--rebuild](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-rebuild))，也就是再執行一次測試:
+
+```sh
+time nix build .#checks.x86_64-linux.web --rebuild
+```
+
+```text
+checking outputs of '/nix/store/…-vm-test-run-web.drv'...
+real …
+user …
+sys …
+```
+
+`checking outputs of` 是 `--rebuild` 再建置一次並比較輸出的訊息。這次不需要下載與建置其他 derivation，`real` 只有執行測試的時間，本頁的執行中是 38.728 秒。
+
+所有 udev 規則檔依檔名的字典順序處理，與所在的目錄無關 ([udev](https://www.freedesktop.org/software/systemd/man/257/udev.html))。所以 `/etc/udev/rules.d/99-kvm-mode.rules` 在 `50-udev-default.rules` 之後處理，它的 `MODE` 取代前面設定的值 ([Operators](https://www.freedesktop.org/software/systemd/man/257/udev.html#Operators))。`udevadm control --reload` 讓 udev 重新讀取規則，但新規則只套用到新的事件。`udevadm trigger` 對 `/dev/kvm` 送出一個事件，`--settle` 等這個事件處理完 ([udevadm](https://www.freedesktop.org/software/systemd/man/257/udevadm.html)):
+
+```sh
+echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm-mode.rules
+sudo udevadm control --reload
+sudo udevadm trigger --settle --name-match=/dev/kvm
+ls -l /dev/kvm
+```
+
+```text
+KERNEL=="kvm", MODE="0666"
+crw-rw-rw- 1 root kvm 10, 232 … /dev/kvm
+```
+
+第一行是 `tee` 印出的規則。`/dev/kvm` 現在是 `0666`。
+
+`0666` 讓主機上的每個帳號都能使用 KVM。這是 systemd 上游的預設 ([meson_options.txt](https://github.com/systemd/systemd/blob/70bae7648f2c18010187c9cf20093155eaa26029/meson_options.txt#L329-L330))，Debian 13 的 systemd 套件在建置時改成 `0660` ([debian/rules](https://salsa.debian.org/systemd-team/systemd/-/blob/ab3395d82fb39272b2c465c2b37130f3fb8b0392/debian/rules#L96))。
+
+再執行一次測試:
+
+```sh
+time nix build .#checks.x86_64-linux.web --rebuild
+```
+
+```text
+checking outputs of '/nix/store/…-vm-test-run-web.drv'...
+real …
+user …
+sys …
+```
+
+log 中不再有退回 TCG 的訊息。Nix 讀到了這次建置的 log，`grep` 卻找不到符合的行，所以以 1 結束:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix log .#checks.x86_64-linux.web | grep -E 'Could not access KVM|falling back to tcg'
+```
+
+```text
+got build log for 'git+file://…/check-lab#checks.x86_64-linux.web' from 'daemon'
+```
+
+同一個測試，TCG 下的 `real` 是 38.728 秒，KVM 下是 14.673 秒。CI 中寧可測試失敗也不要它以 TCG 執行時，在測試模組中設定 `qemu.forceAccel = true`。QEMU 不再退回 TCG，沒有可用的加速器時直接出錯 ([qemu.forceAccel](https://nixos.org/manual/nixos/stable/#test-opt-qemu.forceAccel))。本頁沒有執行這個設定。
+
+## 哪些 check 值得留
+
+一個 check 值得留，是因為它保護的行為壞掉時它會失敗。前面把結束碼改成 1 時，`kv` 的 check 就失敗了。比較一個產生的值與產生它的運算式的 check，值改變時預期值也跟著改變，check 照樣通過。只確認檔案存在的 check，在檔案內容錯誤時也通過。這類 check 只增加建置的時間。
+
+程式的輸出，結束碼與寫出的檔案都能在 sandbox 中觀察，以 `runCommand` 測試就夠了。VM 測試第一次要下載 634.0 MiB，建置 217 個 derivation，`driver` 的 closure 是 2.1 GiB。之後每次執行都要啟動 VM，KVM 下也要 14.673 秒。所以只有要 systemd 啟動 service，要多個帳號，或要 VM 之間的網路才能觀察的行為，才寫成 VM 測試。
+
+Nacre 的 [`checks/default.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/checks/default.nix#L73-L79) 以同樣的寫法測試一個錯誤的結束碼 (節錄)。它不必有一台真的機器，就確認程式在變更系統之前拒絕不支援的參數組合:
+
+{/* lab: parse=attrs free=pkgs,archDeployment,deploymentName */}
+
+```nix
+arch-switch-interface = pkgs.runCommand "arch-switch-interface-check" { } ''
+  # The packaged deployment wrapper rejects modes before touching live state.
+  status=0
+  ${archDeployment}/bin/${deploymentName} --plan --update >out 2>err || status=$?
+  test "$status" -eq 2
+  touch "$out"
+'';
+```
+
+Nacre 的 `flake.nix` 把 check 分成 VM 測試，套件與其他三組 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L157-L175))，CI 讓每一組在自己的 job 中建置 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L244-L249))。VM 測試只有 4 個，每個在獨立的 runner 上執行，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是把需要大量資源的 VM 測試與快的 check 分成不同的 attribute set，CI 再把它們排進不同的 job。
+
+## 清理
+
+刪除 udev 規則，再以修正時的方式送出事件:
+
+```sh
+sudo rm /etc/udev/rules.d/99-kvm-mode.rules
+sudo udevadm control --reload
+sudo udevadm trigger --settle --name-match=/dev/kvm
+ls -l /dev/kvm
+```
+
+```text
+crw-rw-rw- 1 root kvm 10, 232 … /dev/kvm
+```
+
+`/dev/kvm` 仍是 `0666`。`udevadm trigger` 預設送出 `change` 事件 ([udevadm](https://www.freedesktop.org/software/systemd/man/257/udevadm.html))，在本頁的執行中，這個事件沒有讓 udev 套用回 Debian 的 `0660`，所以再送出一個 `add` 事件:
+
+```sh
+sudo udevadm trigger --settle --action=add --name-match=/dev/kvm
+ls -l /dev/kvm
+```
+
+```text
+crw-rw---- 1 root kvm 10, 232 … /dev/kvm
+```
+
+`/dev/kvm` 回到 `0660`。最後刪除工作目錄:
+
+```sh
+cd ~ && rm -rf ~/check-lab
+```

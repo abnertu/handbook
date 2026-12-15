@@ -1,0 +1,487 @@
+---
+title: 除錯求值與建置
+description: 以 --show-trace 找出求值錯誤經過的呼叫，在 nix repl 載入 flake 檢查值，以 nix log 與 --keep-failed 讀取失敗建置的 log 與建置目錄，再以 nix why-depends 找出 closure 中多出來的相依。
+sidebar:
+  order: 3
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+求值錯誤預設只印出堆疊的前幾層 ([show-trace](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-show-trace))，建置失敗後 Nix 預設刪除建置目錄 ([keep-failed](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-keep-failed))，錯誤訊息因此可能沒有指到原因。`--show-trace` 印出完整的堆疊，但其中也有 Nixpkgs 內部的呼叫，要自己找出屬於自己檔案的那幾層。`--keep-failed` 保留建置目錄，但目錄中有解開的原始碼，以及 stdenv 寫下的全部環境變數，原始碼或變數中的機密也一起留下。Nix 自己因此不保留內建 builder 的建置目錄，原始碼的註解說其中可能有 netrc 的副本 ([unix-derivation-builder.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libstore/unix/build/unix-derivation-builder.cc#L996-L1004))。保留的目錄不會自動刪除，多使用者安裝時它屬於 root 與 build user，要以 `sudo` 刪除。
+
+錯誤出在求值還是建置，以及兩種錯誤的樣子，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/#錯誤出在哪個階段)。
+
+## 先決條件
+
+- 多使用者安裝 (daemon 模式) 的 Nix 2.36，啟用 `nix-command` 與 `flakes`，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。本頁的建置目錄位置與擁有者都以多使用者安裝為準。
+- 一台 `x86_64-linux` 的機器。範例 flake 只定義這個平台的輸出。
+- `git` 與 `sudo`。`sudo` 只用來刪除保留的建置目錄。
+- 讀過 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/) 與 [打包一個程式](/handbook/zh-tw/nix/basics/guides/package-a-program/)。
+
+## 建立範例 flake
+
+範例以 `stdenv.mkDerivation` 打包一個 shell 腳本 `report`，它從標準輸入讀取名稱，印出每個名稱出現的次數。建立目錄與 Git repository:
+
+```sh
+mkdir -p ~/debug-flake/src/test && cd ~/debug-flake
+git init -q -b main
+```
+
+`banner.nix` 是一個函式，產生 `report` 印出的第一行，標題的兩側各有 `width` 個 `=`:
+
+{/* lab: file=banner.nix check=nix-parse */}
+
+```nix title="banner.nix"
+{ lib }:
+{ title, width }:
+let
+  rule = lib.concatStrings (lib.replicate width "=");
+in
+"${rule} ${title} ${rule}"
+```
+
+`package.nix` 以 `banner.nix` 算出標題，存成 derivation 的屬性 `banner`。`buildPhase` 把腳本中的 `@banner@` 換成標題，再以 `check.sh` 確認腳本的輸出。`installPhase` 安裝腳本，並把建置時的 `PATH` 存進 `share/report/build-info`，供回報問題時參考:
+
+{/* lab: file=package.nix check=nix-parse */}
+
+```nix title="package.nix"
+{
+  lib,
+  stdenv,
+  bash,
+}:
+let
+  mkBanner = import ./banner.nix { inherit lib; };
+  version = "0.2.0";
+in
+stdenv.mkDerivation {
+  pname = "report";
+  inherit version;
+  src = ./src;
+  strictDeps = true;
+  buildInputs = [ bash ];
+  banner = mkBanner {
+    title = "report ${version}";
+    width = "4";
+  };
+  buildPhase = ''
+    runHook preBuild
+    substituteInPlace report.sh --replace-fail @banner@ "$banner"
+    bash check.sh
+    runHook postBuild
+  '';
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 report.sh $out/bin/report
+    mkdir -p $out/share/report
+    echo "PATH=$PATH" > $out/share/report/build-info
+    runHook postInstall
+  '';
+}
+```
+
+`flake.nix` 以 `callPackage` 呼叫 `package.nix`:
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { nixpkgs, ... }:
+    let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    in
+    {
+      packages.x86_64-linux.default = pkgs.callPackage ./package.nix { };
+    };
+}
+```
+
+腳本與測試放在 `src/`。`report.sh` 的 `@banner@` 在建置時被換掉:
+
+{/* lab: file=src/report.sh */}
+
+```sh title="src/report.sh"
+#!/usr/bin/env bash
+set -eu
+echo "@banner@"
+sort | uniq -c | sort -rn
+```
+
+`check.sh` 以測試輸入執行 `report.sh`，輸出與 `test/expected.txt` 不同時只印出一行並以 `1` 結束:
+
+{/* lab: file=src/check.sh */}
+
+```sh title="src/check.sh"
+#!/usr/bin/env bash
+# Run report.sh on the test input and compare the result with the expected output.
+set -eu
+bash report.sh <test/input.txt >test/actual.txt
+if ! cmp -s test/expected.txt test/actual.txt; then
+  echo "check failed: test/actual.txt differs from test/expected.txt"
+  exit 1
+fi
+echo "check passed"
+```
+
+寫入測試的輸入與預期輸出，再把所有檔案加入 Git。flake 在 Git repository 中時，Nix 只看得到加入 Git 的檔案，見 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/):
+
+```sh
+printf '%s\n' web db web >src/test/input.txt
+printf '%s\n' '==== report 0.1.0 ====' '      2 web' '      1 db' >src/test/expected.txt
+git add .
+```
+
+## 求值錯誤: --show-trace
+
+建置:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build
+```
+
+```text
+warning: Git tree '…/debug-flake' is dirty
+warning: creating lock file "…/debug-flake/flake.lock":
+• Added input 'nixpkgs':
+    'github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D' (2026-12-12)
+error:
+       … while evaluating the attribute 'drvPath'
+         at «github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6»/lib/customisation.nix:422:13:
+          421|             assert condition;
+          422|             drv.drvPath;
+             |             ^
+          423|           outPath =
+
+       … while selecting an attribute
+         at «nix-internal»/derivation-internal.nix:50:17:
+           49|       outPath = strict.${outputName};
+           50|       drvPath = strict.drvPath;
+             |                 ^
+           51|       type = "derivation";
+
+       … while evaluating derivation 'report-0.2.0'
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: expected an integer but found a string: "4"
+```
+
+第一次求值時 Nix 建立 `flake.lock`。檔案加入了 Git 但沒有 commit，所以每個指令都先警告 Git tree is dirty，本頁之後的輸出省略這一行。本頁輸出中 `…/debug-flake` 的 `…` 是家目錄，堆疊每一層開頭的 `…` 是 Nix 印出的。
+
+錯誤本身說需要整數，拿到的卻是字串 `"4"`。堆疊印出三層: 兩層的位置在 Nixpkgs (`«github:…»`) 與 Nix 內部 (`«nix-internal»`)，第三層只有 derivation 的名稱。接著堆疊以 `(stack trace truncated; …)` 截斷，沒有一層在本專案的檔案中，也沒有指出字串在哪一行被傳進哪個函式。不加 `--show-trace` 時，Nix 不記錄呼叫 Nix 函式 (lambda) 的位置，加上時才為每次呼叫記下 `while calling` 與 `from call site` 兩層。呼叫內建函式的那一層兩種情況都會記錄 ([eval.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/eval.cc#L1699-L1709))。
+
+`--show-trace` 是設定 `show-trace` 的旗標，每個設定都可以這樣在指令列設定 ([Command line flags](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#command-line-flags))。完整的堆疊很長，存進檔案，`wc -l` 印出它的行數，`grep` 只取出位置在本專案檔案中的層與前一行的說明:
+
+```sh
+nix build --show-trace 2>trace.txt || wc -l trace.txt
+grep -B 1 -E '(banner|package)\.nix:[0-9]+' trace.txt
+```
+
+```text
+84 trace.txt
+       … while evaluating attribute 'banner' of derivation 'report-0.2.0'
+         at …/debug-flake/package.nix:16:3:
+--
+       … from call site
+         at …/debug-flake/package.nix:16:12:
+--
+       … while calling anonymous lambda
+         at …/debug-flake/banner.nix:2:1:
+--
+       … in an operand of '+'
+         at …/debug-flake/banner.nix:6:4:
+--
+       … while calling the 'concatStringsSep' builtin
+         at …/debug-flake/banner.nix:4:10:
+--
+       … from call site
+         at …/debug-flake/banner.nix:4:29:
+```
+
+`trace.txt` 有 84 行。`grep -B 1` 印出每個位置與它前一行的說明，各組之間以 `--` 分隔。堆疊由外往內排列。`package.nix` 的第 16 行是求 `banner` 屬性的值，以及在那裡呼叫 `mkBanner` 的位置 (`from call site`)。`banner.nix` 的四層依序是函式本身，第 6 行使用 `rule` 的字串插值，第 4 行呼叫 `lib.concatStrings` 的位置，以及呼叫 `lib.replicate` 的位置 (`from call site`)。`lib.replicate` 把 `width` 交給 `builtins.genList` 當成長度 ([lib/lists.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/lists.nix#L935))，`package.nix` 傳入的 `width` 卻是字串。
+
+## 在 nix repl 中檢查值
+
+[`nix repl`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-repl.html) 是互動式的求值環境。它的 `:?` 列出可用的指令，其中 `:lf` 載入一個 flake，`:p` 印出值，`:te` 切換是否顯示完整的堆疊:
+
+```sh
+printf '%s\n' ':?' | nix repl 2>/dev/null | grep -E '^  :(lf|p|te),'
+```
+
+```text
+  :lf, :load-flake <ref>       Load Nix flake and add it to scope
+  :p, :print <expr>            Evaluate and print expression recursively
+  :te, :trace-enable [bool]    Enable, disable or toggle showing traces for
+```
+
+標準輸入不是終端機時，`nix repl` 逐行讀取指令，不顯示提示符號 ([repl-interacter.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libcmd/repl-interacter.cc#L215-L224))。下面以管線送入指令，直接執行 `nix repl` 再逐行輸入也一樣。這段指令載入目前目錄的 flake，列出 derivation 收到的屬性，再單獨以整數與字串呼叫 `banner.nix` 的函式:
+
+```sh
+printf '%s\n' \
+  ':lf .' \
+  'pkg = packages.x86_64-linux.default' \
+  'builtins.attrNames pkg.drvAttrs' \
+  'mkBanner = import ./banner.nix { inherit (inputs.nixpkgs) lib; }' \
+  'mkBanner { title = "test"; width = 2; }' \
+  'mkBanner { title = "test"; width = "2"; }' |
+  nix repl
+```
+
+```text
+Nix 2.36.1
+Type :? for help.
+Added 10 variables.
+_type, inputs, lastModified, lastModifiedDate, narHash, outPath, outputs, packages, sourceInfo, submodules
+[
+  "args"
+  "banner"
+  "buildInputs"
+  "buildPhase"
+  "cmakeFlags"
+  "version"
+]
+"== test =="
+error:
+       … in an operand of '+'
+         at …/debug-flake/banner.nix:6:4:
+            5| in
+            6| "${rule} ${title} ${rule}"
+             |    ^
+            7|
+
+       … while calling the 'concatStringsSep' builtin
+         at …/debug-flake/banner.nix:4:10:
+            3| let
+            4|   rule = lib.concatStrings (lib.replicate width "=");
+             |          ^
+            5| in
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: expected an integer but found a string: "2"
+```
+
+`:lf .` 加入的 10 個變數是 flake 的輸出 `packages`，`inputs`，以及 `sourceInfo` 這類 metadata，所以可以直接寫 `packages.x86_64-linux.default` 與 `inputs.nixpkgs.lib`。
+
+`drvAttrs` 是傳給 `derivation` 的屬性 ([derivation.nix](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops/derivation.nix#L29-L44))。實際的列表有 34 個名稱，上面只保留其中 6 個。`stdenv.mkDerivation` 加上了 `cmakeFlags` 這類 `package.nix` 沒有寫的屬性，`banner` 也在其中。`derivation` 把這類屬性當成環境變數傳給 builder ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html#optional))，所以 `buildPhase` 能讀取 `$banner`。
+
+函式收到整數時回傳 `"== test =="`，收到字串時得到同樣的錯誤。在 repl 直接呼叫函式時，堆疊的外層比較少，`banner.nix` 的位置在截斷之前就出現。所以要改的是 `package.nix` 傳入的值，不是 `banner.nix`。把 `width` 改成整數，再求出 `banner`:
+
+```sh
+sed -i 's/width = "4";/width = 4;/' package.nix
+nix eval --raw .#default.banner
+```
+
+```text
+==== report 0.2.0 ====
+```
+
+## 建置錯誤: nix log
+
+求值通過後再建置:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build
+```
+
+```text
+error: Cannot build '/nix/store/hfdq25abjc7pwsnn58vizdmahzy7klk8-report-0.2.0.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/68wms2hzf2i9ccsi296svb9m8x5x4fwi-report-0.2.0
+       Last 9 log lines:
+       > Running phase: unpackPhase
+       > unpacking source archive /nix/store/3dnq685np9hr4jgkpdlb2ipya9jlanx0-src
+       > source root is src
+       > Running phase: patchPhase
+       > Running phase: updateAutotoolsGnuConfigScriptsPhase
+       > Running phase: configurePhase
+       > no configure script, doing nothing
+       > Running phase: buildPhase
+       > check failed: test/actual.txt differs from test/expected.txt
+       For full logs, run:
+         nix log /nix/store/hfdq25abjc7pwsnn58vizdmahzy7klk8-report-0.2.0.drv
+```
+
+輸出的開頭列出要建置的 derivation 與 Nix 先下載的建置工具，這裡省略。這次是 builder 以結束碼 1 結束。錯誤附上 log 的最後幾行，預設最多 25 行 ([log-lines](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-log-lines))。本例的 log 只有 9 行，所以全部都在其中。log 更長時，完整的 log 以 [`nix log`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-log.html) 讀取，參數可以是錯誤訊息中的 `.drv`:
+
+```sh
+drv=$(nix eval --raw .#default.drvPath)
+nix log "$drv"
+```
+
+```text
+got build log for '/nix/store/hfdq25abjc7pwsnn58vizdmahzy7klk8-report-0.2.0.drv' from 'daemon'
+Running phase: unpackPhase
+@nix { "action": "setPhase", "phase": "unpackPhase" }
+unpacking source archive /nix/store/3dnq685np9hr4jgkpdlb2ipya9jlanx0-src
+source root is src
+Running phase: patchPhase
+@nix { "action": "setPhase", "phase": "patchPhase" }
+Running phase: updateAutotoolsGnuConfigScriptsPhase
+@nix { "action": "setPhase", "phase": "updateAutotoolsGnuConfigScriptsPhase" }
+Running phase: configurePhase
+@nix { "action": "setPhase", "phase": "configurePhase" }
+no configure script, doing nothing
+Running phase: buildPhase
+@nix { "action": "setPhase", "phase": "buildPhase" }
+check failed: test/actual.txt differs from test/expected.txt
+```
+
+`nix log` 先說明 log 從哪裡取得，這裡是 daemon。`@nix` 開頭的行是 stdenv 告訴 Nix 目前 phase 的訊息 ([setup.sh](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/setup.sh#L1712-L1722))，建置錯誤附上的 log 中沒有它們。
+
+`check.sh` 只印出兩個檔案不同，沒有印出它們的內容，所以 log 中找不到差異在哪裡。`nix build -L` (`--print-build-logs`) 在建置進行時就印出完整的 log ([nix build](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-print-build-logs))，但同樣只有 builder 印出的內容。
+
+## 保留建置目錄: --keep-failed
+
+`--keep-failed` 在建置失敗時保留建置目錄，並印出它的路徑 ([--keep-failed](https://nix.dev/manual/nix/2.36/command-ref/opt-common.html#opt-keep-failed))。建置目錄預設在 `/nix/var/nix/builds` 之下 ([build-dir](https://nix.dev/manual/nix/2.36/store/types/local-store.html#store-local-store-build-dir))。下面加上 `-L` 一起執行。Nix 把 log 與錯誤印在標準錯誤，`2>&1 | tee` 把它們同時存進 `build.log`:
+
+```sh
+nix build -L --keep-failed 2>&1 | tee build.log
+```
+
+```text
+report> Running phase: unpackPhase
+report> unpacking source archive /nix/store/3dnq685np9hr4jgkpdlb2ipya9jlanx0-src
+report> source root is src
+report> Running phase: patchPhase
+report> Running phase: updateAutotoolsGnuConfigScriptsPhase
+report> Running phase: configurePhase
+report> no configure script, doing nothing
+report> Running phase: buildPhase
+report> check failed: test/actual.txt differs from test/expected.txt
+note: keeping build directory "/nix/var/nix/builds/nix-…/build"
+error: Cannot build '/nix/store/hfdq25abjc7pwsnn58vizdmahzy7klk8-report-0.2.0.drv'.
+```
+
+`-L` 印出的每一行前面有 `report>`。`note: keeping build directory` 之後是保留的目錄。`nix-…` 的 `…` 是行程編號與一個計數器，每次建置都不同 ([file-system.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libutil/file-system.cc#L539-L545))，下面的輸出也一樣。從 `build.log` 取出路徑，列出目錄與測試目錄的內容:
+
+```sh
+kept=$(grep -o '/nix/var/nix/builds/[^"]*' build.log)
+ls "$kept" "$kept/src/test"
+```
+
+```text
+/nix/var/nix/builds/nix-…/build:
+env-vars
+src
+
+/nix/var/nix/builds/nix-…/build/src/test:
+actual.txt
+expected.txt
+input.txt
+```
+
+`src` 是解開的原始碼，`buildPhase` 修改與寫出的檔案都還在，包括 `check.sh` 寫出的 `test/actual.txt`。比較預期與實際的輸出:
+
+{/* lab: exit=nonzero */}
+
+```sh
+diff "$kept/src/test/expected.txt" "$kept/src/test/actual.txt"
+```
+
+```text
+1c1
+< ==== report 0.1.0 ====
+---
+> ==== report 0.2.0 ====
+```
+
+標題中的版本不同: `package.nix` 的 `version` 是 `0.2.0`，`expected.txt` 還是 `0.1.0`。
+
+`env-vars` 是 stdenv 寫下的建置環境變數，`source` 它可以重建 builder 的環境。它的權限是 `0600`，設定 `noDumpEnvVars` 時不寫出 ([setup.sh](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/setup.sh#L1171-L1189))。看目錄與 `env-vars` 的擁有者:
+
+```sh
+stat -c '%A %U %n' "${kept%/build}" "$kept" "$kept/env-vars"
+```
+
+```text
+drwxr-xr-x root /nix/var/nix/builds/nix-…
+drwxr-xr-x nixbld1 /nix/var/nix/builds/nix-…/build
+-rw------- nixbld1 /nix/var/nix/builds/nix-…/build/env-vars
+```
+
+`${kept%/build}` 去掉路徑結尾的 `/build`，是 Nix 為這次建置建立的上層目錄。它屬於 root，`build` 與 `env-vars` 屬於 build user `nixbld1`。一般帳號對它們沒有寫入權限，讀不到 `env-vars`，也不能刪除這個目錄。讀完後以 root 刪除整個上層目錄:
+
+```sh
+sudo rm -r "${kept%/build}"
+```
+
+修正預期輸出後建置，再執行程式:
+
+```sh
+sed -i 's/report 0\.1\.0/report 0.2.0/' src/test/expected.txt
+nix build
+printf '%s\n' web db web | ./result/bin/report
+```
+
+```text
+==== report 0.2.0 ====
+      2 web
+      1 db
+```
+
+## 多出來的相依: nix why-depends
+
+`--closure-size` 印出 closure 中所有路徑的 NAR 大小總和 ([nix path-info](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-path-info.html#opt-closure-size))。看 closure 的大小，並找出其中的 C 編譯器 `gcc`:
+
+```sh
+nix path-info --closure-size --human-readable ./result
+gcc=$(nix path-info --recursive ./result | grep -E -- '-gcc-[0-9.]+$')
+echo "$gcc"
+```
+
+```text
+/nix/store/85xd6fx4xckm0mr3z727mhgn27m3rmm1-report-0.2.0  423.6 MiB
+/nix/store/vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0
+```
+
+一個 4 行的腳本，closure 有 423.6 MiB，其中有 `gcc-16.2.0`。[使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/) 中的 `nix why-depends` 只列出經過的路徑。`--precise` 再列出每一步是上一個路徑中的哪個檔案 reference 了下一個路徑，以及 reference 前後的內容 ([--precise](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-why-depends.html#opt-precise)):
+
+```sh
+nix why-depends --precise ./result "$gcc"
+```
+
+```text
+/nix/store/85xd6fx4xckm0mr3z727mhgn27m3rmm1-report-0.2.0
+└───share/report/build-info: …c-wrapper-16.2.0/bin:/nix/store/vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0/bin:/nix/store/z6wpc…
+    → /nix/store/vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0
+```
+
+第二行是 `share/report/build-info` 中 reference 前後各 32 個位元組，首尾的 `…` 是 Nix 印出的，表示片段之外還有內容 ([why-depends.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/nix/why-depends.cc#L232-L238))。第三行的 `→` 指向被 reference 的路徑，這裡一步就到 `gcc`。Nix 在輸出中搜尋 store 路徑的雜湊部分，以此決定輸出 reference 哪些路徑 ([nix why-depends](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-why-depends.html#description))。`installPhase` 寫入的 `PATH` 含有建置環境中工具的 store 路徑，片段中的 `gcc-16.2.0/bin` 就是其中之一 ([cc-wrapper 的 setup hook](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/cc-wrapper/setup-hook.sh#L100-L103))。路徑經過好幾步時，每一步各列出一個檔案。`--all` 列出所有路徑而不只是最短的一條 ([--all](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-why-depends.html#opt-all))，`--derivation` 改查建置時的相依 ([--derivation](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-why-depends.html#opt-derivation))。
+
+刪掉 `installPhase` 中建立 `share/report` 並寫出 `build-info` 的兩行，再建置與比較:
+
+```sh
+sed -i '/share\/report/d' package.nix
+nix build
+nix path-info --closure-size --human-readable ./result
+nix why-depends ./result "$gcc"
+```
+
+```text
+/nix/store/1lw8j4fcfaf76knyf1hpgnkiy2jbp786-report-0.2.0  47.8 MiB
+'/nix/store/1lw8j4fcfaf76knyf1hpgnkiy2jbp786-report-0.2.0' does not depend on '/nix/store/vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0'
+```
+
+closure 從 423.6 MiB 降到 47.8 MiB，`nix why-depends` 回報新的輸出不再依賴 `gcc`。
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/debug-flake
+```
+
+`result` 是 GC root，刪除後本頁建置的路徑可以被垃圾回收刪除，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/#垃圾回收)。
