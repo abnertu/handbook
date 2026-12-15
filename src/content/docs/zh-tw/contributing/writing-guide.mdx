@@ -188,7 +188,8 @@ lab:
 | `file=<路徑>` | 區塊內容寫入這個路徑。相對路徑以目前的工作目錄為準。可加 `as=` 與 `mode=<權限>` |
 | `show=<路徑>` | 區塊是既有檔案的節錄。lab 工具確認區塊是該檔案的連續片段 |
 | `check=<檢查器>` | 寫入後執行檢查器: `actionlint`，`gitlab-ci-lint`，`compose-config` 或 `nix-parse` |
-| `parse=expr`，`parse=attrs`，`parse=let` | 不是檔案的 `nix` 區塊以哪一種包裝交給 `nix-instantiate --parse` |
+| `parse=expr`，`parse=attrs`，`parse=let` | 不是完整檔案的 `nix` 區塊的包裝: `expr` 是一個運算式，`attrs` 是一組屬性，`let` 是 `let` 的繫結。`npm run format`，`npm run lint` 與 lab 工具都在包裝內處理這個區塊 |
+| `free=<名稱>,<名稱>` | `nix` 節錄從周圍的程式碼取得的變數，例如 `free=pkgs,lib`。Nix 的 parser 把其他沒有宣告的變數當成錯誤 |
 | `stdin=@secret:<名稱>` | 互動輸入的內容，例如 `read -rs` 讀取的 token，來自 VM 內的值檔案，不經過主機 |
 | `replace="<頁面的值> <VM 中的值> ..."` | 區塊中的讀者自訂值，例如 GitLab 的網址。值成對列出，每個值都不含空格。lab 工具執行前在區塊與它的預期輸出中把每對的前者換成後者。只用於指令與 `file=` 區塊，`show=` 區塊不能含讀者自訂值 |
 | `distro=debian`，`distro=arch` | 只在這個發行版的 VM 執行。在其他發行版的 VM 中略過，原因記為 `other-distro` |
@@ -204,7 +205,7 @@ lab:
 - `at=container:` 區塊的 `as=` 是擁有容器的 VM 帳號。lab 工具以這個帳號執行 `podman exec`，找不到容器時以 root 執行 `docker exec`。容器內的使用者不變。
 - 每個帶 `title` 的區塊都要有 `file=` 或 `show=`。
 - 以 `file=` 寫入的檔案必須在頁面結束前被讀過，或帶有 `check=`。
-- 標 `nix` 的區塊必須能解析: 檔案用 `check=nix-parse`，片段用 `parse=`。不是 Nix 語法的結構示意標成 `text`，例如 `packages.<system>.<name>`。
+- 標 `nix` 的區塊必須能解析: 檔案用 `check=nix-parse`，片段用 `parse=`，節錄使用的外部變數列在 `free=`。不是 Nix 語法的結構示意標成 `text`，例如 `packages.<system>.<name>`。
 - 略過的區塊不得超過該頁指令區塊的 30%。超過時這一頁改列為未實機執行。
 - `<Steps>`，`<Tabs>` 與清單內的區塊與頂層的區塊同樣處理。分頁中屬於 lab 有 VM 的發行版 (Debian 與 Arch Linux) 的區塊標 `distro=`，屬於其他發行版的區塊標 `skip=other-distro`。
 - 指令中的讀者自訂值集中在一個變數區塊，放在第一個使用它們的步驟之前，並以 `replace=` 標出 VM 中使用的值。`file=` 區塊不能引用變數，其中的讀者自訂值直接以 `replace=` 標出。
@@ -234,19 +235,21 @@ sidebar:
 
 ## 程式碼區塊
 
-- 每個程式碼區塊都標註語言: `sh`，`text`，`yaml`，`toml`，`json`，`js`，`xml`，`dockerfile` 或 `ini`。`text` 是指令輸出，其他語言都有 formatter 或 linter，remark-lint 拒絕清單外的語言。程式碼區塊要用新的語言時，先加上它的 formatter 與 linter，再把它加入清單。
+- 每個程式碼區塊都標註語言: `sh`，`text`，`yaml`，`toml`，`json`，`js`，`xml`，`nix`，`dockerfile` 或 `ini`。`text` 是指令輸出，其他語言都有 formatter 或 linter，remark-lint 拒絕清單外的語言。程式碼區塊要用新的語言時，先加上它的 formatter 與 linter，再把它加入清單。
 - 指令區塊標成 `sh`。
 - 代表檔案內容的區塊加上 `title`，例如 `title="config.toml"`。
 - 指令前不加提示符號 `$`，讓讀者可以直接複製。指令本身包含 `$` 時保留，例如 `$HOME`。
 - 指令輸出放在另一個程式碼區塊，語言標成 `text`。
 - 程式碼區塊與行內程式碼中的內容不受本頁的標點規則限制。
-- `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml`，`xml` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
+- `npm run format` 格式化 `sh`，`dockerfile`，`js`，`json`，`toml`，`xml`，`nix` 與 `yaml` 區塊，縮排 2 個空格。`text` 與 `ini` 區塊保持原樣。
 - `sh` 區塊依 shfmt 的規則格式化: `case` 的分支縮排一層，重新導向符號與檔名之間不加空格，`&&` 與 `|` 放在行尾。
 - `dockerfile` 區塊依 dockerfmt 格式化。`RUN` 的指令換行時，`&&` 放在下一行的開頭。
 - `js`，`json`，`toml`，`xml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。`xml` 區塊保留屬性值的引號與元素中的文字，所以可以照程式印出的樣子寫，例如 libvirt 的單引號。
+- `nix` 區塊依 nixfmt 格式化，在 80 欄處換行。有 `parse=attrs` 或 `parse=let` 的節錄在包裝內格式化，再去掉包裝。nixfmt 遇到語法錯誤時停止，不修改檔案。
 - `sh` 區塊必須通過 ShellCheck。ShellCheck 把同一頁的 `sh` 區塊依序串成一個腳本檢查，所以不會把前面區塊設定的變數當成未定義。lab 執行時哪些區塊共用變數，見本頁的區塊指示一節。以 `#!` 開頭的區塊是一個腳本檔，ShellCheck 單獨檢查它，並依第一行選擇 shell 的語法。
 - `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
+- `nix` 區塊必須通過 `nix-instantiate --parse`: 語法正確，沒有未定義的變數，同一個屬性不定義兩次。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
 - `xml` 區塊與 SVG 檔案必須是 well-formed 的 XML: 標籤成對，屬性不重複，只有一個根元素。Prettier 的 XML parser 接受不成對的標籤，格式化時可能丟掉它，例如把 `<b></c>` 改成 `<b />`，所以 `npm run format` 先以嚴格的 parser 檢查，有錯誤時不修改檔案。
 - `yaml` 區塊可以使用 Compose 的合併 tag `!reset` 與 `!override`。其他未知的 tag 是錯誤。
@@ -282,4 +285,4 @@ npm run build
 
 `npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
 
-`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze` 與 Podman 的 `quadlet`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint 與 actionlint。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。
+`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`，Podman 的 `quadlet` 與 Nix 的 `nix-instantiate`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint，actionlint 與 nixfmt。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。

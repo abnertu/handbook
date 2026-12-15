@@ -10,6 +10,11 @@
     "url": "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64",
     "sha256": "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244"
   },
+  "nixfmt": {
+    "version": "1.5.0",
+    "url": "https://github.com/NixOS/nixfmt/releases/download/v1.5.0/nixfmt",
+    "sha256": "aa029247ab89c897e2f3948463967553f902f86e86e3402fa28cb29c4a44f745"
+  },
   "shellcheck": {
     "version": "0.12.0",
     "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.gz",

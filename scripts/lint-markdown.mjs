@@ -60,7 +60,7 @@ function linter(file) {
 			// here has a formatter or a check in format-markdown.mjs and lint-code-blocks.mjs; `text`
 			// is command output. A new language must get its own before it joins this list.
 			.use(remarkLintFencedCodeFlag, {
-				flags: ['dockerfile', 'ini', 'js', 'json', 'sh', 'text', 'toml', 'xml', 'yaml'],
+				flags: ['dockerfile', 'ini', 'js', 'json', 'nix', 'sh', 'text', 'toml', 'xml', 'yaml'],
 			})
 			// Starlight renders the frontmatter title as the page's only h1.
 			.use(remarkLintFirstHeadingLevel, page ? 2 : 1)

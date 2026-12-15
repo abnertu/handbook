@@ -186,6 +186,33 @@ test('XML blocks with a duplicate attribute or a mismatched close tag are report
 	);
 });
 
+test('the Nix parser checks a nix block inside its wrapper, with the names that it declares', async () => {
+	const text = page([
+		'{/* lab: parse=attrs free=pkgs */}',
+		'',
+		'```nix',
+		'hello = pkgs.hello;',
+		'```',
+		'',
+		'{/* lab: parse=attrs */}',
+		'',
+		'```nix',
+		'hello = pkgs.hello;',
+		'```',
+		'',
+		'```nix',
+		'{ a = 1; a = 2; }',
+		'```',
+	]);
+	const found = await problems(text);
+
+	assert.deepEqual(
+		found.map((line) => line.split(': ').slice(0, 2).join(': ')),
+		['10: nix', '14: nix'],
+	);
+	assert.match(found[0] ?? '', /undefined variable 'pkgs'/);
+});
+
 test('a YAML block with a duplicate key is reported', async () => {
 	const found = await problems(page(['```yaml', 'key: 1', 'key: 2', '```']));
 

@@ -1,7 +1,8 @@
 // Checks the code blocks in Markdown and MDX pages, and reports each problem at its line in the
 // page. ShellCheck checks sh, hadolint checks dockerfile and systemd-analyze checks ini units.
 // Podman's quadlet checks ini Quadlet files, and systemd-analyze the units that it generates. A
-// parser checks yaml, toml, json and js. Other languages, such as text, stay unchecked.
+// parser checks yaml, toml, json, js and xml, and the Nix parser checks nix. Other languages, such
+// as text, stay unchecked.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -13,6 +14,7 @@ import { visit } from 'unist-util-visit';
 import { parseAllDocuments } from 'yaml';
 import { ROOT } from './files.mjs';
 import { describeError, markdownParser, PLACEHOLDER } from './markdown.mjs';
+import { nixError, nixWrapper } from './nix.mjs';
 import { toolPath } from './tools.mjs';
 import { xmlError } from './xml.mjs';
 
@@ -482,6 +484,29 @@ function checkParse(file, node, problems) {
 }
 
 /**
+ * @param {string} file
+ * @param {Code} node
+ * @param {import('./nix.mjs').NixWrapper} wrapper
+ * @param {string[]} problems
+ */
+function checkNix(file, node, wrapper, problems) {
+	/** @type {{ line: number, message: string } | undefined} */
+	let found;
+
+	try {
+		found = nixError(node.value, wrapper);
+	} catch (error) {
+		// A bad directive is a problem of the page. A missing nix-instantiate fails the check.
+		if (error instanceof Error && error.message.startsWith('nix-instantiate:')) throw error;
+
+		found = { line: 1, message: reasonOf(error) ?? '' };
+	}
+
+	if (found)
+		problems.push(`${file}:${String(firstLine(node) + found.line - 1)}: nix: ${found.message}`);
+}
+
+/**
  * Tags that an application defines for its own YAML files. The Compose merge tags remove or
  * replace a value of an earlier file (https://docs.docker.com/reference/compose-file/merge/).
  */
@@ -515,9 +540,15 @@ export async function lintCodeBlocks(file, text) {
 
 	/** @type {Code[]} */
 	const blocks = [];
+	/** @type {Map<Code, import('./nix.mjs').NixWrapper>} */
+	const wrappers = new Map();
 
-	visit(tree, 'code', (node) => {
+	visit(tree, 'code', (node, index, parent) => {
 		blocks.push(node);
+
+		if (node.lang === 'nix' && index !== undefined) {
+			wrappers.set(node, nixWrapper(parent?.children[index - 1]));
+		}
 	});
 
 	/** @type {string[]} */
@@ -548,6 +579,8 @@ export async function lintCodeBlocks(file, text) {
 				problems.push(
 					`${file}:${String(firstLine(node) - 1)}: ini: name the unit or Quadlet file with title="<name>.service" or title="<name>.container"`,
 				);
+			} else if (node.lang === 'nix') {
+				checkNix(file, node, wrappers.get(node) ?? nixWrapper(undefined), problems);
 			} else checkParse(file, node, problems);
 		}
 

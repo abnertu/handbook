@@ -7,6 +7,8 @@ import pluginToml from 'prettier-plugin-toml';
 import remarkStringify from 'remark-stringify';
 import { visit } from 'unist-util-visit';
 import { markdownParser, PLACEHOLDER } from './markdown.mjs';
+import { formatNix, nixWrapper } from './nix.mjs';
+import { toolPath } from './tools.mjs';
 import { xmlError } from './xml.mjs';
 
 /** @typedef {import('mdast').Code} Code */
@@ -180,9 +182,27 @@ function blockError(path, start, what, error) {
 /**
  * @param {string} path
  * @param {Code} node
+ * @param {import('./nix.mjs').Sibling | undefined} previous the node before the block
  */
-async function formatCode(path, node) {
+async function formatCode(path, node, previous) {
 	const lang = node.lang;
+
+	// nixfmt formats a Nix block inside the wrapper that its lab directive names. It stops on a block
+	// that does not parse.
+	if (lang === 'nix') {
+		try {
+			node.value = formatNix(await toolPath('nixfmt'), node.value, nixWrapper(previous));
+		} catch (error) {
+			const place = /** @type {{ line?: number }} */ (error).line ?? 1;
+			const line = String((node.position?.start.line ?? 0) + place);
+			const reason = error instanceof Error ? error.message : String(error);
+
+			throw new Error(`${path}:${line}: nix block: ${reason}`, { cause: error });
+		}
+
+		return;
+	}
+
 	const options = lang ? CODE_BLOCK_OPTIONS[lang] : undefined;
 
 	if (!lang || !options) return;
@@ -232,8 +252,10 @@ export async function formatMarkdown(path, text) {
 	/** @type {Promise<void>[]} */
 	const jobs = [];
 
-	visit(tree, 'code', (node) => {
-		jobs.push(formatCode(path, node));
+	visit(tree, 'code', (node, index, parent) => {
+		const previous = index === undefined ? undefined : parent?.children[index - 1];
+
+		jobs.push(formatCode(path, node, previous));
 	});
 
 	visit(tree, 'yaml', (node) => {

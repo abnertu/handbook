@@ -31,6 +31,14 @@ jobs:
       - name: Download Pinned Linters
         run: npm run tools
 
+      # The nix block linter runs nix-instantiate. The installer is pinned by its SHA-256.
+      - name: Install Nix
+        run: |
+          curl -fsSL https://releases.nixos.org/nix/nix-2.36.1/install -o "$RUNNER_TEMP/install-nix"
+          echo "70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36  $RUNNER_TEMP/install-nix" | sha256sum -c -
+          sh "$RUNNER_TEMP/install-nix" --no-daemon --yes --no-channel-add
+          echo "$HOME/.nix-profile/bin" >>"$GITHUB_PATH"
+
       - name: Run Linter Tests
         run: npm test
 
