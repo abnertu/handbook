@@ -1,0 +1,223 @@
+---
+title: 打包一個程式
+description: 以 stdenv.mkDerivation 打包一個 shell 腳本，看建置經過哪些 phase，分清 nativeBuildInputs 與 buildInputs，並以 install check 抓出放錯清單的相依。
+sidebar:
+  order: 3
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+Nixpkgs 的套件大多以 `stdenv.mkDerivation` 寫成。它產生一個 derivation，builder 依序執行一串 phase: 解開原始碼，設定，編譯，安裝，修正 ([Phases](https://nixos.org/manual/nixpkgs/stable/#sec-stdenv-phases))。代價是 `stdenv` 帶著 GCC 等建置工具 ([Tools provided by stdenv](https://nixos.org/manual/nixpkgs/stable/#sec-tools-of-stdenv))。本頁第一次建置一個 3 行的 shell 腳本時，下載了含 `gcc` 與 `binutils` 的 43 個路徑，共 96.4 MiB，解壓後 429.2 MiB。[寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 以 `writeShellApplication` 打包同樣的腳本，只下載 30 個路徑，共 17.2 MiB。
+
+## 先決條件
+
+- 依 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/) 的先決條件設定 Nix 與 `nixpkgs`。
+- 讀過 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+## 寫出程式與套件
+
+建立目錄與要打包的腳本。它以 `#!/usr/bin/env bash` 開頭，呼叫 `cowsay`:
+
+```sh
+mkdir -p ~/greet/src && cd ~/greet
+```
+
+{/* lab: file=src/greet */}
+
+```sh title="src/greet"
+#!/usr/bin/env bash
+set -eu
+cowsay "hello, ${1:-world}"
+```
+
+`package.nix` 是一個函式，參數是它需要的套件。`callPackage` 從 Nixpkgs 找出同名的套件傳進來:
+
+{/* lab: file=package.nix check=nix-parse */}
+
+```nix title="package.nix"
+{
+  lib,
+  stdenv,
+  makeWrapper,
+  bash,
+  cowsay,
+}:
+stdenv.mkDerivation {
+  pname = "greet";
+  version = "0.1.0";
+  src = ./src;
+  strictDeps = true;
+  nativeBuildInputs = [ makeWrapper ];
+  buildInputs = [ bash ];
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 greet $out/bin/greet
+    wrapProgram $out/bin/greet --prefix PATH : ${lib.makeBinPath [ cowsay ]}
+    runHook postInstall
+  '';
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    $out/bin/greet check | grep "hello, check"
+    runHook postInstallCheck
+  '';
+}
+```
+
+`default.nix` 取得固定 revision 的 Nixpkgs，再以 `callPackage` 呼叫 `package.nix`:
+
+{/* lab: file=default.nix check=nix-parse */}
+
+```nix title="default.nix"
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+  pkgs = nixpkgs.legacyPackages.${builtins.currentSystem};
+in
+pkgs.callPackage ./package.nix { }
+```
+
+## 建置並執行
+
+```sh
+nix build --file default.nix
+./result/bin/greet nix
+```
+
+```text
+ ____________
+< hello, nix >
+ ------------
+```
+
+## 建置經過的 phase
+
+`nix log` 印出建置 log。每個 phase 以 `Running phase:` 開頭:
+
+```sh
+nix log --file default.nix | grep -E '^(Running phase|no |patching|/nix/store/.*interpreter)'
+```
+
+```text
+Running phase: unpackPhase
+Running phase: patchPhase
+Running phase: updateAutotoolsGnuConfigScriptsPhase
+Running phase: configurePhase
+no configure script, doing nothing
+Running phase: buildPhase
+no Makefile or custom buildPhase, doing nothing
+Running phase: installPhase
+Running phase: fixupPhase
+patching script interpreter paths in /nix/store/…-greet-0.1.0
+/nix/store/…/bin/.greet-wrapped: interpreter directive changed from "#!/usr/bin/env bash" to "/nix/store/…-bash-interactive-5.3p20/bin/bash"
+Running phase: installCheckPhase
+```
+
+本頁預期輸出中的 `…` 代表 store 路徑的雜湊，`/nix/store/…/bin` 中的 `…` 代表 `greet` 輸出的目錄名稱。
+
+| phase | 本例做了什麼 |
+| --- | --- |
+| `unpackPhase` | 把 `src` 複製到建置目錄 |
+| `configurePhase` | 沒有 `configure` 腳本，略過 |
+| `buildPhase` | 沒有 `Makefile`，略過 |
+| `installPhase` | 執行 `package.nix` 寫的 `installPhase` |
+| `fixupPhase` | 把腳本的 `#!/usr/bin/env bash` 改成 store 中的 `bash` |
+| `installCheckPhase` | `doInstallCheck = true` 時執行，確認安裝的程式可以執行 |
+
+自己寫 phase 時，開頭與結尾的 `runHook` 讓 `preInstall` 與 `postInstall` 這類 hook 仍會執行 ([Phases](https://nixos.org/manual/nixpkgs/stable/#sec-stdenv-phases))。
+
+`wrapProgram` 把原本的腳本改名為 `.greet-wrapped`，再寫一個設定 `PATH` 後執行它的 `greet` ([wrapProgram](https://nixos.org/manual/nixpkgs/stable/#fun-wrapProgram)):
+
+```sh
+ls -A result/bin
+grep cowsay result/bin/greet | head -n 1
+```
+
+```text
+.greet-wrapped
+greet
+PATH=${PATH/':''/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4/bin'':'/':'}
+```
+
+## nativeBuildInputs 與 buildInputs
+
+兩個清單依相依在什麼時候被使用來區分 ([Specifying dependencies](https://nixos.org/manual/nixpkgs/stable/#ssec-stdenv-dependencies-overview)):
+
+| 清單 | 放什麼 | 本例 |
+| --- | --- | --- |
+| `nativeBuildInputs` | 建置時執行的程式與 setup hook，例如 `pkg-config`，`makeWrapper` | `makeWrapper`，提供 `wrapProgram` |
+| `buildInputs` | 會連結或複製進輸出，或在執行時使用的相依，例如函式庫 `zlib`，安裝的腳本的直譯器 | `bash`，`fixupPhase` 以它修正腳本的 `#!` |
+
+建置後，輸出的 closure 只含有輸出中 reference 的路徑。`bash` 與 `cowsay` 在其中，只在建置時使用的 `makeWrapper` 不在其中:
+
+```sh
+nix path-info --recursive ./result | grep -E 'bash|cowsay|wrapper'
+```
+
+```text
+/nix/store/0pyz2yqh3dicxn8sgiqgbvp052rxm42h-bash-5.3p20
+/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4
+/nix/store/wjs5vnkw1kxr0c76ncrmsr5sjsgz1iwi-bash-interactive-5.3p20
+```
+
+`.greet-wrapped` 的直譯器是 `bash-interactive-5.3p20`，見上方 log 中 `interpreter directive changed` 那一行。Nixpkgs 的 `bash` 就是 `bash-interactive`，`bashInteractive` 是它的別名 ([all-packages.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/all-packages.nix#L2723-L2730))。
+
+## 放錯清單的相依
+
+非交叉編譯時，`stdenv` 預設容許相依放錯清單，執行時才需要的相依只放在 `nativeBuildInputs` 通常也能用。`strictDeps = true` 關閉這個容許，放錯時在建置中就失敗 ([strictDeps](https://nixos.org/manual/nixpkgs/stable/#var-stdenv-strictDeps))。把 `bash` 移到 `nativeBuildInputs`:
+
+```sh
+cp package.nix package.nix.orig
+sed -i 's/nativeBuildInputs = \[ makeWrapper \];/nativeBuildInputs = [ makeWrapper bash ];/; /buildInputs = \[ bash \];/d' package.nix
+grep -n 'Inputs' package.nix
+```
+
+```text
+13:  nativeBuildInputs = [ makeWrapper bash ];
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build --file default.nix
+```
+
+```text
+       > Running phase: installCheckPhase
+       > /nix/store/…-greet-0.1.0/bin/greet: /nix/store/…-greet-0.1.0/bin/.greet-wrapped: /usr/bin/env: bad interpreter: No such file or directory
+```
+
+`fixupPhase` 以 `patchShebangs` 修正安裝的腳本，它的 `--host` 只找執行時可用的指令 ([patch-shebangs.sh](https://nixos.org/manual/nixpkgs/stable/#patch-shebangs.sh))。安裝的腳本需要的直譯器因此要放在 `buildInputs` ([Specifying dependencies](https://nixos.org/manual/nixpkgs/stable/#ssec-stdenv-dependencies-overview))。`strictDeps` 關閉了容許，只在 `nativeBuildInputs` 中的 `bash` 不算，所以 `#!/usr/bin/env bash` 沒有被修正。`fixupPhase` 本身沒有失敗，sandbox 中沒有 `/usr/bin/env`，錯誤到 install check 執行程式時才出現。
+
+還原 `package.nix`:
+
+```sh
+mv package.nix.orig package.nix
+nix build --file default.nix
+```
+
+## 進入建置環境
+
+`nix develop` 開啟的 shell 有這個套件的建置環境，`package.nix` 的屬性成為環境變數。只在執行時使用的 `cowsay` 不在 `PATH` 中:
+
+```sh
+nix develop --file default.nix --command sh -c 'echo "native: $nativeBuildInputs"; echo "build: $buildInputs"; command -v cowsay || echo "cowsay is not in the build environment"'
+```
+
+```text
+native: /nix/store/…-make-shell-wrapper-hook
+build: /nix/store/m2jflj1p14nra5rz9pmlbzldr04br31a-bash-interactive-5.3p20-dev
+cowsay is not in the build environment
+```
+
+`bash` 有多個輸出，列入建置相依時使用它的 `dev` 輸出 ([Using a split package](https://nixos.org/manual/nixpkgs/stable/#sec-multiple-outputs-using-split-packages))。
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/greet
+```

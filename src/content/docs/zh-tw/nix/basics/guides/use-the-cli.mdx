@@ -1,0 +1,196 @@
+---
+title: 使用 nix 指令
+description: 以 nix build，run，shell 與 develop 取得並執行 Nixpkgs 的套件，以 flake metadata 與 why-depends 查詢來源與相依，再以垃圾回收刪除不再使用的路徑。
+sidebar:
+  order: 2
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+`nix` 指令的大多數子指令接受 installable，例如 `nixpkgs#hello`。`#` 前面是 flake reference，後面是 flake 輸出中的屬性 ([Installables](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix.html#installables))。這些指令下載或建置的路徑都留在 store 中，直到 [垃圾回收](#垃圾回收) 刪除它們。本頁的實測中，`nix build nixpkgs#cowsay` 下載 8 個路徑，解壓後 59.7 MiB，`nix develop nixpkgs#hello` 另外下載 36 個路徑，其中有 C 編譯器與建置工具。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。
+- `nixpkgs` 指到本手冊固定的 Nixpkgs revision。在 registry 加入一筆使用者的設定:
+
+  ```sh
+  nix registry add nixpkgs github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6
+  nix registry list | grep 'flake:nixpkgs'
+  ```
+
+  ```text
+  user…flake:nixpkgs github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6
+  ```
+
+  `…` 是對齊欄位的空格。沒有這筆設定時，`nixpkgs` 指向 [全域 registry](https://channels.nixos.org/flake-registry.json) 中的 `nixpkgs-unstable`，套件的版本與 store 路徑會與本頁不同。使用者的設定優先於全域 registry ([nix registry](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-registry.html))。不再需要時以 `nix registry remove nixpkgs` 刪除。
+
+## 查看 flake 的來源
+
+`nix flake metadata` 顯示 `nixpkgs` 解析成哪個 URL，鎖定的 revision，以及原始碼在 store 中的路徑:
+
+```sh
+nix flake metadata nixpkgs
+```
+
+```text
+Resolved URL:  github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6
+Locked URL:    github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D
+Path:          /nix/store/plv709pf2qpqbqbzs22ymisasyxryy4k-source
+Revision:      ff8c1669a92f2e940794464130164ea73ed8c9a6
+```
+
+`nix flake show` 列出 flake 的輸出。Nixpkgs 的套件在 `legacyPackages` 下，它太大，所以只顯示名稱:
+
+```sh
+nix flake show nixpkgs | grep -E '^(├|└)───'
+```
+
+```text
+├───checks
+├───devShells
+├───formatter
+├───htmlDocs: unknown
+├───legacyPackages
+├───lib: unknown
+└───nixosModules
+```
+
+## 建置: nix build
+
+`nix build` 建置或下載套件，並在目前的目錄建立指向輸出的 `result`:
+
+```sh
+mkdir -p ~/nix-cli && cd ~/nix-cli
+nix build nixpkgs#hello
+./result/bin/hello
+```
+
+```text
+Hello, world!
+```
+
+`--no-link` 不建立 `result`，`--print-out-paths` 印出輸出路徑:
+
+```sh
+nix build nixpkgs#cowsay --no-link --print-out-paths
+nix eval nixpkgs#cowsay.meta.outputsToInstall
+```
+
+```text
+/nix/store/87pnsl8m8m2q355gwqcpd645lg763n7w-cowsay-3.8.4-man
+/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4
+[ "out" "man" ]
+```
+
+沒有以 `^` 指定輸出時，Nix 建置 `meta.outputsToInstall` 列出的輸出 ([Derivation output selection](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix.html#derivation-output-selection))。`cowsay` 的是 `out` 與 `man`，所以印出兩個路徑。
+
+## 執行: nix run
+
+`nix run` 建置套件後執行它的程式，`--` 之後的參數交給程式。程式依序取 `meta.mainProgram`，`pname`，`name` 中的名稱 ([nix run](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-run.html)):
+
+```sh
+nix run nixpkgs#hello -- --greeting=hi
+```
+
+```text
+hi
+```
+
+## 暫時使用: nix shell
+
+`nix shell` 執行一個指令，`PATH` 中加入指定套件的程式 ([nix shell](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-env-shell.html))。不加 `--command` 時它開啟一個新的 shell，離開後程式就不在 `PATH` 中:
+
+```sh
+nix shell nixpkgs#cowsay nixpkgs#hello --command sh -c 'hello; command -v cowsay'
+command -v cowsay || echo "cowsay is not on PATH"
+```
+
+```text
+Hello, world!
+/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4/bin/cowsay
+cowsay is not on PATH
+```
+
+套件沒有安裝進任何 profile，只有這個指令看得到它。
+
+## 建置環境: nix develop
+
+`nix develop` 開啟的 shell 與 Nix 建置這個套件時的環境幾乎相同，有編譯器，`make` 與套件的建置相依 ([nix develop](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-develop.html)):
+
+```sh
+nix develop nixpkgs#hello --command sh -c 'command -v gcc make'
+```
+
+```text
+/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin/gcc
+/nix/store/5jnhyl7nrwv6jscqjbkygw5c68395yak-gnumake-4.4.1/bin/make
+```
+
+`nix shell nixpkgs#hello` 給的是 `hello` 這個程式。`nix develop nixpkgs#hello` 給的是建置 `hello` 所需的工具。對自己的程式使用 `nix develop` 見 [打包一個程式](/handbook/zh-tw/nix/basics/guides/package-a-program/)。
+
+## 查詢相依: nix why-depends
+
+`nix why-depends` 顯示一個套件為什麼 reference 另一個:
+
+```sh
+nix why-depends nixpkgs#hello 'nixpkgs#glibc^out'
+```
+
+```text
+/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+└───/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79
+```
+
+`^out` 選擇 `glibc` 的 `out` 輸出。`glibc` 的 `meta.outputsToInstall` 是 `[ "bin" ]`，所以不加 `^out` 時 Nix 選擇的是 `bin` 輸出:
+
+```sh
+nix eval nixpkgs#glibc.meta.outputsToInstall
+```
+
+```text
+[ "bin" ]
+```
+
+## 垃圾回收
+
+`nix store gc` 刪除從 GC root 到達不了的 store 路徑 ([nix store gc](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-store-gc.html)，[Garbage Collector Roots](https://nix.dev/manual/nix/2.36/package-management/garbage-collector-roots.html))。`result` 是一個 GC root，所以 `hello` 不會被刪除:
+
+```sh
+nix-store --gc --print-roots | grep "$PWD/result"
+nix store gc
+test -e "$(readlink result)" && echo "hello is kept"
+```
+
+```text
+"…/nix-cli/result" -> /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+hello is kept
+```
+
+`…` 是使用者的家目錄。刪掉 `result` 後，`hello` 也被刪除:
+
+```sh
+rm result
+nix store gc
+test -e /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3 || echo "hello is deleted"
+```
+
+```text
+… store paths deleted, … freed
+hello is deleted
+```
+
+`…` 是刪除的路徑數與釋放的空間，每台機器不同。
+
+垃圾回收也保留 profile 的每個 generation 用到的路徑 ([Garbage Collection](https://nix.dev/manual/nix/2.36/package-management/garbage-collection.html))。先以 `nix profile wipe-history --older-than 30d` 刪除舊的 generation，垃圾回收才能刪除只有舊的 generation 用到的路徑 ([nix profile wipe-history](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-profile-wipe-history.html))。
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/nix-cli
+```

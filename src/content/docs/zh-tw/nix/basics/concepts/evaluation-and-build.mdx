@@ -1,0 +1,152 @@
+---
+title: 求值與建置
+description: Nix 先求值得到 derivation，再建置 derivation 得到輸出。本頁說明兩個階段各自做什麼，錯誤出在哪個階段，sandbox 限制了什麼，以及可以連網的固定輸出 derivation。
+sidebar:
+  order: 2
+---
+
+`nix build` 分兩個階段。求值 (evaluation) 執行 Nix 語言，得到 derivation 並寫進 store，手冊稱為 instantiation。建置執行 derivation 的 builder，得到輸出，手冊稱為 realisation ([Glossary](https://nix.dev/manual/nix/2.36/glossary.html#gloss-instantiate))。兩個階段的輸入，限制與錯誤都不同，看出錯誤出在哪個階段，就知道要改哪裡。
+
+## 求值得到 derivation
+
+求值只執行 Nix 語言，不執行任何建置程序。求出 `drvPath` 時，derivation 已經寫進 store，輸出還不存在:
+
+```sh
+d=$(nix eval --raw nixpkgs#cowsay.drvPath)
+echo "$d"
+test -e "$d" && echo "derivation exists"
+test -e "$(nix eval --raw nixpkgs#cowsay.outPath)" || echo "output missing"
+```
+
+```text
+/nix/store/59majww4r7ccazpsyfcfc4klygla6ydp-cowsay-3.8.4.drv
+derivation exists
+output missing
+```
+
+Nix 語言是惰性的，只求出產生結果所需要的部分 ([Laziness](https://nix.dev/manual/nix/2.36/language/evaluation.html#laziness))。Nixpkgs 是一個很大的 attribute set，`nix build nixpkgs#cowsay` 只求出 `cowsay` 與它用到的值，其他套件不被求值。
+
+## 建置執行 builder
+
+建置讀取 `.drv`，在 sandbox 中執行它記載的 builder，再把輸出登記進 store ([Building](https://nix.dev/manual/nix/2.36/store/building.html))。輸出已經在 store 中時，Nix 不建置。substituter 有這個輸出時，Nix 下載它而不建置。
+
+## 錯誤出在哪個階段
+
+求值錯誤沒有 `.drv` 路徑，也沒有 `Cannot build`，因為這時還沒有 derivation。運算式中的錯誤通常指到位置，例如 `at «string»:1:20` 或 `.nix` 檔的某一行，位置之前可能有 `… while evaluating` 或 `… from call site` 這類說明求值過程的行，也可能沒有。找不到 flake 屬性這類錯誤則沒有位置，見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/)。例如:
+
+```sh
+nix eval --expr 'let pkgs = { }; in pkgs.missing'
+```
+
+```text
+error:
+       … while evaluating the attribute 'missing'
+         at «string»:1:20:
+            1| let pkgs = { }; in pkgs.missing
+             |                    ^
+
+       error: attribute 'missing' missing
+```
+
+建置錯誤以 `error: Cannot build` 加上失敗的 `.drv` 路徑開頭，接著是 builder 的結束碼與 log 的最後幾行。下面的 derivation 求值成功，builder 以結束碼 `3` 結束:
+
+{/* lab: parse=expr */}
+
+```nix
+derivation {
+  name = "fails";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [
+    "-c"
+    "echo about to fail; exit 3"
+  ];
+}
+```
+
+```text
+error: Cannot build '/nix/store/m73rxq1cyxkg78zcifcsb20bppza2xv0-fails.drv'.
+       Reason: builder failed with exit code 3.
+       Output paths:
+         /nix/store/dgdilbdr7gfx5f2yyd3kqlqc5d4dp1hn-fails
+       Last 1 log lines:
+       > about to fail
+       For full logs, run:
+         nix log /nix/store/m73rxq1cyxkg78zcifcsb20bppza2xv0-fails.drv
+```
+
+| 階段 | 執行的東西 | 錯誤的特徵 | 要改的地方 |
+| --- | --- | --- | --- |
+| 求值 | Nix 語言 | 沒有 `.drv`，通常指到運算式的位置 | `.nix` 檔中的運算式 |
+| 建置 | derivation 的 builder | `error: Cannot build` 與 `.drv` 路徑，引用 builder 的 log | builder 的腳本，原始碼或缺少的輸入，以 `nix log` 讀完整的 log |
+
+## sandbox
+
+Linux 上 `sandbox` 的預設值是 `true` ([sandbox](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox))。builder 只看得到輸入的 store 路徑，暫存的建置目錄，私有的 `/proc` 與 `/dev`，以及 `sandbox-paths` 設定的路徑。它在私有的 PID，mount，network，IPC 與 UTS namespace 中執行。
+
+所以一般的 derivation 不能連網。下面的 derivation 在建置時以 `curl` 下載一個檔案:
+
+{/* lab: parse=expr free=pkgs */}
+
+```nix
+pkgs.runCommand "net" { nativeBuildInputs = [ pkgs.curl ]; } ''
+  curl -sS https://cache.nixos.org/nix-cache-info > $out
+''
+```
+
+sandbox 中沒有可用的網路，連主機名稱都查不到，建置失敗:
+
+```text
+       Reason: builder failed with exit code 6.
+       > curl: (6) Could not resolve host: cache.nixos.org
+```
+
+[練習 1](/handbook/zh-tw/nix/basics/labs/01-first-derivation/) 中，builder 的 `HOME` 是 `/homeless-shelter`，`PATH` 是 `/path-not-set`，`/home` 不存在。sandbox 讓同一個 derivation 在不同機器上盡量得到同樣的結果，binary cache 以 store 路徑提供的輸出才能代替本機建置 ([Building](https://nix.dev/manual/nix/2.36/store/building.html))。
+
+## 固定輸出的 derivation
+
+下載原始碼需要網路。固定輸出的 derivation (fixed-output derivation) 事先以 `outputHash` 宣告輸出的雜湊，它的 builder 可以連網 ([Glossary](https://nix.dev/manual/nix/2.36/glossary.html#gloss-fixed-output-derivation))。建置後 Nix 比對輸出的雜湊，不符時建置失敗 ([Fixed-output content-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html#fixed))。Nixpkgs 的 `fetchurl` 就是這種 derivation，它的 `.drv` 中，輸出 `out` 帶有 `hash` 欄位。
+
+它的輸出路徑只由名稱，雜湊與雜湊的方式 (`outputHashMode`) 決定，不管輸出是怎麼產生的 ([Content-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/content-address.html))。下面的函式以 `command` 產生輸出，宣告的雜湊是內容 `hello` 加換行的 SHA-256:
+
+{/* lab: parse=expr */}
+
+```nix
+{ command }:
+derivation {
+  name = "fixed";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [
+    "-c"
+    command
+  ];
+  outputHashMode = "flat";
+  outputHashAlgo = "sha256";
+  outputHash = "sha256-WJG1tSLV3whtD/CxEPvZ0hu0/HFjrzTQgoai6Eb2vgM=";
+}
+```
+
+依序以三個指令建置，derivation 都不同，輸出路徑都相同:
+
+| `command` | derivation | 輸出路徑 | 輸出的內容 |
+| --- | --- | --- | --- |
+| `echo hello > $out` | `bimd6dg2…-fixed.drv` | `ilghkg8s…-fixed` | `hello`，實際建置 |
+| `printf "hello\n" > $out` | `p3n1526s…-fixed.drv` | `ilghkg8s…-fixed` | `hello`，沒有建置 |
+| `echo bye > $out` | `q4p4wl6p…-fixed.drv` | `ilghkg8s…-fixed` | `hello`，沒有建置 |
+
+第三個指令會寫出 `bye`，但 Nix 沒有建置它。輸出路徑已經在 store 中，Nix 直接使用。同樣的事發生在改了 `fetchurl` 的網址卻沒改雜湊時: 本機繼續使用舊的檔案。substituter 有舊檔案時，其他機器也下載舊的檔案。store 與 substituter 都沒有舊檔案的機器才會下載新網址，以雜湊不符失敗。
+
+所以改網址或版本時，先把雜湊換成 `sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=` (Nixpkgs 的 `lib.fakeHash`)，建置一次，再從錯誤取得實際的雜湊:
+
+```text
+error: hash mismatch in fixed-output derivation '/nix/store/1m6j64rad31qx6wmhgqx3lxf7mpcs0ny-fixed.drv':
+         specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            got:    sha256-q8b9WV/AedMRTUtxpNhLHR0Ped8ecPiBMhLypl2JFt8=
+```
+
+## 取捨
+
+- 固定輸出的 derivation 只以雜湊保證結果。builder 可以連網，也可以做任何事，所以審查變更時要看雜湊是否跟著網址一起改。
+- 求值只能讀取 Nix 允許的輸入。`nix eval --expr` 預設是 pure evaluation，沒有 `builtins.currentSystem`，也不能以 `import` 讀取家目錄中的 `.nix` 檔，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/)。flake 預設也是 pure evaluation ([Flakes](https://nix.dev/concepts/flakes.html#running-commands))。`builtins.getEnv` 在 pure evaluation 中不會失敗，而是傳回空字串 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))，所以讀取環境變數的運算式不報錯，只是得到 `""`。
+- sandbox 讓建置不依賴主機的檔案，但測試需要網路或特殊裝置時，要改寫測試或在建置以外執行。
