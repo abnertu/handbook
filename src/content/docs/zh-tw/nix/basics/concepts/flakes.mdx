@@ -1,0 +1,114 @@
+---
+title: flake
+description: flake 以 flake.nix 宣告輸入與輸出，以 flake.lock 鎖定每個輸入的版本。本頁說明 flake 解決了什麼，flake.lock 記載什麼，與 channel 的差別，以及使用 flake 的代價。
+sidebar:
+  order: 3
+---
+
+flake 是根目錄有 `flake.nix` 的檔案樹。`flake.nix` 宣告相依的其他 flake (輸入) 與它提供的套件，開發環境與檢查 (輸出)。Nix 自動產生 `flake.lock`，把每個輸入鎖定到一個確切的版本 ([nix flake](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html))。同一份 `flake.nix` 與 `flake.lock` 在每台機器上得到同樣的輸入。flake 在 Nix 2.36 仍是實驗功能，要啟用 `flakes`。
+
+## 解決的問題
+
+沒有 flake 時，運算式以 `import <nixpkgs>` 取得 Nixpkgs，`<nixpkgs>` 由 `NIX_PATH` 與每台機器訂閱的 channel 決定 ([nix-channel](https://nix.dev/manual/nix/2.36/command-ref/nix-channel.html))。兩台機器執行同一個檔案，得到的 Nixpkgs 版本取決於各自上次更新 channel 的時間。運算式也能讀取環境變數與任意檔案。
+
+flake 的輸入寫在 `flake.nix`，版本記在 `flake.lock`，兩者都在專案中。flake 預設以 pure evaluation 求值 ([Flakes](https://nix.dev/concepts/flakes.html#running-commands))。pure evaluation 只允許存取以雜湊指定的檔案，並停用 `builtins.currentSystem` 等不純的常數，結果只由宣告的輸入決定 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。
+
+| | channel | flake |
+| --- | --- | --- |
+| 版本記在哪裡 | 每台機器訂閱的 channel | 專案中的 `flake.lock` |
+| 更新 | `nix-channel --update` | `nix flake update` |
+| 取得相依 | `import <nixpkgs>`，由 `NIX_PATH` 決定 | `flake.nix` 的 `inputs` |
+| 求值 | 可以讀取環境變數與任意檔案 | pure evaluation |
+
+## flake.nix
+
+`flake.nix` 是一個 attribute set。`inputs` 列出輸入的 flake reference。`outputs` 是一個函式，參數是 `self` 與每個輸入，傳回這個 flake 的輸出:
+
+{/* lab: parse=expr */}
+
+```nix title="flake.nix"
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    in
+    {
+      packages.x86_64-linux = {
+        sub = pkgs.runCommand "sub" { src = ./src; } "ls -A $src > $out";
+        whole = pkgs.runCommand "whole" { src = self; } "ls -A $src > $out";
+      };
+    };
+}
+```
+
+輸出的名稱有固定的意義，例如 `packages.<system>.<name>` 給 `nix build`，`devShells.<system>.<name>` 給 `nix develop`，`checks.<system>.<name>` 給 `nix flake check`。完整的對照見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/)。
+
+`flake.nix` 中的簡稱，例如 `nixpkgs`，不使用系統與使用者的 registry，經過全域 registry 解析成完整的 URL，再記在 `flake.lock` ([nix registry](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-registry.html#description))。全域 registry 從網路下載，過期後自動更新，所以 `inputs` 寫完整的 URL，例如 `github:NixOS/nixpkgs/nixos-26.11`，才能從 `flake.nix` 看出輸入的來源。
+
+## flake.lock
+
+第一次使用 flake 時，Nix 建立 `flake.lock`。上面的 `flake.nix` 得到的 `flake.lock`:
+
+```json title="flake.lock"
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797089183,
+        "narHash": "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ff8c1669a92f2e940794464130164ea73ed8c9a6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ff8c1669a92f2e940794464130164ea73ed8c9a6",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+```
+
+除了 `root` 以外，每個節點是一個輸入。`root` 列出這個 flake 自己的輸入。`original` 是 `flake.nix` 寫的 reference，`locked` 是鎖定的版本，加上內容的 `narHash` ([Lock files](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#lock-files))。`flake.nix` 沒有寫 commit 時，例如只寫分支 `nixos-26.11`，`original` 也沒有 commit，`locked` 記錄鎖定時的 commit。輸入的輸入也是節點，所以整個相依圖都被鎖定。
+
+`flake.nix` 新增的輸入在下次使用時加入 `flake.lock`，已鎖定的輸入不變 ([nix flake lock](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-lock.html))。要更新已鎖定的輸入，執行 `nix flake update`，見 [更新輸入](/handbook/zh-tw/nix/basics/guides/update-inputs/)。`flake.lock` 與 `flake.nix` 一起 commit。
+
+## 代價
+
+- **只看得到 Git 追蹤的檔案。** flake 在 Git repository 中時，Nix 只讀取已加入 Git 的檔案 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types))。新的檔案沒有 `git add` 就不存在:
+
+  ```text
+  error: Path 'flake.nix' in the repository "/home/lab/obs2" is not tracked by Git.
+
+         To make it visible to Nix, run:
+
+         git -C "/home/lab/obs2" add -N "flake.nix"
+  ```
+
+- **每次求值都讀過整個檔案樹。** Nix 2.35 起，flake 的檔案不再每次都複製進 store，但 Nix 仍讀取並計算整個檔案樹的雜湊 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。repository 很大時，每次求值都要花這段時間。
+
+- **被 derivation 使用的檔案會複製進 store。** 上面的 flake 中，`sub` 的 `src = ./src` 只複製 `src` 目錄，`whole` 的 `src = self` 複製所有追蹤的檔案。這個 flake 的 Git repository 還追蹤了 1 MiB 的 `data.bin`:
+
+  | `src` | 複製進 store 的內容 |
+  | --- | --- |
+  | `./src` | `hi.sh` |
+  | `self` | `data.bin`，`flake.lock`，`flake.nix`，`src`，共 1.0 MiB |
+
+  store 中的檔案每個使用者都能讀取，追蹤的檔案中不能有機密，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+- **`path:` flake 整個複製。** 以 `path:.` 指定上面的 Git 目錄時，Nix 把整個目錄複製進 store，包括 `.git`，`result` 與沒有追蹤的檔案 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。目錄不是 Git repository 時，它也是 `path:` flake，同樣整個複製 ([nix flake](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#path-like-syntax))。
+
+只是臨時使用 Nixpkgs 中的程式時，不需要自己的 flake: `nix shell nixpkgs#cowsay` 從 registry 取得 Nixpkgs，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/)。要固定版本，與別人共用，或在 CI 中重現同一個結果時，才值得寫 `flake.nix` 與維護 `flake.lock`。

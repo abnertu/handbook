@@ -1,0 +1,197 @@
+---
+title: 更新輸入
+description: 以兩個本機的 flake 練習 nix flake update，只更新一個輸入，以 follows 讓輸入共用同一份 Nixpkgs，以及用 --override-input 暫時換掉一個輸入。
+sidebar:
+  order: 5
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+`flake.lock` 鎖定每個輸入的版本，輸入的新 commit 只在更新時進入 `flake.lock`。更新換掉相依的程式碼，所以建置的結果跟著改變，可能要重新建置，也可能建置失敗。一次只更新一個輸入時，失敗的原因只在那個輸入的變化中。這裡以兩個本機的 Git repository 練習: `mylib` 是一個提供值的 flake，`app` 以它為輸入。`mylib` 的更新不經過網路，每一步的變化都看得到。兩個 flake 的 `nixpkgs` 輸入仍來自 GitHub，與 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 是同一個 commit。
+
+## 先決條件
+
+- 依 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 的先決條件準備 Nix 與 `git`。
+- `python3`，用來讀 `flake.lock`。
+
+## 建立 mylib
+
+```sh
+mkdir -p /tmp/nix-lab-inputs/mylib && cd /tmp/nix-lab-inputs/mylib
+git init -q -b main
+git config user.name "Nix Lab"
+git config user.email nix-lab@example.invalid
+```
+
+`mylib` 自己也有 `nixpkgs` 輸入:
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { nixpkgs, ... }:
+    {
+      lib.greeting = "hello from mylib v1";
+    };
+}
+```
+
+```sh
+git add flake.nix
+git commit -qm v1
+```
+
+## 建立 app
+
+```sh
+mkdir -p /tmp/nix-lab-inputs/app && cd /tmp/nix-lab-inputs/app
+git init -q -b main
+```
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+    mylib.url = "git+file:///tmp/nix-lab-inputs/mylib";
+  };
+
+  outputs =
+    { mylib, ... }:
+    {
+      greeting = mylib.lib.greeting;
+    };
+}
+```
+
+```sh
+git add flake.nix
+nix eval .#greeting
+```
+
+```text
+• Added input 'mylib':
+    'git+file:///tmp/nix-lab-inputs/mylib?ref=refs/heads/main&rev=…' (…)
+• Added input 'mylib/nixpkgs':
+• Added input 'nixpkgs':
+"hello from mylib v1"
+```
+
+`rev=…` 是 commit，`(…)` 是 commit 的日期，下面的輸出也一樣。`flake.lock` 記錄了三個輸入: `mylib`，`mylib` 的 `nixpkgs`，以及 `app` 自己的 `nixpkgs`。兩個 `nixpkgs` 是不同的節點:
+
+```sh
+python3 -c 'import json; print(sorted(json.load(open("flake.lock"))["nodes"]))'
+```
+
+```text
+['mylib', 'nixpkgs', 'nixpkgs_2', 'root']
+```
+
+## 只更新一個輸入
+
+在 `mylib` 加一個新的 commit:
+
+```sh
+cd /tmp/nix-lab-inputs/mylib
+sed -i 's/v1/v2/' flake.nix
+git commit -qam v2
+cd /tmp/nix-lab-inputs/app
+nix eval .#greeting
+```
+
+```text
+"hello from mylib v1"
+```
+
+`app` 仍得到 v1，因為 `flake.lock` 鎖定的是 v1 的 commit。`nix flake update` 加上輸入的名稱，只更新那一個輸入 ([nix flake update](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-update.html)):
+
+```sh
+nix flake update mylib
+nix eval .#greeting
+```
+
+```text
+• Updated input 'mylib':
+    'git+file:///tmp/nix-lab-inputs/mylib?ref=refs/heads/main&rev=…' (…)
+  → 'git+file:///tmp/nix-lab-inputs/mylib?ref=refs/heads/main&rev=…' (…)
+"hello from mylib v2"
+```
+
+不加名稱時，`nix flake update` 更新所有輸入。`nixpkgs` 的 URL 寫了 commit，所以它不會變。URL 寫的是分支時，更新會取得分支目前的 commit。
+
+## 以 follows 共用輸入
+
+`mylib` 與 `app` 各有一份 `nixpkgs`，`flake.lock` 中是兩個節點。兩者鎖定不同的 commit 時，`mylib` 以它的 `nixpkgs` 產生的套件與 `app` 的套件來自不同版本的 Nixpkgs。Nix 只在用到一份 Nixpkgs 的值時才對它求值 ([Laziness](https://nix.dev/manual/nix/2.36/language/evaluation.html#laziness))，本例的 `mylib` 就沒有用到它的 `nixpkgs`。`follows` 讓 `mylib` 的 `nixpkgs` 改用 `app` 的 `nixpkgs`，減少 flake 的相依 ([Flake inputs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#flake-inputs))。代價是 `mylib` 改用它的作者沒有測試過的 Nixpkgs 版本。輸入只提供 overlay 或 NixOS module 時，它們套用在上層 flake 的 `nixpkgs` 上，輸入自己的 `nixpkgs` 通常用不到，同一節說明這時以 `follows` 消除它一般沒有好處。在 `mylib.url` 下面加一行:
+
+```sh
+sed -i 's|^    mylib.url = .*|&\n    mylib.inputs.nixpkgs.follows = "nixpkgs";|' flake.nix
+grep -n 'mylib' flake.nix
+```
+
+```text
+4:    mylib.url = "git+file:///tmp/nix-lab-inputs/mylib";
+5:    mylib.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+[`nix flake lock`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-lock.html) 補上 `flake.nix` 改變的部分，不更新已經鎖定的輸入:
+
+```sh
+nix flake lock
+python3 -c 'import json; print(sorted(json.load(open("flake.lock"))["nodes"]))'
+```
+
+```text
+• Updated input 'mylib/nixpkgs':
+  → follows 'nixpkgs'
+['mylib', 'nixpkgs', 'root']
+```
+
+`nix flake metadata` 顯示輸入的樹:
+
+```sh
+nix flake metadata | sed -n '/^Inputs:/,$p'
+```
+
+```text
+Inputs:
+├───mylib: git+file:///tmp/nix-lab-inputs/mylib?ref=refs/heads/main&rev=… (…)
+│   └───nixpkgs follows input 'nixpkgs'
+└───nixpkgs: github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D (2026-12-12 15:26:23)
+```
+
+## 暫時換掉一個輸入
+
+開發 `mylib` 時，常要在 commit 之前讓 `app` 試用它的修改。[`--override-input`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-lock.html#opt-override-input) 在這一次執行中把輸入換成另一個 flake reference，不寫入 `flake.lock`:
+
+```sh
+cd /tmp/nix-lab-inputs/mylib
+sed -i 's/v2/v3-draft/' flake.nix
+cd /tmp/nix-lab-inputs/app
+sha256sum flake.lock >lock.sha256
+nix eval .#greeting --override-input mylib path:/tmp/nix-lab-inputs/mylib
+nix eval .#greeting
+sha256sum --check --quiet lock.sha256 && echo "flake.lock is unchanged"
+```
+
+```text
+"hello from mylib v3-draft"
+"hello from mylib v2"
+flake.lock is unchanged
+```
+
+`path:` 讀取目錄目前的內容，不需要加入 Git，見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。不加 `--override-input` 時，`flake.lock` 中的 `mylib` 鎖定 v2 的 commit，所以沒有 commit 的修改不會出現在結果中。
+
+## 清理
+
+```sh
+cd ~ && rm -rf /tmp/nix-lab-inputs
+```

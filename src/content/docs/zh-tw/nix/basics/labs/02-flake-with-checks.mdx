@@ -1,0 +1,178 @@
+---
+title: "練習 2: 以 check 抓出錯誤"
+description: 寫一個有測試的 flake，加入一個會失敗的測試案例，從 nix flake check 的輸出找出原因，修正程式後讓 check 通過。
+sidebar:
+  label: "2. 以 check 抓出錯誤"
+  order: 2
+lab:
+  env: nix
+  versions: [nix]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+flake 的 check 是一般的 derivation，建置成功就是通過。這個練習寫一個把標題轉成網址片段的小程式 `slugify`，以 check 測試它，再加入一個讓程式出錯的案例。
+
+## 目標
+
+完成後你能:
+
+- 把測試寫成 flake 的 check。
+- 從 `nix flake check` 的輸出找到失敗的 check 與它的 log。
+- 只建置一個 check。
+- 說明 check 何時會重新執行。
+
+## 先決條件
+
+- 依 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 的先決條件準備 Nix 與 `git`。
+
+## 步驟
+
+<Steps>
+  1. 建立 Git repository:
+
+     ```sh
+     mkdir -p ~/nix-lab02 && cd ~/nix-lab02
+     git init -q
+     ```
+
+  2. 寫程式。它把參數轉成小寫，再把空格換成 `-`:
+
+     {/* lab: file=slugify.sh */}
+
+     ```sh title="slugify.sh"
+     printf '%s\n' "$*" | tr '[:upper:]' '[:lower:]' | tr ' ' '-'
+     ```
+
+  3. 寫 `flake.nix`。`checks.<system>.slugify` 以 `check` 函式比較程式的輸出與預期的結果，不同時印出兩者並失敗:
+
+     {/* lab: file=flake.nix check=nix-parse */}
+
+     ```nix title="flake.nix"
+     {
+       inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+       outputs =
+         { self, nixpkgs }:
+         let
+           system = "x86_64-linux";
+           pkgs = nixpkgs.legacyPackages.${system};
+         in
+         {
+           packages.${system}.default = pkgs.writeShellApplication {
+             name = "slugify";
+             runtimeInputs = [ pkgs.coreutils ];
+             text = builtins.readFile ./slugify.sh;
+           };
+           checks.${system}.slugify =
+             pkgs.runCommand "slugify-test"
+               { nativeBuildInputs = [ self.packages.${system}.default ]; }
+               ''
+                 check() {
+                   got=$(slugify "$1")
+                   if [ "$got" != "$2" ]; then
+                     echo "slugify '$1': got '$got', want '$2'"
+                     exit 1
+                   fi
+                 }
+                 check "Hello Nix" hello-nix
+                 touch $out
+               '';
+         };
+     }
+     ```
+
+  4. 加入 Git 並執行 check:
+
+     ```sh
+     git add slugify.sh flake.nix
+     nix flake check
+     ```
+
+     ```text
+     all checks passed!
+     ```
+
+  5. 加入一個兩個空格的案例。網址片段中不該有連續的 `-`:
+
+     ```sh
+     sed -i 's/^\( *\)check "Hello Nix" hello-nix$/&\n\1check "Hello  Nix" hello-nix/' flake.nix
+     grep -n 'check "' flake.nix
+     ```
+
+     ```text
+     27:            check "Hello Nix" hello-nix
+     28:            check "Hello  Nix" hello-nix
+     ```
+
+  6. 再執行 check。這次失敗:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     nix flake check
+     ```
+
+     ```text
+     error: failed to build attribute 'checks.x86_64-linux.slugify', …
+            Reason: builder failed with exit code 1.
+            Last 1 log lines:
+            > slugify 'Hello  Nix': got 'hello--nix', want 'hello-nix'
+            For full logs, run:
+     ```
+
+     `…` 省略失敗的 derivation 的路徑與重複的說明。`Last 1 log lines` 下面是 check 印出的訊息。log 較長時，以 `For full logs, run:` 下一行的 `nix log` 指令讀完整的 log。
+
+  7. 修正程式。`tr -s` 把連續的 `-` 合成一個:
+
+     ```sh
+     sed -i "s/tr ' ' '-'/tr -s ' ' '-'/" slugify.sh
+     cat slugify.sh
+     nix flake check
+     ```
+
+     ```text
+     printf '%s\n' "$*" | tr '[:upper:]' '[:lower:]' | tr -s ' ' '-'
+     all checks passed!
+     ```
+
+  8. 只建置一個 check。check 是一般的 derivation，`nix build` 可以直接建置它:
+
+     ```sh
+     nix build .#checks.x86_64-linux.slugify --print-out-paths --rebuild
+     ```
+
+     ```text
+     /nix/store/…-slugify-test
+     ```
+
+     [`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-rebuild) 讓 Nix 再建置一次，並與 store 中已有的輸出比較。`…` 是 store 路徑的雜湊。
+</Steps>
+
+## 確認結果
+
+check 的輸出已在 store 中，再執行 `nix flake check` 時不會重新建置。改了 `slugify.sh` 或 check 本身，derivation 就不同，check 才會再執行，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/):
+
+```sh
+nix flake check 2>&1 | grep -c 'building' || true
+```
+
+```text
+0
+```
+
+## 清理
+
+```sh
+cd ~ && rm -rf ~/nix-lab02
+```
+
+## 延伸挑戰
+
+- 加入空字串的案例，決定 `slugify ""` 應該輸出什麼，再讓程式符合它。
+- 加入一個以 ShellCheck 檢查 `slugify.sh` 的 check。`writeShellApplication` 已經在建置時執行 ShellCheck，說明兩者的差別。
+- 在 `flake.nix` 旁新增一個 `README.md` 並加入 Git，再執行 `nix flake check`。說明 check 有沒有重新執行，以及原因。

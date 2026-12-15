@@ -1,0 +1,109 @@
+---
+title: flake 輸出速查
+description: flake 常用輸出的名稱，型別與使用它的 nix 指令，以及 nix build，run，develop 找屬性的順序。
+sidebar:
+  label: flake 輸出
+  order: 2
+---
+
+flake 的輸出是一個 attribute set，`nix build`，`nix run`，`nix develop` 與 `nix flake check` 依名稱從中找它們要的輸出。flake 的格式見 [nix flake](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#flake-format)，概念見 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。`<system>` 是平台名稱，例如 `x86_64-linux`。
+
+## 輸出
+
+`nix flake check` 求出每個輸出，確認它的型別 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))，並建置 `checks` 中的 derivation。
+
+| 輸出 | 型別 | 使用它的地方 |
+| --- | --- | --- |
+| `packages.<system>.<name>` | derivation | `nix build`，`nix shell`，`nix run`，`nix develop` |
+| `legacyPackages.<system>.<name>` | 巢狀的 attribute set，Nixpkgs 以它提供套件 | 與 `packages` 相同，順序在 `packages` 之後 |
+| `apps.<system>.<name>` | `{ type = "app"; program = "<路徑>"; }` | `nix run` |
+| `devShells.<system>.<name>` | derivation，通常以 `mkShell` 建立 | `nix develop` |
+| `checks.<system>.<name>` | derivation | `nix flake check` 建置它們 |
+| `formatter.<system>` | derivation，例如 `nixfmt-tree` | `nix fmt` |
+| `overlays.<name>` | Nixpkgs overlay，`final: prev: { … }` | 其他 flake 以它修改 Nixpkgs |
+| `nixosModules.<name>` | NixOS 模組 | NixOS 設定 |
+| `nixosConfigurations.<name>` | NixOS 系統 | `nix flake check` 求出它的 `config.system.build.toplevel` |
+| `templates.<name>` | `{ path = <目錄>; description = "…"; }` | `nix flake init -t` ([nix flake init](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-init.html)) |
+
+名稱 `default` 是沒有指定屬性時使用的輸出。
+
+## 一個含有各種輸出的 flake
+
+{/* lab: parse=expr */}
+
+```nix title="flake.nix"
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in
+    {
+      packages.${system}.default = pkgs.hello;
+      apps.${system}.default = {
+        type = "app";
+        program = "${pkgs.cowsay}/bin/cowsay";
+        meta.description = "Run cowsay";
+      };
+      devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.jq ]; };
+      checks.${system}.hello = pkgs.hello;
+      formatter.${system} = pkgs.nixfmt-tree;
+      overlays.default = final: prev: { };
+      nixosModules.default = { ... }: { };
+      templates.default = {
+        path = ./template;
+        description = "A starting point";
+      };
+    };
+}
+```
+
+`nix flake show` 列出它的輸出與型別:
+
+```text
+git+file:///home/lab/schema
+├───apps
+│   └───x86_64-linux
+│       └───default: app: Run cowsay
+├───checks
+│   └───x86_64-linux
+│       └───hello: derivation 'hello-2.12.3'
+├───devShells
+│   └───x86_64-linux
+│       └───default: development environment 'nix-shell'
+├───formatter
+│   └───x86_64-linux: package 'nixfmt-tree-2.6.0'
+├───nixosModules
+│   └───default: NixOS module
+├───overlays
+│   └───default: Nixpkgs overlay
+├───packages
+│   └───x86_64-linux
+│       └───default: package 'hello-2.12.3'
+└───templates
+    └───default: template: A starting point
+```
+
+在這個 flake 中，`nix run . -- moo` 執行 `cowsay`，`nix build` 建置 `hello`，`nix develop` 的環境有 `jq`。
+
+## 指令找屬性的順序
+
+installable 沒有 `#` 後的屬性時，指令使用預設的輸出。有屬性 `<name>` 時，依序嘗試幾個前綴 ([Installables](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix.html#flake-output-attribute))。
+
+| 指令 | 沒有屬性時 | 屬性 `<name>` 依序嘗試 |
+| --- | --- | --- |
+| `nix build`，`nix shell` 等多數指令 | `packages.<system>.default` | `packages.<system>.<name>`，`legacyPackages.<system>.<name>`，`<name>` |
+| `nix run` | `apps.<system>.default`，`packages.<system>.default` | `apps.<system>.<name>`，`packages.<system>.<name>`，`legacyPackages.<system>.<name>` ([nix run](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-run.html)) |
+| `nix develop` | `devShells.<system>.default`，`packages.<system>.default` | `devShells.<system>.<name>`，`packages.<system>.<name>`，`legacyPackages.<system>.<name>` ([nix develop](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-develop.html)) |
+| `nix fmt` | `formatter.<system>` | |
+
+`nixpkgs#hello` 能用，是因為 Nixpkgs 在 `legacyPackages.<system>.hello` 提供它。每個前綴都找不到時，錯誤列出嘗試過的屬性:
+
+```text
+error: flake 'git+file:///home/lab/schema' does not provide attribute 'packages.x86_64-linux.hello', 'legacyPackages.x86_64-linux.hello' or 'hello'
+```
+
+屬性以 `.` 開頭時，Nix 不加前綴，例如 `nix eval .#.templates.default.description`。

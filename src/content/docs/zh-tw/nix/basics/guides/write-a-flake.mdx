@@ -1,0 +1,217 @@
+---
+title: 寫一個 flake
+description: 從空目錄寫出一個有 packages，devShells，checks 與 formatter 的 flake，看 flake.lock 怎麼產生，並確認離開 devShell 後工具不在 PATH 中。
+sidebar:
+  order: 4
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+`nix build`，`nix develop`，`nix flake check` 與 `nix fmt` 都從同一個 `flake.nix` 找它們要的輸出。代價是 flake 中的檔案要先加入 Git，Nix 才看得到，而且 `flake.lock` 要與 `flake.nix` 一起 commit。這裡從空目錄寫出一個 flake，它提供一個呼叫 `cowsay` 的程式，一個有 `jq` 的開發環境，一個測試程式的 check，以及一個 formatter。輸出的名稱與用途見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/)。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。
+- `git`。
+- 讀過 [flake](/handbook/zh-tw/nix/basics/concepts/flakes/)。
+
+## 建立目錄
+
+flake 通常放在 Git repository 中:
+
+```sh
+mkdir -p ~/hello-flake && cd ~/hello-flake
+git init -q
+```
+
+## 寫 flake.nix
+
+`forAllSystems` 對每個平台呼叫一個函式，參數是該平台的 Nixpkgs，讓同一份定義產生 `x86_64-linux` 與 `aarch64-linux` 的輸出:
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  description = "A small flake";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+    in
+    {
+      packages = forAllSystems (pkgs: {
+        default = pkgs.writeShellApplication {
+          name = "greet";
+          runtimeInputs = [ pkgs.cowsay ];
+          text = ''cowsay "hello, ''${1:-world}"'';
+        };
+      });
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell { packages = [ pkgs.jq ]; };
+      });
+      checks = forAllSystems (pkgs: {
+        greet =
+          let
+            greet = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          in
+          pkgs.runCommand "greet-test" { } ''
+            ${greet}/bin/greet test | grep "hello, test"
+            touch $out
+          '';
+      });
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
+    };
+}
+```
+
+- [`writeShellApplication`](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeShellApplication) 把 `text` 寫成腳本，`runtimeInputs` 的程式加進它的 `PATH`，建置時以 ShellCheck 與 `bash -n` 檢查腳本。`''${` 是原文的 `${`，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/#字串)。
+- `checks.<system>.greet` 執行建置好的程式，輸出不含預期的文字時 `grep` 失敗，check 就失敗。
+- `self` 是這個 flake 自己的輸出，check 以它取得 `packages`。
+
+## 讓 Nix 看到檔案
+
+flake 在 Git repository 中時，Nix 只看得到已加入 Git 的檔案:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build
+```
+
+```text
+error: Path 'flake.nix' in the repository "…/hello-flake" is not tracked by Git.
+```
+
+`…` 是家目錄的路徑，下面的 `git+file://…` 也一樣。
+
+加入 Git 後再建置。不必 commit，`git add` 就夠了:
+
+```sh
+git add flake.nix
+nix build
+./result/bin/greet nix
+```
+
+```text
+ ____________
+< hello, nix >
+ ------------
+```
+
+第一次使用時，Nix 建立 `flake.lock`:
+
+```sh
+git status --short
+```
+
+```text
+ A flake.lock
+A  flake.nix
+?? result
+```
+
+`flake.lock` 要與 `flake.nix` 一起 commit。`result` 是建置的結果，加進 `.gitignore`:
+
+```sh
+echo result >.gitignore
+git add .gitignore flake.lock
+```
+
+## 查看輸出
+
+`nix flake show` 列出輸出。其他平台的輸出不求值，只標示 `omitted`:
+
+```sh
+nix flake show
+```
+
+```text
+git+file://…/hello-flake
+├───checks
+│   ├───aarch64-linux
+│   │   └───greet omitted (use '--all-systems' to show)
+│   └───x86_64-linux
+│       └───greet: derivation 'greet-test'
+├───devShells
+│   ├───aarch64-linux
+│   │   └───default omitted (use '--all-systems' to show)
+│   └───x86_64-linux
+│       └───default: development environment 'nix-shell'
+├───formatter
+│   ├───aarch64-linux omitted (use '--all-systems' to show)
+│   └───x86_64-linux: package 'nixfmt-tree-2.6.0'
+└───packages
+    ├───aarch64-linux
+    │   └───default omitted (use '--all-systems' to show)
+    └───x86_64-linux
+        └───default: package 'greet'
+```
+
+## 開發環境
+
+[`nix develop`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-develop.html) 進入 `devShells.<system>.default`。`--command` 在環境中執行一個指令，結束後回到原本的 shell:
+
+```sh
+nix develop --command jq --version
+command -v jq || echo "jq is not on PATH"
+```
+
+```text
+jq-1.8.2
+jq is not on PATH
+```
+
+不加 `--command` 時，`nix develop` 開啟一個新的 bash，`exit` 離開後回到原本的 shell。
+
+## 執行 check
+
+[`nix flake check`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html) 求出每個輸出，並建置目前平台的 check:
+
+```sh
+nix flake check
+```
+
+```text
+all checks passed!
+warning: The check omitted these incompatible systems: aarch64-linux
+```
+
+加上 [`--all-systems`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-all-systems) 時，Nix 也檢查其他平台的輸出。
+
+## 格式化
+
+[`nix fmt`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-fmt.html) 執行 `formatter.<system>`，這裡是手冊建議的 `nixfmt-tree`。在 `flake.nix` 的一行加入多餘的空格，再格式化:
+
+```sh
+sed -i 's/^  description = "A small flake";$/  description   =   "A small flake" ;/' flake.nix
+nix fmt
+git diff --quiet flake.nix && echo "flake.nix is formatted again"
+```
+
+```text
+formatted 1 files (1 changed) in …
+flake.nix is formatted again
+```
+
+`…` 是格式化花的時間。
+
+`git diff` 比較的是加入 Git 時的內容，沒有差異表示 `nix fmt` 把檔案還原成原本的格式。
+
+## 清理
+
+```sh
+cd ~ && rm -rf ~/hello-flake
+```
