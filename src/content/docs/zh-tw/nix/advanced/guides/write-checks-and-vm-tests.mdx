@@ -390,7 +390,7 @@ arch-switch-interface = pkgs.runCommand "arch-switch-interface-check" { } ''
 '';
 ```
 
-Nacre 的 `flake.nix` 把 check 分成 VM 測試，套件與其他三組 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L157-L175))，CI 讓每一組在自己的 job 中建置 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L244-L249))。VM 測試只有 4 個，每個在獨立的 runner 上執行，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是把需要大量資源的 VM 測試與快的 check 分成不同的 attribute set，CI 再把它們排進不同的 job。
+Nacre 的 `flake.nix` 把 check 分成 VM 測試，套件與其他三組 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L157-L175))，CI 讓每一組在自己的 job 中建置 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L244-L249))。VM 測試只有 4 個，每個在獨立的 runner 上執行，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是把需要大量資源的 VM 測試與快的 check 分成不同的 attribute set，CI 再把它們排進不同的 job。在 CI 中執行 check 的方式見 [在 CI 中使用 Nix](/handbook/zh-tw/nix/advanced/guides/nix-in-ci/)。
 
 ## 清理
 

@@ -1,0 +1,550 @@
+---
+title: 在 CI 中使用 Nix
+description: 在 GitHub Actions 安裝 Nix 並執行 nix flake check，把 check 拆成以 matrix 平行建置的 job，再以排程的 workflow 開 pull request 更新 flake.lock。
+sidebar:
+  order: 5
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+使用 GitHub 代管的 runner 時，GitHub Actions 的每個 job 都在一個新的 runner 中執行 ([Choosing GitHub-hosted runners](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#choosing-github-hosted-runners))，store 從空的開始。所以 CI 中的 `nix flake check` 每次都要先安裝 Nix，取得 Nixpkgs 的原始碼並求值，再從 substituter 下載建置用到的路徑。flake 自己的 derivation 沒有人上傳到 `cache.nixos.org`，每次都在 runner 上建置，見 [可重現性與 binary cache](/handbook/zh-tw/nix/advanced/concepts/reproducibility-and-caching/)。把 check 拆成多個 job 可以平行建置，但每個 job 都要再付一次這些成本。定期更新 `flake.lock` 的 job 要推送分支並建立 pull request，所以它的 token 有寫入權限，repository 也要允許 workflow 建立 pull request。
+
+本頁的範例 flake，以及三個 workflow 中的每個 Nix 指令，都在本手冊的 VM 中實際執行過，workflow 檔也以 actionlint 檢查過。workflow 本身沒有在 GitHub 上執行: 觸發的時機，runner 的環境，token 的權限與 pull request 的建立，依據的是 GitHub 與各個 action 的文件。
+
+## 先決條件
+
+- 依 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 的先決條件準備 Nix 與 `git`。
+- 讀過 [更新輸入](/handbook/zh-tw/nix/basics/guides/update-inputs/) 與 [寫 check 與 VM 測試](/handbook/zh-tw/nix/advanced/guides/write-checks-and-vm-tests/)。
+- 把 workflow 放到 GitHub 時，需要一個 GitHub repository，以及變更它的 Settings 的權限。
+
+## 範例 flake
+
+範例 flake 提供一個 `greet` 程式與兩個 check: `greet` 測試程式的輸出，`format` 以 nixfmt 檢查 `flake.nix` 的格式。兩個 check 用到的工具不同，拆成 job 時才看得出差別。
+
+定期更新的對象是寫成分支的輸入，例如 `github:NixOS/nixpkgs/nixos-26.11`。本頁的 `nixpkgs` 固定在一個 commit，結果才與本頁相同，`nix flake update` 不會改變它。所以 `greet` 的原始碼放在另一個本機的 Git repository `greet-src`，作為會前進的輸入，與 [更新輸入](/handbook/zh-tw/nix/basics/guides/update-inputs/) 的做法相同。把 flake 放到 GitHub 時，`greet-src` 要換成 runner 取得得到的網址，例如 `github:` 開頭的網址。
+
+建立 `greet-src` 與它的程式:
+
+```sh
+mkdir -p /tmp/nix-ci-lab/greet-src && cd /tmp/nix-ci-lab/greet-src
+git init -q -b main
+git config user.name "Nix Lab"
+git config user.email nix-lab@example.invalid
+```
+
+{/* lab: file=greet.sh */}
+
+```sh title="greet.sh"
+printf 'hello, %s\n' "${1:-world}"
+```
+
+```sh
+git add greet.sh
+git commit -qm "Add greet"
+```
+
+建立使用它的 flake:
+
+```sh
+mkdir -p /tmp/nix-ci-lab/app && cd /tmp/nix-ci-lab/app
+git init -q -b main
+```
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+    greet-src = {
+      url = "git+file:///tmp/nix-ci-lab/greet-src";
+      flake = false;
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      greet-src,
+    }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      package = self.packages.${system}.default;
+    in
+    {
+      packages.${system}.default = pkgs.writeShellApplication {
+        name = "greet";
+        text = builtins.readFile "${greet-src}/greet.sh";
+      };
+      checks.${system} = {
+        greet = pkgs.runCommand "greet-test" { } ''
+          got=$(${package}/bin/greet ci)
+          if [ "$got" != "hello, ci" ]; then
+            echo "greet ci: got '$got', want 'hello, ci'"
+            exit 1
+          fi
+          touch $out
+        '';
+        format = pkgs.runCommand "format-check" { } ''
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./flake.nix}
+          touch $out
+        '';
+      };
+    };
+}
+```
+
+`greet-src` 設定 `flake = false`，它只是一個原始碼目錄，不必有 `flake.nix` ([Flake inputs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#flake-inputs))。`greet` 的輸出不是 `hello, ci` 時，這個 check 印出實際的輸出並失敗。`nixfmt --check` 不修改檔案 ([Main.hs](https://github.com/NixOS/nixfmt/blob/3ada88408156ca4893acc1f7c7bc85cd82129f53/main/Main.hs#L79))，檔案不符合 nixfmt 的格式時，它印出檔案的路徑與 `not formatted` 並失敗 ([Main.hs](https://github.com/NixOS/nixfmt/blob/3ada88408156ca4893acc1f7c7bc85cd82129f53/main/Main.hs#L151-L158))。nixfmt 來自 `flake.lock` 鎖定的 Nixpkgs，所以 CI 與本機使用同一個版本。
+
+加入 Git 並鎖定輸入:
+
+```sh
+git add flake.nix
+nix flake lock
+git add flake.lock
+```
+
+```text
+warning: Git tree '/tmp/nix-ci-lab/app' is dirty
+warning: creating lock file "/tmp/nix-ci-lab/app/flake.lock":
+• Added input 'greet-src':
+    'git+file:///tmp/nix-ci-lab/greet-src?ref=refs/heads/main&rev=…' (…)
+• Added input 'nixpkgs':
+    'github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D' (2026-12-12)
+```
+
+`flake.nix` 加入了 Git 但沒有 commit，所以 Nix 警告 Git tree is dirty。本頁之後的輸出省略這一行。`rev=…` 是 `greet-src` 的 commit，`(…)` 是它的日期，每個讀者的都不同。
+
+store 還缺哪些路徑，可以在本機第一次建置之前以 `--dry-run` 查看。它只列出要建置與要下載的路徑，不執行 ([--dry-run](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-dry-run))。三行依序是只建置 `greet`，只建置 `format`，以及一起建置兩者:
+
+```sh
+nix build --dry-run --no-update-lock-file .#checks.x86_64-linux.greet 2>&1 | grep 'will be fetched'
+nix build --dry-run --no-update-lock-file .#checks.x86_64-linux.format 2>&1 | grep 'will be fetched'
+nix build --dry-run --no-update-lock-file .#checks.x86_64-linux.greet .#checks.x86_64-linux.format 2>&1 | grep 'will be fetched'
+```
+
+```text
+these 27 paths will be fetched (7.2 MiB download, 40.4 MiB unpacked):
+these 27 paths will be fetched (6.9 MiB download, 38.0 MiB unpacked):
+these 28 paths will be fetched (8.0 MiB download, 44.2 MiB unpacked):
+```
+
+這三行是本手冊的 VM 的 store 還缺的量。runner 的 store 內容不一定相同，量可能不同，但三行之間的比較仍然成立。runner 還要取得 Nixpkgs 的原始碼。`flake.lock` 記錄了它的 `narHash`，Nix 先向 substituter 查詢，沒有時才從 GitHub 下載壓縮檔 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types)，[fetchers.cc](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libfetchers/fetchers.cc#L324-L365))。它不是建置的路徑，不在這三行中。store 中已經有這些路徑時，Nix 不必下載，`grep` 找不到任何一行。
+
+## 安裝 Nix
+
+workflow 以 action 安裝 Nix。本頁使用 [`cachix/install-nix-action`](https://github.com/cachix/install-nix-action)。它的每個版本固定一個 Nix 版本，從 `releases.nixos.org` 下載官方的安裝程式，核對安裝程式的 SHA-256 之後才執行 ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L102-L147))。v32.1.1 安裝 Nix 2.36.1，與本手冊相同，所以把 action 固定到一個 commit，也就固定了 Nix 的版本。README 列出的安裝時間在 Linux 約 4 秒 ([README](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/README.md#L9))。另一個常見的選擇 [`DeterminateSystems/nix-installer-action`](https://github.com/DeterminateSystems/nix-installer-action) 預設安裝 Determinate Nix，安裝上游的 Nix 是它不支援的設定 ([README](https://github.com/DeterminateSystems/nix-installer-action/blob/3138316df39ed29be04236d7ffc686fa525866aa/README.md#L35-L37))。它也總是使用最新版的安裝程式，即使 action 本身固定了版本 ([README](https://github.com/DeterminateSystems/nix-installer-action/blob/3138316df39ed29be04236d7ffc686fa525866aa/README.md#L66-L67))。
+
+下表是 install-nix-action 處理的設定。它與預設安裝方式的差別列在 [README](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/README.md#L70-L92):
+
+| 項目 | install-nix-action 的做法 | 效果 |
+| --- | --- | --- |
+| `experimental-features` | 設為 `nix-command flakes` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L36-L37)) | 可以使用 `nix` 指令與 flake |
+| 安裝方式 | runner 有 systemd 時，以 `--daemon` 做多使用者安裝 ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L74-L85)) | 建置由 build user 執行，sandbox 可以使用。`sandbox` 沒有修改，維持 Linux 上的預設值 `true` ([sandbox](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox))，與本手冊的 VM 相同 |
+| `substituters` | 不修改 | 維持預設的 `https://cache.nixos.org/` ([substituters](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-substituters)) |
+| `access-tokens` | 沒有指定 `github_access_token` 時，填入 job 的 `GITHUB_TOKEN` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L50-L62)) | Nix 以這個 token 取得 `github:` 輸入，避開沒有 token 時較低的速率限制 ([access-tokens](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-access-tokens)) |
+| KVM | 以 udev 規則把 `/dev/kvm` 設成 `0666` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L9-L18)) | NixOS VM 測試可以使用 KVM，見 [退回 TCG 的 VM 測試](/handbook/zh-tw/nix/advanced/guides/write-checks-and-vm-tests/#退回-tcg-的-vm-測試) |
+
+## 以一個 job 執行 nix flake check
+
+workflow 檔放在 repository 的 `.github/workflows/` 目錄 ([About YAML syntax for workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#about-yaml-syntax-for-workflows))。建立目錄:
+
+```sh
+mkdir -p .github/workflows
+```
+
+最簡單的 workflow 只有一個 job，執行 `nix flake check`:
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint id=ci-actionlint */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check_flake:
+    name: Check Flake
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Run Flake Checks
+        run: nix flake check --no-update-lock-file --print-build-logs
+```
+
+workflow 在 pull request 與推送到 `main` 時執行。最上層的 `permissions` 只列出 `contents: read`，沒有列出的權限都是 `none` ([permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions))，checkout 只需要讀取。`timeout-minutes` 的預設值是 360 分鐘 ([timeout-minutes](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes))，卡住的 job 會占用 runner 6 小時，所以每個 job 都設定上限。
+
+兩個 action 都固定到 40 個字元的 commit SHA，版本寫在註解中。action 的 repository 被植入後門時，固定的 commit SHA 不會跟著改變，對方要做出 SHA-1 碰撞才能替換它 ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。checkout 預設保留 token，讓後面的 step 能執行需要認證的 `git` 指令，直到 job 結束 ([README](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md#L33))。這個 job 不推送任何東西，所以以 `persist-credentials: false` 關閉。
+
+`nix flake check` 求值 flake 的每個輸出，並建置 `checks` 中的 derivation ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#description))。套件只求值不建置，`greet` 的 check 相依套件，所以套件也會被建置。`--no-update-lock-file` 不允許修改 `flake.lock` ([--no-update-lock-file](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-no-update-lock-file))。`--print-build-logs` 把完整的建置 log 印出 ([--print-build-logs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-print-build-logs))，check 失敗時，job 的 log 中就有原因。
+
+在本機執行同一個指令:
+
+{/* lab: id=ci-flake-check */}
+
+```sh
+nix flake check --no-update-lock-file --print-build-logs
+```
+
+```text
+evaluating flake...
+checking flake output 'packages'...
+checking derivation packages.x86_64-linux.default...
+derivation evaluated to /nix/store/…-greet.drv
+checking flake output 'checks'...
+checking derivation checks.x86_64-linux.greet...
+derivation evaluated to /nix/store/…-greet-test.drv
+checking derivation checks.x86_64-linux.format...
+derivation evaluated to /nix/store/…-format-check.drv
+building '/nix/store/…-greet.drv'...
+building '/nix/store/…-greet-test.drv'...
+all checks passed!
+```
+
+`/nix/store/…` 的 `…` 是 store 路徑的雜湊。最後一個 `derivation evaluated to` 與第一個 `building` 之間，還有一行執行 check 的數量，以及下載相依的 `copying path` 行，這裡省略。`format-check` 與 `greet` 沒有相依關係，Nix 平行建置它們，所以它的 `building` 行每次出現在不同的位置，這裡也省略。`greet-test` 相依 `greet`，一定在它之後建置。
+
+CI 的 checkout 只有 commit 過的檔案。忘了 commit `flake.lock` 時，Nix 自動產生一份 ([Lock files](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#lock-files))，寫成分支的輸入就鎖到 runner 執行當時的 commit，每次執行的結果可能不同。`--no-update-lock-file` 讓這種情況失敗。Nix 只看得到已加入 Git 的檔案 ([讓 Nix 看到檔案](/handbook/zh-tw/nix/basics/guides/write-a-flake/#讓-nix-看到檔案))，把 `flake.lock` 移出 Git 的 index，就與忘了 commit 相同:
+
+{/* lab: exit=nonzero */}
+
+```sh
+git rm --cached -q flake.lock
+nix flake check --no-update-lock-file --print-build-logs
+```
+
+```text
+error:
+       … while updating the lock file of flake 'git+file:///tmp/nix-ci-lab/app'
+
+       error: flake 'git+file:///tmp/nix-ci-lab/app' requires lock file changes but they're not allowed due to '--no-update-lock-file'
+```
+
+把 `flake.lock` 加回 index:
+
+```sh
+git add flake.lock
+```
+
+## 把 check 拆成多個 job
+
+`nix flake check` 遇到第一個錯誤就停止，除非設定了 `keep-going` ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#description)，[keep-going](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-keep-going))，還沒建置的 check 就沒有結果。一個 job 也只有一台 runner 的資源，公開 repository 的 `ubuntu-24.04` 是 4 個 CPU 與 16 GB 記憶體 ([Standard GitHub-hosted runners for public repositories](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#standard-github-hosted-runners-for-public-repositories))。check 很慢或很耗資源時，可以讓每個 check 在自己的 job 中建置。matrix 從一個列表產生多個 job，列表可以是前一個 job 的輸出 ([Using an output to define two matrices](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations#using-an-output-to-define-two-matrices))。改寫 `validate.yml`:
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint id=ci-actionlint-matrix */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  list_checks:
+    name: List Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Evaluate Flake Outputs
+        run: nix flake check --no-update-lock-file --no-build
+
+      - name: List Checks
+        id: list
+        run: |
+          checks=$(nix eval --no-update-lock-file --json .#checks.x86_64-linux --apply builtins.attrNames)
+          if [ "$checks" = "[]" ]; then
+            echo "checks.x86_64-linux has no checks" >&2
+            exit 1
+          fi
+          echo "checks=$checks" >>"$GITHUB_OUTPUT"
+
+  build_check:
+    name: Build Check ${{ matrix.check }}
+    needs: list_checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.list_checks.outputs.checks) }}
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Build the Check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: nix build --no-update-lock-file --no-link --print-build-logs ".#checks.x86_64-linux.$CHECK"
+```
+
+`list_checks` 先以 `nix flake check --no-build` 求值每個輸出，但不建置 check ([--no-build](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-no-build))。matrix 的 job 只建置 check，套件與其他輸出的求值錯誤要在這裡發現。接著 `nix eval` 以 `--apply builtins.attrNames` 取出 `checks.x86_64-linux` 的名稱，`--json` 把它印成 JSON 列表 ([nix eval](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-apply))。寫入 `$GITHUB_OUTPUT` 的 `checks=` 這一行成為 step 的輸出，再經由 `outputs` 成為 job 的輸出 ([Passing information between jobs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/pass-job-outputs#defining-and-using-job-outputs))。
+
+失敗要讓 step 失敗。`checks=$(...)` 是沒有指令名稱的簡單指令，它的結束碼是指令替換的結束碼 ([Commands with no Command Name](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_09_01_03))。所以 `nix eval` 失敗時，預設 shell `bash -e` 讓 step 停止 ([shell](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell))。寫成 `echo "checks=$(...)"` 時，結束碼是 `echo` 的，`nix eval` 的失敗就不見了。列表是空的時，step 以 1 結束，不會在沒有建置任何 check 的情況下通過。
+
+`build_check` 以 `needs` 等 `list_checks` 完成，`fromJSON` 把輸出轉回列表，每個名稱一個 job。`fail-fast` 的預設值是 `true`，matrix 中一個 job 失敗時，GitHub 取消其他執行中與排隊中的 job ([fail-fast](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategyfail-fast))。設成 `false`，每個 check 都有自己的結果。job 的 `name` 含有 check 的名稱，GitHub 的介面以它顯示每個 job ([`jobs.<job_id>.name`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idname))。
+
+check 的名稱以環境變數 `CHECK` 傳進 `run`。`${{ }}` 直接寫在 `run` 中時，值成為 GitHub 產生的 shell 腳本的一部分。pull request 可以改變 check 的名稱，也就能改變這個腳本。以環境變數傳入時，值只是資料 ([Good practices for mitigating script injection attacks](https://docs.github.com/en/actions/reference/security/secure-use#good-practices-for-mitigating-script-injection-attacks))。
+
+在本機執行 `list_checks` 的兩個 Nix 指令:
+
+{/* lab: id=ci-evaluate-outputs */}
+
+```sh
+nix flake check --no-update-lock-file --no-build
+```
+
+```text
+evaluating flake...
+checking flake output 'packages'...
+checking derivation packages.x86_64-linux.default...
+derivation evaluated to /nix/store/…-greet.drv
+checking flake output 'checks'...
+checking derivation checks.x86_64-linux.greet...
+derivation evaluated to /nix/store/…-greet-test.drv
+checking derivation checks.x86_64-linux.format...
+derivation evaluated to /nix/store/…-format-check.drv
+all checks passed!
+```
+
+`--no-build` 只求值，所以沒有 `building` 行。
+
+{/* lab: id=ci-list-checks */}
+
+```sh
+checks=$(nix eval --no-update-lock-file --json .#checks.x86_64-linux --apply builtins.attrNames)
+echo "checks=$checks"
+```
+
+```text
+checks=["format","greet"]
+```
+
+`builtins.attrNames` 依字母排序，所以 `format` 在前。
+
+matrix 對每個名稱各執行一次 `build_check` 的指令，每次在不同的 runner 上。在本機依序執行:
+
+{/* lab: id=ci-build-checks */}
+
+```sh
+for CHECK in format greet; do
+  nix build --no-update-lock-file --no-link --print-build-logs ".#checks.x86_64-linux.$CHECK"
+done
+```
+
+這個迴圈沒有輸出: 本機的 store 已經有前面建置的結果，所以不再建置。runner 上的每個 job 都從空的 store 開始。
+
+拆開的代價是每個 job 的固定成本。matrix 的每個 job 都在新的 runner 上安裝 Nix，取得 Nixpkgs 的原始碼，求值它要建置的 check，再下載這個 check 需要的路徑。前面 `--dry-run` 的前兩行是兩個 check 分開建置時各自要下載的量，在 runner 上數字可能不同，但前兩行的和仍大於第三行。兩個 check 都以 `runCommand` 建置，`runCommand` 使用 `stdenvNoCC` ([trivial-builders](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/trivial-builders/default.nix#L29-L36))，這類兩者共用的路徑在兩個 job 中各下載一次。job 之間也不共用建置的結果，兩個 check 相依同一個套件時，兩個 job 各建置一次。要在 job 之間共用建置結果，需要一個 binary cache，例如 install-nix-action 的 README 提到的 cachix-action ([README](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/README.md#L16))。所以只有慢的或很耗資源的 check 才值得自成一個 job，快的 check 留在同一個 job 中，共用一次安裝與下載。
+
+Nacre 的 `validate.yml` 以同樣的方式列出 check，但把它們分成三組 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L21-L28)，節錄):
+
+```yaml
+list_checks:
+  name: List Check Groups
+  runs-on: ubuntu-24.04
+  timeout-minutes: 15
+  outputs:
+    vm: ${{ steps.list.outputs.vm }}
+    package: ${{ steps.list.outputs.package }}
+    other: ${{ steps.list.outputs.other }}
+```
+
+這個 job 以 `nix eval --json` 讀出 flake 提供的三個名稱列表，寫成三個輸出 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L39-L51))。VM 測試與套件的列表各自展開成 matrix，每個 check 一個 job ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L139-L147)，[validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L192-L200))。其他的 check 在同一個 job 中以一次 `nix build` 建置 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L119-L128))。VM 測試各自一個 job，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是依成本分組: 一個 check 的成本高過一個 job 的固定成本時，才讓它自成一個 job。
+
+## 定期更新 flake.lock
+
+`nix flake update` 把每個輸入更新到它的網址現在指向的版本，寫進 `flake.lock` ([nix flake update](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-update.html))。以排程的 workflow 執行它並開 pull request，新版本先通過 Validate 與審查，合併之後才進入預設分支:
+
+{/* lab: file=.github/workflows/update-flake-lock.yml check=actionlint id=ci-actionlint-update */}
+
+```yaml title=".github/workflows/update-flake-lock.yml"
+name: Update Flake Lock
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update_flake_lock:
+    name: Propose Flake Lock Update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Update Flake Inputs
+        id: update
+        shell: bash
+        run: |
+          nix flake update 2>&1 | tee "$RUNNER_TEMP/update.log"
+          if git diff --quiet flake.lock; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or Update the Pull Request
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=update-flake-lock
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git commit --quiet --message "Update flake.lock" flake.lock
+          git push --force origin "$branch"
+          open=$(gh pr list --head "$branch" --state open --json number --jq length)
+          if [ "$open" = 0 ]; then
+            gh pr create --head "$branch" --title "Update flake.lock" --body-file "$RUNNER_TEMP/update.log"
+          else
+            gh pr edit "$branch" --body-file "$RUNNER_TEMP/update.log"
+          fi
+```
+
+`schedule` 的 cron 以 UTC 計時，`17 3 * * 1` 是每週一 03:17。排程的 workflow 在預設分支最新的 commit 上執行。每小時的開頭是 GitHub Actions 的尖峰，排程可能延遲，負載夠高時排隊的 job 可能被丟棄，所以分鐘避開 0。公開的 repository 連續 60 天沒有活動時，排程的 workflow 被自動停用 ([schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule))。`workflow_dispatch` 讓它也能手動執行。
+
+`Update Flake Inputs` 把 `nix flake update` 的輸出存起來，作為 pull request 的說明，審查者從中看到每個輸入從哪個版本更新到哪個版本。預設的 shell 是 `bash -e`，`shell: bash` 改成 `bash --noprofile --norc -eo pipefail` ([shell](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell))。沒有 `pipefail` 時，管線的結束碼是最後一個指令 `tee` 的 ([Pipelines](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_09_02))，`nix flake update` 失敗也不會讓 step 失敗。`git diff --quiet` 在 `flake.lock` 有變化時以 1 結束 ([--quiet](https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---quiet)，[--exit-code](https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---exit-code))，結果寫成 step 的輸出 `changed`。
+
+`Open or Update the Pull Request` 只在 `changed` 是 `true` 時執行。它以 GitHub Actions 的 bot 身分 commit ([README](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md#L332-L350))，`git switch -C` 從目前的 commit 建立 `update-flake-lock` 分支，分支已存在時把它重設到這個 commit ([-C](https://git-scm.com/docs/git-switch#Documentation/git-switch.txt--Cnew-branch))。`git push --force` 再以它取代上一次推送的同名分支，在這個分支上手動加的 commit 也會被取代 ([--force](https://git-scm.com/docs/git-push#Documentation/git-push.txt---force))。runner 已經安裝 GitHub CLI，`GH_TOKEN` 是它使用的 token ([Using GitHub CLI in workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-github-cli))。這個分支已經有開啟中的 pull request 時，`gh pr edit` 更新它的說明，否則 `gh pr create` 建立一個 ([gh pr list](https://cli.github.com/manual/gh_pr_list)，[gh pr create](https://cli.github.com/manual/gh_pr_create)，[gh pr edit](https://cli.github.com/manual/gh_pr_edit))。
+
+### 寫入權限的代價
+
+這個 job 是三個 workflow 中唯一需要寫入權限的。`contents: write` 讓 `git push` 推送分支，`pull-requests: write` 讓 `gh` 建立與編輯 pull request。權限寫在 job 上 ([`jobs.<job_id>.permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idpermissions))，所以 Validate 的 job 仍只能讀取。這個 job 不關閉 checkout 的 `persist-credentials`，`git push` 要用它保留的 token。
+
+代價有三個。第一，job 中的每個 step 都拿到有寫入權限的 token，包括 checkout 與 install-nix-action 這兩個 action ([`jobs.<job_id>.permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idpermissions))。install-nix-action 還把這個 token 寫進 `/etc/nix/nix.conf` 的 `access-tokens` ([install-nix.sh](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/install-nix.sh#L55-L59))。第二，repository 的 Settings 中，Actions 的 General 頁面的 "Workflow permissions" 下要打開 "Allow GitHub Actions to create and approve pull requests"，個人帳號新建立的 repository 預設是關閉的。這個設定同時允許 `GITHUB_TOKEN` 核准 pull request ([Preventing GitHub Actions from creating or approving pull requests](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#preventing-github-actions-from-creating-or-approving-pull-requests))。第三，以 `GITHUB_TOKEN` 建立或更新的 pull request 觸發的 `pull_request` workflow 會等待核准，要有寫入權限的人按下 "Approve workflows to run"，Validate 才會執行 ([Triggering a workflow from a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow))。改用 GitHub App 的 installation access token 或 personal access token 建立 pull request 時，Validate 自動執行，代價是要把 App 的 ID 與私鑰，或這個 token，存成 secret ([Triggering a workflow from a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow))。
+
+### 在本機執行更新
+
+`Update Flake Inputs` 的 Nix 指令是 `nix flake update`。在本機執行這個 step 的內容，把寫入 `$GITHUB_OUTPUT` 的那一行改成印出。`greet-src` 還沒有新的 commit:
+
+{/* lab: id=ci-flake-update-unchanged */}
+
+```sh
+nix flake update
+if git diff --quiet flake.lock; then
+  echo "changed=false"
+else
+  echo "changed=true"
+fi
+```
+
+```text
+changed=false
+```
+
+`flake.lock` 沒有變化，job 不開 pull request。在 `greet-src` 加一個改變輸出的 commit:
+
+```sh
+cd /tmp/nix-ci-lab/greet-src
+sed -i 's/hello/hi/' greet.sh
+git commit -qam "Say hi"
+cd /tmp/nix-ci-lab/app
+```
+
+再執行一次:
+
+{/* lab: id=ci-flake-update */}
+
+```sh
+nix flake update
+if git diff --quiet flake.lock; then
+  echo "changed=false"
+else
+  echo "changed=true"
+fi
+```
+
+```text
+warning: updating lock file "/tmp/nix-ci-lab/app/flake.lock":
+• Updated input 'greet-src':
+    'git+file:///tmp/nix-ci-lab/greet-src?ref=refs/heads/main&rev=…' (…)
+  → 'git+file:///tmp/nix-ci-lab/greet-src?ref=refs/heads/main&rev=…' (…)
+changed=true
+```
+
+`Updated input` 列出 `greet-src` 舊的與新的 commit，這就是 pull request 的說明。`nixpkgs` 固定在一個 commit，沒有出現在這裡。
+
+這時 job 推送分支並開 pull request，pull request 的 Validate 以新的 `flake.lock` 建置 check。在本機執行同一個 check:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix flake check --no-update-lock-file --print-build-logs
+```
+
+```text
+building '/nix/store/…-greet.drv'...
+building '/nix/store/…-greet-test.drv'...
+greet-test> greet ci: got 'hi, ci', want 'hello, ci'
+error: failed to build attribute 'checks.x86_64-linux.greet', build of '/nix/store/…-greet-test.drv^*' failed: Cannot build '/nix/store/…-greet-test.drv'.
+       Reason: builder failed with exit code 1.
+```
+
+`--print-build-logs` 讓 check 的輸出以 `greet-test>` 開頭印出，job 的 log 中就有原因。`format` 的 derivation 沒有改變，store 已經有它的結果，所以不再建置。
+
+`greet-src` 的新 commit 改變了輸出，`greet` 這個 check 擋下了它，這個 pull request 不該合併。不合併時，預設分支的 `flake.lock` 仍是更新前的版本。以 `git restore` 從 index 取回它，check 再次通過:
+
+```sh
+git restore flake.lock
+nix flake check --no-update-lock-file --print-build-logs
+```
+
+```text
+all checks passed!
+```
+
+## 清理
+
+```sh
+cd ~ && rm -rf /tmp/nix-ci-lab
+```

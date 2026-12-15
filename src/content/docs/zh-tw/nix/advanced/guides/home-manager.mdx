@@ -1,0 +1,418 @@
+---
+title: 以 Home Manager 管理家目錄
+description: 在非 NixOS 的發行版以獨立安裝的 Home Manager 與一個 flake 管理測試帳號的家目錄，處理已經存在的設定檔，加入一個套件，回復到上一個 generation，最後移除 Home Manager。
+sidebar:
+  order: 6
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+Home Manager 以一個 Nix 模組 (module) 描述一個帳號的環境。建置這份設定產生 store 中的一個目錄，含有家目錄中的設定檔與使用者 profile 中的程式，activation 再把它們放進帳號的環境 ([Using Home Manager](https://nix-community.github.io/home-manager/usage.html#ch-usage))。每一份切換過的設定是一個 generation，可以回到上一個 ([Rollbacks](https://nix-community.github.io/home-manager/usage/rollbacks.html#sec-usage-rollbacks))。代價是 Home Manager 接管它管理的每一個路徑: 路徑上的檔案換成指向 store 的 symlink，之後只能改設定再切換。路徑上已經有內容不同的檔案時，Home Manager 不覆寫它，activation 停止 ([Keeping your ~ safe from harm](https://nix-community.github.io/home-manager/usage/dotfiles.html#sec-usage-dotfiles))。它安裝的程式在 `PATH` 中排在發行版的程式前面，同名時執行的是前者。只想多裝幾個程式而不管理設定檔時，`nix profile add` 同樣有 generation 與回復，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+在 NixOS 與 macOS 以外的平台，Home Manager 只能獨立安裝 (standalone)，以 `home-manager` 指令管理 ([Installing Home Manager](https://nix-community.github.io/home-manager/installation.html#ch-installation))。本頁以帳號 `lab` 示範，設定是一個 flake，Home Manager 固定在 `release-26.11` 分支的 revision `3be7d9ff`。在自己的機器上，把 `lab` 與 `/home/lab` 換成測試帳號的名稱與家目錄。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。帳號要能以 Nix 建置與安裝套件 ([Standalone installation](https://nix-community.github.io/home-manager/installation/standalone.html#sec-install-standalone))。
+- 一個沒有用過 Home Manager 的測試帳號，家目錄中沒有 `~/.config/git` 與 `~/.config/home-manager`。本頁建立這兩個目錄，清理時刪除它們。
+- 發行版的 `git`，用來建立一個已經存在的設定檔。
+- 讀過 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/)。Home Manager 的設定是一個模組，由模組系統求值。
+
+## 寫出設定
+
+Home Manager 預設的設定目錄是 `~/.config/home-manager` ([Standalone setup](https://nix-community.github.io/home-manager/nix-flakes/standalone.html#sec-flakes-standalone))。建立這個目錄:
+
+```sh
+mkdir -p ~/.config/home-manager && cd ~/.config/home-manager
+```
+
+手冊以 `nix run home-manager/release-26.11 -- init --switch` 產生設定並第一次啟用 (同上)。`init` 寫出的 `flake.nix` 沒有固定 revision，預設的輸入是 Home Manager 的預設分支與 `nixpkgs-unstable` ([home-manager 第 273 到 274 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L273-L274))，所以本頁自己寫 `flake.nix`，兩個輸入都固定在本手冊的 revision。輸入的寫法與 `init` 寫出的檔案相同: `home-manager` 的 `nixpkgs` 以 `follows` 改用同一份 Nixpkgs ([第 446 到 453 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L446-L453))，見 [以 follows 共用輸入](/handbook/zh-tw/nix/basics/guides/update-inputs/#以-follows-共用輸入)。
+
+{/* lab: file=flake.nix check=nix-parse */}
+
+```nix title="flake.nix"
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+    home-manager = {
+      url = "github:nix-community/home-manager/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    { nixpkgs, home-manager, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in
+    {
+      homeConfigurations.lab = home-manager.lib.homeManagerConfiguration {
+        inherit pkgs;
+        modules = [ ./home.nix ];
+      };
+      packages.${system}.home-manager = home-manager.packages.${system}.home-manager;
+    };
+}
+```
+
+`homeConfigurations.lab` 是帳號 `lab` 的設定，`home-manager.lib.homeManagerConfiguration` 以 `pkgs` 與模組的列表求值出它 ([Standalone setup](https://nix-community.github.io/home-manager/nix-flakes/standalone.html#sec-flakes-standalone))。`system` 是本頁 VM 的平台，其他平台改成自己的平台，例如 `aarch64-linux`。
+
+`packages.${system}.home-manager` 讓本頁從這個 flake 執行 `home-manager` 指令。`flake.lock` 記錄根 flake 的整個相依圖 ([Lock files](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#lock-files))。直接 `nix run` Home Manager 的 flake 時，它是根 flake，它的 `nixpkgs` 依它自己的 [`flake.lock`](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/flake.lock) 固定在另一個 revision，Nix 還要取得另一份 Nixpkgs。經由本頁的 flake 取用時，本頁的 flake 是根 flake，`follows` 讓這個套件也以本頁的 Nixpkgs 建置。
+
+`home.nix` 是 Home Manager 的模組:
+
+{/* lab: file=home.nix check=nix-parse */}
+
+```nix title="home.nix"
+{ pkgs, ... }:
+{
+  home.username = "lab";
+  home.homeDirectory = "/home/lab";
+  home.stateVersion = "26.11";
+
+  home.packages = [ ];
+
+  programs.home-manager.enable = true;
+
+  programs.git = {
+    enable = true;
+    settings.user.name = "Lab User";
+    settings.user.email = "lab@example.org";
+  };
+}
+```
+
+`home.username` 與 `home.homeDirectory` 是要管理的帳號。activation 開始時比對它們與 `USER` 及 `HOME`，不同時停止 ([home-environment.nix 第 918 到 919 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/home-environment.nix#L918-L919))。`home.stateVersion` 是這份設定相容的 Home Manager 版本，升級 Home Manager 時不必改它 ([Configuration Example](https://nix-community.github.io/home-manager/usage/configuration.html#sec-usage-configuration))。`home.packages` 是要安裝到使用者環境的套件 ([home.packages](https://nix-community.github.io/home-manager/options/home-manager/home.html#opt-home.packages))，目前是空的列表。
+
+`programs.home-manager.enable` 讓 Home Manager 把 `home-manager` 指令也安裝到使用者環境 ([programs/home-manager.nix 第 39 到 41 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/programs/home-manager.nix#L39-L41))。本頁啟用它，第一次切換之後直接執行 `home-manager`。沒有啟用時，`home-manager` 不在 `PATH` 中，每次都要以 `nix run .#home-manager --` 執行。`programs.git` 把 `settings` 寫成 `~/.config/git/config` ([programs.git.settings](https://nix-community.github.io/home-manager/options/home-manager/programs/git.html#opt-programs.git.settings))，並安裝 Nixpkgs 的 `git` ([git.nix 第 339 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/programs/git.nix#L339))。
+
+## 處理已經存在的檔案
+
+帳號原本可能已經有 `~/.config/git/config`。建立一個，模擬這種情況:
+
+```sh
+mkdir -p ~/.config/git
+git config --file ~/.config/git/config user.name "Lab Local"
+cat ~/.config/git/config
+```
+
+```text
+[user]
+	name = Lab Local
+```
+
+第一次切換。`nix run .#home-manager` 執行 `flake.nix` 的 `packages` 中的 `home-manager`，`--` 之後是它的參數。`switch --flake .#lab` 建置 `homeConfigurations.lab`，再執行 activation ([Using Home Manager](https://nix-community.github.io/home-manager/usage.html#ch-usage)):
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix run .#home-manager -- switch --flake .#lab
+```
+
+```text
+warning: creating lock file "/home/lab/.config/home-manager/flake.lock":
+• Added input 'home-manager':
+    'github:nix-community/home-manager/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0?narHash=sha256-zybrwawu3muLEEEariE7Jb8cQQV/UyjmL5q3OzTJVmU%3D' (2026-12-12)
+• Added input 'home-manager/nixpkgs':
+    follows 'nixpkgs'
+• Added input 'nixpkgs':
+    'github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6?narHash=sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM%3D' (2026-12-12)
+Starting Home Manager activation
+Activating checkFilesChanged
+Activating checkLinkTargets
+Please do one of the following:
+- In standalone mode, use 'home-manager switch -b backup' to back up files automatically.
+- When used as a NixOS or nix-darwin module, set either
+  - 'home-manager.backupFileExtension', or
+  - 'home-manager.backupCommand',
+  to move the file to a new location in the same directory, or run a custom command.
+- Set 'force = true' on the related file options to forcefully overwrite the files below. eg. 'xdg.configFile."mimeapps.list".force = true'
+Existing file '/home/lab/.config/git/config' would be clobbered
+```
+
+`Added input` 與 `Starting Home Manager activation` 之間，Nix 先建置 `home-manager` 指令，再建置設定，列出要下載與建置的路徑，這裡省略。
+
+activation 的 `checkLinkTargets` 這一步檢查每一個要管理的路徑。`~/.config/git/config` 是一般檔案，內容也與要產生的檔案不同，所以 activation 停止，列出這個檔案與處理的方法 ([check-link-targets.sh 第 16 到 40 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/files/check-link-targets.sh#L16-L40))。原本的檔案沒有改變:
+
+```sh
+cat ~/.config/git/config
+```
+
+```text
+[user]
+	name = Lab Local
+```
+
+手冊建議先把要保留的設定搬進 `home.nix`，再移走原本的檔案。也可以加上 `-b`，讓 activation 把擋路的檔案改名，再建立 symlink ([Resolving file collisions](https://nix-community.github.io/home-manager/usage/dotfiles.html#sec-usage-dotfiles-collisions))。`-b backup` 把 `~/.config/git/config` 改名為 `~/.config/git/config.backup`，這個名稱已經存在時，activation 仍然停止。`-b` 是 `home-manager` 指令的選項，直接執行 `activate` 時改用 `home.backupFileExtension` (同上)。
+
+```sh
+nix run .#home-manager -- switch -b backup --flake .#lab
+```
+
+```text
+Starting Home Manager activation
+Activating checkFilesChanged
+Activating checkLinkTargets
+Existing file '/home/lab/.config/git/config' is in the way of '/nix/store/fxwnja2ayyjh24jlfmch66h4q4fcqyb3-home-manager-files/.config/git/config', will be moved to '/home/lab/.config/git/config.backup'
+Activating writeBoundary
+Activating installPackages
+installing 'home-manager-path'
+Activating linkGeneration
+Creating home file links in /home/lab
+Activating onFilesChange
+Activating reloadSystemd
+
+There are … unread and relevant news items.
+Read them by running the command "home-manager news".
+```
+
+設定在上一次已經建置，這次只執行 activation。每一行 `Activating` 是 activation 的一步，`checkLinkTargets` 改名擋路的檔案，`installPackages` 把 `home-manager-path` 安裝到使用者 profile，`linkGeneration` 建立家目錄中的 symlink。最後兩行是 Home Manager 的 news，`…` 是還沒讀的則數，`home-manager news` 顯示它們。本頁不讀 news。
+
+## Home Manager 接管了什麼
+
+```sh
+ls -l ~/.config/git
+cat ~/.config/git/config
+```
+
+```text
+lrwxrwxrwx 1 lab lab 81 … config -> /nix/store/fxwnja2ayyjh24jlfmch66h4q4fcqyb3-home-manager-files/.config/git/config
+-rw-r--r-- 1 lab lab 25 … config.backup
+[user]
+	email = "lab@example.org"
+	name = "Lab User"
+```
+
+`…` 是檔案的時間，本頁之後的 `ls -l` 也一樣。
+
+`config` 是 symlink，指向 store 中 `home-manager-files` 目錄裡的檔案，內容是 `settings` 定義的兩個值。`config.backup` 是原本的檔案。
+
+程式不能再寫入這個檔案。沒有 `~/.gitconfig` 時，`git config --global` 寫入 `~/.config/git/config` ([git-config](https://git-scm.com/docs/git-config#Documentation/git-config.txt---global))，而它現在指向 store 中的檔案:
+
+{/* lab: exit=nonzero */}
+
+```sh
+git config --global user.name "Lab Local"
+```
+
+```text
+error: could not lock config file /home/lab/.config/git/config: Permission denied
+```
+
+要改 Home Manager 管理的檔案，就改 `home.nix` 再切換。家目錄中每一個指向 `home-manager-files` 的 symlink 都由 Home Manager 管理 ([check-link-targets.sh 第 5 到 7 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/files/check-link-targets.sh#L5-L7)):
+
+```sh
+find ~ -lname '/nix/store/*-home-manager-files/*' | sort
+```
+
+```text
+/home/lab/.cache/.keep
+/home/lab/.config/environment.d/10-home-manager.conf
+/home/lab/.config/git/config
+/home/lab/.config/systemd/user/tray.target
+/home/lab/.local/state/.keep
+```
+
+除了 `programs.git` 的設定檔，Home Manager 還預設建立了其他四個檔案。
+
+`type -ap` 列出 `PATH` 中每一個同名的程式，不使用 bash 記住的路徑 ([Bash Builtins](https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html#index-type)):
+
+```sh
+type -ap home-manager git
+readlink /bin
+```
+
+```text
+/home/lab/.nix-profile/bin/home-manager
+/home/lab/.nix-profile/bin/git
+/usr/bin/git
+/bin/git
+usr/bin
+```
+
+`/bin` 是指向 `usr/bin` 的 symlink，所以 `/bin/git` 與 `/usr/bin/git` 是同一個檔案。
+
+`home-manager` 已經在 `PATH` 中，之後的步驟直接執行它。Nixpkgs 的 `git` 排在 Debian 的 `/usr/bin/git` 前面，新的 shell 執行 `git` 時使用前者。
+
+兩者都安裝在使用者 profile 中。Home Manager 自己的 generation 在另一個 profile:
+
+```sh
+ls -l ~/.local/state/nix/profiles
+```
+
+```text
+lrwxrwxrwx 1 lab lab 19 … home-manager -> home-manager-1-link
+lrwxrwxrwx 1 lab lab 67 … home-manager-1-link -> /nix/store/gq5v2xs9rz22c6fjanmjpbp52nzr13nz-home-manager-generation
+lrwxrwxrwx 1 lab lab 14 … profile -> profile-1-link
+lrwxrwxrwx 1 lab lab 60 … profile-1-link -> /nix/store/gsx7rd5gd2ppc5m5mc9wvslvd6db6rbs-user-environment
+```
+
+`home-manager` 是 Home Manager 的 profile，其中每一個 generation 是一份切換過的設定。`home-manager switch` 建置設定後，以 `nix-env --profile` 把結果設為新的 generation，再執行它的 `activate` ([home-manager 第 740 到 794 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L740-L794))。`profile` 是使用者 profile。`home.packages` 的套件合成一個名為 `home-manager-path` 的套件 ([home-environment.nix 第 985 到 988 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/home-environment.nix#L985-L988))，activation 把它安裝到使用者 profile ([第 756 到 789 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/modules/home-environment.nix#L756-L789))。兩個 profile 的每一個 generation 都是 GC root，垃圾回收不會刪除它們參照的 store 路徑，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/#垃圾回收)。
+
+## 加入一個套件
+
+`hello` 不在 `PATH` 中:
+
+```sh
+type -ap hello || echo "hello is not on PATH"
+```
+
+```text
+hello is not on PATH
+```
+
+把 `pkgs.hello` 加進 `home.packages`，再切換:
+
+```sh
+sed -i 's/home.packages = \[ \];/home.packages = [ pkgs.hello ];/' home.nix
+grep -n 'home.packages' home.nix
+home-manager switch --flake .#lab
+```
+
+```text
+7:  home.packages = [ pkgs.hello ];
+these 3 derivations will be built:
+  /nix/store/c698s231ijdlik9lwzc6q21g3aiav5wq-home-manager-path.drv
+  /nix/store/c59xx9y8n11hr95mxvgk4m3l4ais5hn3-activation-script.drv
+  /nix/store/sfpq0kf0i5h08haaqag3zmi4ii8a3n82-home-manager-generation.drv
+this path will be fetched (63.4 KiB download, 273.0 KiB unpacked):
+  /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+Starting Home Manager activation
+Activating installPackages
+replacing old 'home-manager-path'
+installing 'home-manager-path'
+Activating linkGeneration
+Cleaning up orphan links from /home/lab
+Creating home file links in /home/lab
+```
+
+只有 `home.packages` 改變，所以只重新建置三個 derivation: 套件的合成，activation 腳本，以及整個 generation。家目錄的檔案沒有改變，Nix 不重新建置 `home-manager-files`。這裡省略 `building` 行與其他的 `Activating` 行。
+
+```sh
+type -ap hello
+hello --version
+```
+
+```text
+/home/lab/.nix-profile/bin/hello
+hello (GNU Hello) 2.12.3
+```
+
+## 回復到上一個 generation
+
+`home-manager generations` 列出每一個 generation，目前的一個標為 `(current)` ([Rollbacks](https://nix-community.github.io/home-manager/usage/rollbacks.html#sec-usage-rollbacks)):
+
+```sh
+home-manager generations
+```
+
+```text
+… : id 2 -> /nix/store/r2v6w1b5x4zynbh70wpnqrvzlpzfh16s-home-manager-generation (current)
+… : id 1 -> /nix/store/gq5v2xs9rz22c6fjanmjpbp52nzr13nz-home-manager-generation
+```
+
+`…` 是 generation 建立的時間。
+
+`home-manager switch --rollback` 把上一個 generation 變回目前的 generation (同上)。它不建置，也不讀 `home.nix`: 它以 `nix-env --rollback` 把 profile `home-manager` 指回上一個 generation，再執行那個 generation 的 `activate` ([home-manager 第 740 到 794 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L740-L794))。profile 的回復與 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/) 中的 `nix profile rollback` 相同，多出的一步是 activation 把家目錄的檔案與使用者 profile 換回那個 generation 的內容。
+
+```sh
+home-manager switch --rollback
+```
+
+```text
+switching profile from version 2 to 1
+Starting Home Manager activation
+Activating installPackages
+replacing old 'home-manager-path'
+installing 'home-manager-path'
+Activating linkGeneration
+Cleaning up orphan links from /home/lab
+Creating home file links in /home/lab
+```
+
+沒有 `building` 行: 第 1 個 generation 的內容已經在 store 中。
+
+```sh
+home-manager generations
+type -ap hello || echo "hello is not on PATH"
+```
+
+```text
+… : id 2 -> /nix/store/r2v6w1b5x4zynbh70wpnqrvzlpzfh16s-home-manager-generation
+… : id 1 -> /nix/store/gq5v2xs9rz22c6fjanmjpbp52nzr13nz-home-manager-generation (current)
+hello is not on PATH
+```
+
+加入 `hello` 的 generation 仍在列表中，它的內容也還在 store 中。`home.nix` 仍然有 `pkgs.hello`，下一次 `home-manager switch` 依 `home.nix` 建置，`hello` 又會回來。要保留回復的結果，也要把 `home.nix` 改回去。
+
+## 清理
+
+`home-manager uninstall` 不讀 flake。它寫出一份 `uninstall = true;` 的設定 ([home-manager 第 978 到 1016 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L978-L1016))，以 Nix search path 中的 `<nixpkgs>` 建置 ([第 524 到 543 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L524-L543)，[home-manager.nix 第 1 到 3 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager.nix#L1-L3))。Nix search path 中沒有 `nixpkgs` 時，例如帳號與 root 都沒有 channel，無法以這個指令移除 Home Manager ([nix-path](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-nix-path))。有 root 的 channel 時，它以那個 Nixpkgs 建置，不是 flake 固定的版本。對只用 flake 的安裝，手冊的作法是把 `uninstall = true;` 加進現有的設定，再建置並啟用 ([Release 23.05](https://nix-community.github.io/home-manager/release-notes/rl-2305.html#sec-release-23.05-highlights))。這個 generation 的 activation 移除 Home Manager 管理的檔案與套件，也刪除所有的 generation ([uninstall](https://nix-community.github.io/home-manager/options/home-manager/uninstall.html#opt-uninstall)):
+
+```sh
+sed -i '/^{$/a\  uninstall = true;' home.nix
+grep -n 'uninstall' home.nix
+home-manager switch --flake .#lab
+```
+
+```text
+3:  uninstall = true;
+Starting Home Manager activation
+Activating linkGeneration
+Cleaning up orphan links from /home/lab
+Activating uninstall
+uninstalling 'home-manager-path'
+```
+
+`linkGeneration` 刪除舊的 symlink，`uninstall` 這一步從使用者 profile 移除 `home-manager-path`。
+
+```sh
+find ~ -lname '/nix/store/*-home-manager-files/*'
+ls -l ~/.local/state/nix/profiles
+type -ap home-manager hello || echo "home-manager and hello are not on PATH"
+```
+
+```text
+lrwxrwxrwx 1 lab lab 14 … profile -> profile-5-link
+lrwxrwxrwx 1 lab lab 60 … profile-1-link -> /nix/store/gsx7rd5gd2ppc5m5mc9wvslvd6db6rbs-user-environment
+lrwxrwxrwx 1 lab lab 60 … profile-2-link -> /nix/store/par60rxlcb6rbw139z6np70bz32phq4p-user-environment
+lrwxrwxrwx 1 lab lab 60 … profile-3-link -> /nix/store/gsx7rd5gd2ppc5m5mc9wvslvd6db6rbs-user-environment
+lrwxrwxrwx 1 lab lab 60 … profile-4-link -> /nix/store/b3w13lw2524viv9gh71nb2fwd8xja70m-user-environment
+lrwxrwxrwx 1 lab lab 60 … profile-5-link -> /nix/store/57904rflsfh46y7fxi62rzc7sidc9vmq-user-environment
+home-manager and hello are not on PATH
+```
+
+`find` 沒有輸出。每一次 activation 的 `installPackages` 或 `uninstall` 都在使用者 profile 加一個 generation: 第 1 次切換，加入 `hello`，回復，`uninstall` 的切換先安裝再移除，共 5 個。回復的第 3 個與第 1 個指向同一個 store 路徑。
+
+Home Manager 的 symlink，它的 profile 與 `home-manager` 指令都移除了。使用者 profile 的舊 generation 還在，它們仍然參照 Home Manager 安裝過的套件。以 `nix profile wipe-history` 刪除舊的 generation 後，垃圾回收才能刪除這些套件，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/#垃圾回收)。
+
+Home Manager 不會把 `-b` 改名的檔案改回來。把 `config.backup` 改回原名:
+
+```sh
+mv ~/.config/git/config.backup ~/.config/git/config
+cat ~/.config/git/config
+```
+
+```text
+[user]
+	name = Lab Local
+```
+
+`home-manager` 在 activation 之後處理 Home Manager 的 news，又建立了 `~/.local/share/home-manager` ([home-manager 第 874 到 889 行](https://github.com/nix-community/home-manager/blob/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0/home-manager/home-manager#L874-L889))。刪除它，以及本頁建立的設定目錄與模擬的 `~/.config/git`:
+
+```sh
+ls -A ~/.local/share/home-manager
+cd ~ && rm -r ~/.local/share/home-manager ~/.config/home-manager ~/.config/git
+```
+
+```text
+news-read-ids
+```
+
+`news-read-ids` 記錄已經讀過的 news。
