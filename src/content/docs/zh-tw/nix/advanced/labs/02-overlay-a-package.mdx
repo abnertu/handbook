@@ -1,0 +1,293 @@
+---
+title: "練習 2: 以 overlay 修改套件"
+description: 寫一個提供 overlay 的 flake，以 overrideAttrs 換掉 cowsay 的預設圖案，比較修改前後的 store 路徑，確認相依它的套件也跟著改變，再從無限遞迴的錯誤看出 final 與 prev 的差別。
+sidebar:
+  label: "2. 以 overlay 修改套件"
+  order: 2
+lab:
+  env: nix
+  versions: [nix]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+overlay 是一個有 `final` 與 `prev` 兩個參數的函式，回傳要新增或取代的套件 ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。Nixpkgs 依序套用 overlay 的列表，組成最後的套件集合 ([Overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays))。這個練習以 overlay 把 `cowsay` 的預設圖案換成 Tux，確認相依 `cowsay` 的套件也跟著改變，再看 `prev` 寫成 `final` 時的錯誤。
+
+## 目標
+
+完成後你能:
+
+- 在 flake 的 `overlays.default` 寫一個 overlay，並以它求出 Nixpkgs。
+- 以 `overrideAttrs` 修改 Nixpkgs 中一個套件的建置步驟。
+- 以 store 路徑判斷 overlay 改變了哪些套件。
+- 說出 overlay 中何時用 `final`，何時用 `prev`。
+
+## 先決條件
+
+- 依 [寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/) 的先決條件準備 Nix 與 `git`。
+- 讀過 [覆寫套件與 overlay](/handbook/zh-tw/nix/advanced/concepts/overlays-and-overrides/)。
+
+## 步驟
+
+<Steps>
+  1. 建立練習的目錄與 Git repository。flake 在 Git repository 中時，Nix 只讀取加入 Git 的檔案 ([寫一個 flake](/handbook/zh-tw/nix/basics/guides/write-a-flake/#讓-nix-看到檔案)):
+
+     ```sh
+     mkdir -p ~/nix-adv-lab02 && cd ~/nix-adv-lab02
+     git init -q -b main
+     ```
+
+  2. 寫 `flake.nix`。`overlays.default` 是這個 flake 提供的 overlay，它在套件集合中加入 `greet`，一個以 `cowsay` 印出問候的程式。`pkgs` 以 `import nixpkgs` 呼叫 Nixpkgs，並以 `overlays` 傳入 overlay 的列表 ([Set overlays in NixOS or Nix expressions](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-argument))。`packages` 從 `pkgs` 取出 `cowsay` 與 `greet`:
+
+     {/* lab: file=flake.nix check=nix-parse */}
+
+     ```nix title="flake.nix"
+     {
+       inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+       outputs =
+         { self, nixpkgs }:
+         let
+           system = "x86_64-linux";
+           pkgs = import nixpkgs {
+             inherit system;
+             overlays = [ self.overlays.default ];
+           };
+         in
+         {
+           overlays.default = final: prev: {
+             greet = prev.writeShellApplication {
+               name = "greet";
+               runtimeInputs = [ final.cowsay ];
+               text = ''cowsay "hello, ''${1:-world}"'';
+             };
+           };
+
+           packages.${system} = {
+             default = pkgs.cowsay;
+             greet = pkgs.greet;
+           };
+         };
+     }
+     ```
+
+     Nixpkgs 手冊建議 overlay 中的套件從 `final` 取得相依，從 `prev` 取得 Nixpkgs 的函式 ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。所以 `greet` 以 `prev.writeShellApplication` 建立，執行時的相依 `runtimeInputs` 是 `final.cowsay`，也就是套用所有 overlay 之後的 `cowsay` ([writeShellApplication](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeShellApplication))。`''${` 是原文的 `${`，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/#字串)。
+
+  3. 把 `flake.nix` 加入 Git，求出 `cowsay` 的 store 路徑並存進變數 `before`。再建置並執行 `greet`，[`--out-link`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-out-link) 把結果的連結命名為 `result-before`:
+
+     ```sh
+     git add flake.nix
+     before=$(nix eval --raw .#default.outPath)
+     echo "$before"
+     nix build .#greet --out-link result-before
+     ./result-before/bin/greet overlay
+     ```
+
+     ```text
+     /nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4
+      ________________
+     < hello, overlay >
+      ----------------
+             \   ^__^
+              \  (oo)\_______
+                 (__)\       )\/\
+                     ||----w |
+                     ||     ||
+     ```
+
+     這時 overlay 只加入 `greet`，沒有改動 `cowsay`，`greet` 印出的是 `cowsay` 原本的圖案。
+
+  4. 在 overlay 中修改 `cowsay`。新的 `flake.nix` 在 overlay 中多了 `cowsay`，其他部分不變:
+
+     {/* lab: file=flake.nix check=nix-parse */}
+
+     ```nix title="flake.nix"
+     {
+       inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+
+       outputs =
+         { self, nixpkgs }:
+         let
+           system = "x86_64-linux";
+           pkgs = import nixpkgs {
+             inherit system;
+             overlays = [ self.overlays.default ];
+           };
+         in
+         {
+           overlays.default = final: prev: {
+             cowsay = prev.cowsay.overrideAttrs (old: {
+               postInstall = old.postInstall + ''
+                 cp $out/share/cowsay/cows/tux.cow $out/share/cowsay/cows/default.cow
+               '';
+             });
+
+             greet = prev.writeShellApplication {
+               name = "greet";
+               runtimeInputs = [ final.cowsay ];
+               text = ''cowsay "hello, ''${1:-world}"'';
+             };
+           };
+
+           packages.${system} = {
+             default = pkgs.cowsay;
+             greet = pkgs.greet;
+           };
+         };
+     }
+     ```
+
+     `prev.cowsay` 是套用這個 overlay 之前的 `cowsay`。[`overrideAttrs`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-overrideAttrs) 以它為基礎產生新的套件，函式的參數 `old` 是原本傳給 `stdenv.mkDerivation` 的屬性。新的 `postInstall` 先執行原本的指令，再把 Tux 的圖案 `tux.cow` 複製成 `default.cow`。Nixpkgs 的 `cowsay` 把圖案裝在 `$out/share/cowsay/cows` ([package.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/co/cowsay/package.nix#L31-L35))，`cowsay` 沒有 `-f` 參數時使用 `default.cow` ([bin/cowsay](https://github.com/cowsay-org/cowsay/blob/027c9268ac8571408e153214b9cf1a5e6fab0cfc/bin/cowsay#L32-L40))。
+
+     再求一次 `cowsay` 的 store 路徑，與第 3 步比較:
+
+     ```sh
+     after=$(nix eval --raw .#default.outPath)
+     echo "$before"
+     echo "$after"
+     ```
+
+     ```text
+     /nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4
+     /nix/store/j27mnxsfhdshqczigg6q8svhmsbilx5r-cowsay-3.8.4
+     ```
+
+     `postInstall` 是 derivation 的一部分。它改了，`cowsay` 就是另一個 derivation，store 路徑也跟著改變，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+  5. 建置並執行修改後的 `cowsay`:
+
+     ```sh
+     nix build .#default
+     ./result/bin/cowsay hello
+     ```
+
+     ```text
+     this derivation will be built:
+      _______
+     < hello >
+      -------
+        \
+         \
+             .--.
+            |o_o |
+            |:_/ |
+           //   \ \
+          (|     | )
+         /'\_   _/`\
+         \___)=(___/
+     ```
+
+     binary cache 是一種 substituter，Nix 從它取得已經建置好的 store 路徑，不必自己建置 ([substituter](https://nix.dev/manual/nix/2.36/glossary.html#gloss-substituter))。修改後的 `cowsay` 是新的 store 路徑，binary cache 沒有它，所以 Nix 在本機建置。確認結果一節會比較兩者。
+
+  6. 建置修改後的 `greet`，比較它與第 3 步的 `greet`:
+
+     ```sh
+     nix build .#greet --out-link result-greet
+     readlink result-before result-greet
+     ./result-greet/bin/greet overlay
+     nix why-depends ./result-greet ./result
+     ```
+
+     ```text
+     this derivation will be built:
+     /nix/store/1fawa38v9hcd3lkkvp64wyd7syh6avka-greet
+     /nix/store/8k87qhgaf4dwhls7f9rjwp8l9580m7g8-greet
+      ________________
+     < hello, overlay >
+      ----------------
+        \
+         \
+             .--.
+            |o_o |
+            |:_/ |
+           //   \ \
+          (|     | )
+         /'\_   _/`\
+         \___)=(___/
+
+     /nix/store/8k87qhgaf4dwhls7f9rjwp8l9580m7g8-greet
+     └───/nix/store/j27mnxsfhdshqczigg6q8svhmsbilx5r-cowsay-3.8.4
+     ```
+
+     `greet` 的定義沒有改，它卻有了新的 store 路徑，也印出 Tux。`greet` 的相依是 `final.cowsay`，也就是第 4 步修改後的 `cowsay`，所以 `greet` 也成了另一個 derivation。[`nix why-depends`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-why-depends.html) 顯示新的 `greet` 相依 `result` 指向的 `cowsay`。
+
+  7. 把 `cowsay` 定義中的 `prev.cowsay` 改成 `final.cowsay`。`grep` 列出改完後用到 `final.cowsay` 的兩行:
+
+     ```sh
+     sed -i 's/cowsay = prev.cowsay/cowsay = final.cowsay/' flake.nix
+     grep -n 'final.cowsay' flake.nix
+     ```
+
+     ```text
+     15:        cowsay = final.cowsay.overrideAttrs (old: {
+     23:          runtimeInputs = [ final.cowsay ];
+     ```
+
+     求出 `cowsay` 的 store 路徑。這次求值失敗:
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     nix eval .#default.outPath
+     ```
+
+     ```text
+     error: infinite recursion encountered
+            at …/nix-adv-lab02/flake.nix:15:18:
+                14|       overlays.default = final: prev: {
+                15|         cowsay = final.cowsay.overrideAttrs (old: {
+                  |                  ^
+     ```
+
+     Nix 先印出求值的堆疊，每一項以 `…` 開頭，這裡省略，只列最後的錯誤。`at` 後面的 `…` 是家目錄的路徑。錯誤指向第 15 行的 `final.cowsay`。
+
+     `final.cowsay` 是套用所有 overlay 之後的 `cowsay`，也就是這一行正在定義的值。求 `cowsay` 要先求 `final.cowsay`，也就是 `cowsay` 自己。一個值經由循環依賴自己時，Nix 以 `infinite recursion encountered` 停止求值 ([Infinite recursion](https://nix.dev/manual/nix/2.36/language/evaluation.html#infinite-recursion))。`greet` 中的 `final.cowsay` 沒有這個問題，因為 `cowsay` 的定義不依賴 `greet`。
+
+  8. 改回 `prev.cowsay`，再求一次 store 路徑，與第 4 步的 `after` 比較:
+
+     ```sh
+     sed -i 's/cowsay = final.cowsay/cowsay = prev.cowsay/' flake.nix
+     test "$(nix eval --raw .#default.outPath)" = "$after" && echo "same path as step 4"
+     ```
+
+     ```text
+     same path as step 4
+     ```
+
+     `prev` 不含這個 overlay 與之後的 overlay 加入的套件 ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))，所以 `prev.cowsay` 不依賴這一行自己。修改一個套件時，從 `prev` 取得原本的套件。`flake.nix` 與第 4 步相同，求出的 derivation 與 store 路徑也相同。
+</Steps>
+
+## 確認結果
+
+`before` 是 Nixpkgs 原本的 `cowsay`，第 3 步建置 `greet` 之前從 binary cache 下載。`after` 是第 5 步在本機建置的 `cowsay`。[`--sigs`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-path-info.html#opt-sigs) 列出每個 store 路徑的簽章:
+
+```sh
+nix path-info --sigs "$before" "$after"
+```
+
+```text
+/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4	cache.nixos.org-1:…
+/nix/store/j27mnxsfhdshqczigg6q8svhmsbilx5r-cowsay-3.8.4	ultimate
+```
+
+`cache.nixos.org-1:` 後面的 `…` 是簽章本身。
+
+`before` 帶有 binary cache `cache.nixos.org-1` 的簽章。`after` 沒有任何 binary cache 的簽章，這一欄是 `ultimate`。第 5 步與第 6 步的 `this derivation will be built` 也顯示，overlay 修改的套件，以及相依它的套件，都在本機建置。
+
+## 清理
+
+`nix build` 建立的連結 `result`，`result-before` 與 `result-greet` 都是 GC root，見 [垃圾回收](/handbook/zh-tw/nix/basics/guides/use-the-cli/#垃圾回收)。刪除目錄就刪除了這些連結，之後的 `nix store gc` 可以刪除這個練習建置與下載的輸出:
+
+```sh
+cd ~ && rm -rf ~/nix-adv-lab02
+```
+
+## 延伸挑戰
+
+- 把 `greet` 中的 `final.cowsay` 改成 `prev.cowsay`。先預測 `greet` 會印出哪個圖案，再建置確認，並比較它的 store 路徑與 `result-before`。
+- 在 flake 加入第二個 overlay `overlays.small`，它同樣以 `prev.cowsay.overrideAttrs` 把 `small.cow` 複製成 `default.cow`。把 `pkgs` 的 `overlays` 依兩種順序排列，各執行一次 `cowsay`，說明哪一個 overlay 的圖案出現，以及原因。
+- 在另一個目錄寫第二個 flake，以這個練習的 flake 為輸入，用它的 `overlays.default` 求出 Nixpkgs，建置其中的 `greet`，確認它印出 Tux。輸入的寫法見 [更新輸入](/handbook/zh-tw/nix/basics/guides/update-inputs/)。

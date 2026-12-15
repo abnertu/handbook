@@ -1,0 +1,308 @@
+---
+title: 覆寫套件與 overlay
+description: override 換掉 callPackage 傳入的參數，overrideAttrs 換掉傳給 mkDerivation 的屬性，overlay 換掉套件集合中的項目。本頁說明三者的差別與代價，overlay 的 final 與 prev，以及無限遞迴的成因。
+sidebar:
+  order: 2
+---
+
+Nixpkgs 中的 `jq` 是兩次函式呼叫的結果: `callPackage` 以套件集合 (package set) 中的套件呼叫 `jq` 的 `package.nix`，這個函式再以一組屬性呼叫 `stdenv.mkDerivation`。拿掉一個相依，關掉一個功能或加上一個 patch，都不必 fork Nixpkgs: `override` 換掉第一次呼叫的參數，`overrideAttrs` 換掉第二次呼叫的屬性，overlay 換掉套件集合中的項目 ([Overriding](https://nixos.org/manual/nixpkgs/stable/#chap-overrides)，[Overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays))。前兩者只傳回一個新的套件，其他套件仍然相依於原本的套件 ([Customising Packages](https://nixos.org/manual/nixos/stable/#sec-customising-packages))。overlay 改變整個集合，相依於被改的套件的 input-addressed 套件，derivation 跟著改變，也得到新的 store 路徑 ([Input-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。`cache.nixos.org` 沒有這些路徑，所以它們要在本機建置。只有一個程式需要修改後的套件時，直接使用 `override` 或 `overrideAttrs` 傳回的套件，不寫 overlay。
+
+## 兩次函式呼叫
+
+`jq` 的 [`package.nix`](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/jq/jq/package.nix) 節錄如下。節錄保留函式的參數 (第 1 到 13 行)，`pname`，`version` 與 `src` (第 15 到 23 行)，以及 `buildInputs` (第 66 行)，省略其他屬性:
+
+{/* lab: parse=expr */}
+
+```nix
+{
+  lib,
+  stdenv,
+  fetchurl,
+  removeReferencesTo,
+  autoreconfHook,
+  bison,
+  onigurumaSupport ? true,
+  oniguruma,
+  tzdata,
+  nix-update-script,
+  testers,
+}:
+
+stdenv.mkDerivation (finalAttrs: {
+  pname = "jq";
+  version = "1.8.2";
+
+  src = fetchurl {
+    url = "https://github.com/jqlang/jq/releases/download/jq-${finalAttrs.version}/jq-${finalAttrs.version}.tar.gz";
+    hash = "sha256-cbjW6PX+gfbG0NEQ44kiUfbOdu0JWr0xXibm4Rk6868=";
+  };
+
+  buildInputs = lib.optionals onigurumaSupport [ oniguruma ];
+})
+```
+
+函式的參數是它需要的套件與選項。`callPackage` 從套件集合中取出同名的值傳入 ([callPackageWith](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.customisation.callPackageWith))，集合中沒有的參數使用預設值，例如 `onigurumaSupport ? true`。自己寫這種函式的方式見 [打包一個程式](/handbook/zh-tw/nix/basics/guides/package-a-program/)。`callPackage` 以 `lib.makeOverridable` 呼叫函式 ([lib/customisation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/customisation.nix#L319-L327))，所以傳回的套件帶有 `override` ([makeOverridable](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.customisation.makeOverridable))。`stdenv.mkDerivation` 傳回的 derivation 帶有 `overrideAttrs` ([`<pkg>.overrideAttrs`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-overrideAttrs))。
+
+| 工具 | 換掉什麼 | 適合的修改 | 看得到修改的套件 |
+| --- | --- | --- | --- |
+| `override` | `callPackage` 傳入的參數 | 換掉一個相依的套件，切換 `onigurumaSupport` 這類選項 | 只有傳回的套件 |
+| `overrideAttrs` | 傳給 `mkDerivation` 的屬性 | `src`，`version`，`patches`，phase | 只有傳回的套件 |
+| overlay | 套件集合中的項目 | 讓相依的套件也使用修改後的版本，加入新的套件 | 集合中相依於它的每個套件 |
+
+overlay 中也以 `override` 或 `overrideAttrs` 改出新的套件，差別在結果放進了集合。
+
+下面各節的指令都讀取 `sets.nix`。它以本手冊固定的 Nixpkgs 建立兩個套件集合: `pkgs` 沒有 overlay，`withOverlay` 套用 overlay 一節的 `overlay.nix`。`nix eval` 只求出用到的值 ([求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/))，所以只用到 `pkgs` 的指令不讀取 `overlay.nix`:
+
+{/* lab: parse=expr */}
+
+```nix
+# sets.nix
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+in
+{
+  pkgs = import nixpkgs.outPath {
+    system = "x86_64-linux";
+    overlays = [ ];
+  };
+  withOverlay = import nixpkgs.outPath {
+    system = "x86_64-linux";
+    overlays = [ (import ./overlay.nix) ];
+  };
+}
+```
+
+`pkgs` 也傳入空的 `overlays`。沒有這個參數時，Nixpkgs 從 `<nixpkgs-overlays>`，`~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` 找出 overlay 套用 ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))，結果會受程式碼以外的檔案影響。
+
+## override: 換掉函式的參數
+
+`override` 以原本的參數加上新的參數，再呼叫一次同一個函式 ([`<pkg>.override`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。`onigurumaSupport = false` 讓 `jq` 不使用正規表示式函式庫 oniguruma。`--apply` 把屬性的值傳給一個函式，印出函式的結果 ([nix eval](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-apply)):
+
+```sh
+nix eval --file sets.nix pkgs.jq.buildInputs
+nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.override { onigurumaSupport = false; }).buildInputs'
+```
+
+```text
+[ «derivation /nix/store/36mbygrbd0fa7l6z65vhgjgcq8mw3bwz-oniguruma-6.9.10.drv» ]
+[ ]
+```
+
+第二個指令的 `buildInputs` 是空的列表，因為 `lib.optionals onigurumaSupport [ oniguruma ]` 在選項為 `false` 時是空的列表。參數也可以是相依的套件本身，例如把 `oniguruma` 參數換成另一個建置方式的 oniguruma。
+
+參數的名稱由函式決定。`jq` 的函式沒有 `...`，所以拼錯的參數名稱讓求值停止:
+
+```sh
+nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.override { onigurumaSuport = false; }).drvPath'
+```
+
+```text
+…
+       error: function 'anonymous lambda' called with unexpected argument 'onigurumaSuport'
+       at /nix/store/plv709pf2qpqbqbzs22ymisasyxryy4k-source/pkgs/by-name/jq/jq/package.nix:1:1:
+            1| {
+             | ^
+            2|   lib,
+       Did you mean onigurumaSupport?
+```
+
+第一行的 `…` 省略錯誤前面的 Nix 錯誤堆疊。錯誤指向 store 中 Nixpkgs 原始碼的 `package.nix` 第 1 行，也就是函式參數的開頭，並提示正確的名稱。沒有 `...` 的函式在 Nixpkgs 更新後改了參數名稱時，舊的 `override` 也以同樣的錯誤停止，不會悄悄失去作用。代價是要讀 `package.nix` 才知道有哪些參數，Nixpkgs 沒有查詢套件選項的方法 ([Customising Packages](https://nixos.org/manual/nixos/stable/#sec-customising-packages))。維護者也不會測試每一種選項組合，改成非預設值的選項可能建置失敗 ([`<pkg>.override`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。
+
+## overrideAttrs: 換掉 mkDerivation 的屬性
+
+`overrideAttrs` 改變傳給 `stdenv.mkDerivation` 的 attribute set，產生一個新的 derivation。參數可以是一個 attribute set，或是一個函式。函式的 `previousAttrs` 是原本傳給 `mkDerivation` 的屬性，`finalAttrs` 是套用所有覆寫之後的屬性 ([`<pkg>.overrideAttrs`](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-overrideAttrs))。例如在原本的 patch 之後加上一個 patch:
+
+{/* lab: parse=expr free=pkgs */}
+
+```nix
+pkgs.jq.overrideAttrs (
+  finalAttrs: previousAttrs: {
+    patches = previousAttrs.patches ++ [ ./fix-regex.patch ];
+  }
+)
+```
+
+`finalAttrs` 讓一個屬性的修改傳到其他屬性。`jq` 的 `src` 以 `finalAttrs.version` 組出網址，所以只改 `version`，下載的網址也跟著改:
+
+```sh
+nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.overrideAttrs { version = "1.8.1"; }).src.urls'
+nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.overrideAttrs { version = "1.8.1"; }).src.outputHash'
+```
+
+```text
+evaluation warning: jq-1.8.2 was overridden with `version` but not `src` at <unknown file>:<unknown line>:<unknown column>.
+
+                    This is most likely not what you want. In order to properly change the version of a package, override
+                    both the `version` and `src` attributes:
+…
+                    (To silence this warning, set `__intentionallyOverridingVersion = true` in your `overrideAttrs` call.)
+[ "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-1.8.1.tar.gz" ]
+…
+"sha256-cbjW6PX+gfbG0NEQ44kiUfbOdu0JWr0xXibm4Rk6868="
+```
+
+每個指令先印出一段 `evaluation warning`。第一個 `…` 省略警告中以 `hello` 為例，同時覆寫 `version` 與 `src` 的範例程式碼。第二個 `…` 省略第二個指令再印一次的同一段警告。
+
+網址變成 1.8.1 的網址，雜湊還是 `package.nix` 中 1.8.2 的雜湊。以 `rec` 寫成的套件連網址都不變: `rec` 在語法層次引用屬性，看不到覆寫 ([Fixed-point arguments of mkDerivation](https://nixos.org/manual/nixpkgs/stable/#mkderivation-recursive-attributes))。`src` 是固定輸出的 derivation，下載的內容與宣告的雜湊不符時建置失敗 ([求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/))。`mkDerivation` 偵測到 `overrideAttrs` 改了 `version` 而沒有改 `src`，因此印出這段警告 ([make-derivation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/make-derivation.nix#L266-L305))。換版本要連 `src` 一起換掉，步驟見 [修補與覆寫套件](/handbook/zh-tw/nix/advanced/guides/patch-and-override-packages/)。只想改 `version` 時，在同一個 `overrideAttrs` 中加上 `__intentionallyOverridingVersion = true`，警告就不再出現 ([make-derivation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/make-derivation.nix#L266-L305))。
+
+`overrideAttrs` 不檢查屬性名稱。下面的指令把 `doInstallCheck` 拼錯了:
+
+```sh
+nix eval --file sets.nix pkgs.jq --apply 'jq: (jq.overrideAttrs { doInstalCheck = false; }).doInstallCheck'
+```
+
+```text
+true
+```
+
+求值成功，`doInstallCheck` 仍是 `package.nix` 第 95 行的 `true`，建置時照樣執行 install check ([doInstallCheck](https://nixos.org/manual/nixpkgs/stable/#var-stdenv-doInstallCheck))。同樣的，Nixpkgs 更新後套件把一個屬性改名時，覆寫舊名稱的 `overrideAttrs` 不再有作用，求值也不報錯。
+
+## overlay: 換掉套件集合中的項目
+
+overlay 是一個函式，參數是 `final` 與 `prev`，傳回一個 attribute set。傳回的屬性加入集合，或取代集合中的同名項目 ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。
+
+以 GDB 追查 `jq` 的正規表示式問題時，需要 oniguruma 的除錯資訊。`separateDebugInfo = true` 讓 stdenv 產生除錯資訊，並把它放在 `debug` 輸出 ([separateDebugInfo](https://nixos.org/manual/nixpkgs/stable/#stdenv-separateDebugInfo))。`pkgs.oniguruma.overrideAttrs { separateDebugInfo = true; }` 只是一個新的值，`pkgs.jq` 還是連結原本的 oniguruma。overlay 把新的 oniguruma 放進集合:
+
+{/* lab: parse=expr */}
+
+```nix
+# overlay.nix
+final: prev: {
+  oniguruma = prev.oniguruma.overrideAttrs { separateDebugInfo = true; };
+}
+```
+
+Nixpkgs 手冊的 GDB 範例也以這種 overlay 為 ncurses 與 readline 開啟除錯資訊 (同上)。比較兩個集合中的 `jq`:
+
+```sh
+nix eval --raw --file sets.nix pkgs.jq.outPath
+nix eval --raw --file sets.nix withOverlay.jq.outPath
+```
+
+```text
+/nix/store/c6jla31hdxqnyqsjqjaapic672frynyz-jq-1.8.2-bin
+/nix/store/7mjqw0xv28jk8c432b43bavdqim8y8jp-jq-1.8.2-bin
+```
+
+`jq` 的 `package.nix` 沒有改，store 路徑卻變了。`pkgs/by-name` 中的套件以 `self.callPackage` 呼叫 ([by-name-overlay.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/by-name-overlay.nix#L55-L60))，`self` 是套用所有 overlay 之後的集合，所以 `jq` 的 `oniguruma` 參數是 overlay 中的版本。
+
+`--dry-run` 列出建置會做的事，但不執行 ([nix build](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-dry-run)):
+
+```sh
+nix build --dry-run --file sets.nix pkgs.jq 2>&1 | grep 'will be'
+nix build --dry-run --file sets.nix withOverlay.jq 2>&1 | grep -E 'will be|\.drv$'
+```
+
+```text
+these 4 paths will be fetched (401.7 KiB download, 1.2 MiB unpacked):
+these 3 derivations will be built:
+  /nix/store/97q2zchw7h94594k1xnzw2wdy9bdhw7k-oniguruma-6.9.10.drv
+  /nix/store/fzab60sryfvj0hjn62z3izqn2qcknjcy-remove-references-to.drv
+  /nix/store/j37wyblhlxc8ann1653ymsny3n0x80pl-jq-1.8.2.drv
+these 50 paths will be fetched (104.1 MiB download, 469.5 MiB unpacked):
+```
+
+原本的 `jq` 只需要從 substituter 下載 4 個路徑，共 401.7 KiB。套用 overlay 後，oniguruma 與 `jq` 要在本機建置，建置需要的其他路徑另外要下載 50 個，共 104.1 MiB。另一個要建置的 `remove-references-to` 是 `jq` 建置時使用的工具。它以 `replaceVarsWith` 產生，設定了 `allowSubstitutes = false` ([replace-vars-with.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/replace-vars/replace-vars-with.nix#L82-L83))，所以 Nix 一律建置它，不從 substituter 下載 ([allowSubstitutes](https://nix.dev/manual/nix/2.36/language/advanced-attributes.html#adv-attr-allowSubstitutes))。下載原本的 `jq` 時不需要建置，所以也用不到它。NixOS 的 `nixpkgs.overlays` option 把 overlay 傳給系統的 Nixpkgs ([Set overlays in NixOS or Nix expressions](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-argument))，這個 overlay 放在那裡時，系統中相依於 oniguruma 的套件也要在本機建置。
+
+overlay 在建立套件集合時傳入，例如 `sets.nix` 的 `import nixpkgs.outPath { overlays = [ ... ]; }`。flake 以 `overlays.<name>` 輸出 overlay 給其他 flake 使用，見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/)。每一個不同的 overlay 列表都求出一個新的套件集合。`pkgs.extend` 與 `pkgs.appendOverlays` 同樣重新計算整個集合 ([Set overlays in NixOS or Nix expressions](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-argument))，Nixpkgs 的原始碼註明每次 `extend` 約多配置 130 MB 的記憶體 ([stage.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/stage.nix#L274-L281))。所以把所有的 overlay 放在同一次呼叫中。
+
+## final 與 prev
+
+Nixpkgs 自己的套件定義也是一層層 `self: super:` 形式的函式。它把使用者的 overlay 接在這些層之後，以 `lib.fix` 求出最後的集合 ([stage.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/stage.nix#L359-L381))。每一層以 `lib.extends` 接上，它的結果是 `prev // overlay final prev` ([lib/fixed-points.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/fixed-points.nix#L325-L334))。所以 overlay 的兩個參數是:
+
+- `prev`: 前面各層的結果，包括 Nixpkgs 本身與排在前面的 overlay，不包括這個 overlay 與排在後面的 overlay ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。
+- `final`: `lib.fix` 的結果，也就是套用所有 overlay 之後的集合 (同上)。Nix 是惰性的，所以函式可以取用自己參與產生的結果，只要取用的部分不依賴它自己 ([fix](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.fixedPoints.fix))。
+
+`//` 以 overlay 傳回的屬性整個取代同名的屬性，不合併屬性內層的值 ([composeManyExtensions](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.fixedPoints.composeManyExtensions))。Nixpkgs 手冊因此建議: 要修改的套件與 `callPackage` 這類函式取自 `prev`，相依的套件取自 `final` ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。這樣排在後面的 overlay 對相依套件的修改也會生效。
+
+下面的 `layers.nix` 不用 Nixpkgs 的套件，以字串代表套件，再以同樣的 `lib.fix` 與 `lib.extends` 組合三層:
+
+{/* lab: parse=expr */}
+
+```nix
+# layers.nix
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+  inherit (nixpkgs) lib;
+  base = final: {
+    libfoo = "libfoo-1";
+    app = "app linked with ${final.libfoo}";
+  };
+  first = final: prev: {
+    libfoo = "libfoo-2";
+    tool = "tool linked with ${prev.libfoo}";
+  };
+  second = final: prev: { libfoo = prev.libfoo + "-patched"; };
+  overlays = lib.composeManyExtensions [
+    first
+    second
+  ];
+in
+lib.fix (lib.extends overlays base)
+```
+
+```sh
+nix eval --file layers.nix
+```
+
+```text
+{ app = "app linked with libfoo-2-patched"; libfoo = "libfoo-2-patched"; tool = "tool linked with libfoo-1"; }
+```
+
+`app` 取自 `final.libfoo`，看得到兩個 overlay 的修改。`tool` 在 `first` 中取自 `prev.libfoo`，只看得到 `base` 的 `libfoo-1`，連 `first` 自己的修改都看不到。`second` 的 `prev.libfoo` 是 `first` 的結果，所以 overlay 的順序會改變結果 ([Overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays))。
+
+## 無限遞迴
+
+overlay 中的 `final.<名稱>` 是這個名稱最後的值。一個屬性以 `final` 中的自己定義自己時，求這個值需要的正是這個值。把 `overlay.nix` 中的 `prev.oniguruma` 改成 `final.oniguruma`:
+
+{/* lab: parse=expr */}
+
+```nix
+# overlay.nix，錯誤的寫法
+final: prev: {
+  oniguruma = final.oniguruma.overrideAttrs { separateDebugInfo = true; };
+}
+```
+
+```sh
+nix eval --raw --file sets.nix withOverlay.jq.outPath
+```
+
+```text
+…
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: infinite recursion encountered
+       at …/overlay.nix:2:15:
+            1| final: prev: {
+            2|   oniguruma = final.oniguruma.overrideAttrs { separateDebugInfo = true; };
+             |               ^
+            3| }
+```
+
+第一行的 `…` 省略錯誤前面的 Nix 錯誤堆疊，`…/overlay.nix` 中的 `…` 是讀者寫入 `overlay.nix` 的目錄。錯誤指向第 2 行的 `final.oniguruma`。
+
+`final` 中的其他名稱可以使用，`layers.nix` 的 `app` 就是這樣取得 `libfoo`。只有定義 `oniguruma` 本身時，要以 `prev.oniguruma` 取得前一層的值。
+
+第二種成因是讓 overlay 傳回哪些名稱取決於 `final`:
+
+{/* lab: parse=expr */}
+
+```nix
+# overlay.nix，錯誤的寫法
+final: prev:
+if final.stdenv.hostPlatform.isLinux then
+  { oniguruma = prev.oniguruma.overrideAttrs { separateDebugInfo = true; }; }
+else
+  { }
+```
+
+`//` 要先知道 overlay 傳回哪些名稱，才能產生集合中的任何屬性，包括 `final.stdenv`。要知道這些名稱，又要先求出 `final.stdenv`。以這個 `overlay.nix` 執行同一個指令，同樣以 `error: infinite recursion encountered` 失敗，位置是 `overlay.nix` 第 2 行第 4 欄的 `final.stdenv`。`prev` 的名稱不取決於這個 overlay，所以條件改用 `prev.stdenv` 就能求值，`jq` 的 store 路徑與前面套用 overlay 的結果相同。模組系統中以 `if` 包住整個 `config` 也是同一種問題，見 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/)。
+
+## 取捨
+
+只有一個地方使用修改後的套件時，把 `override` 或 `overrideAttrs` 的結果直接放進那裡，例如 NixOS 手冊的 `environment.systemPackages = [ (pkgs.emacs.override { gtk = pkgs.gtk3; }) ]` ([Customising Packages](https://nixos.org/manual/nixos/stable/#sec-customising-packages))。代價是相依於原本套件的其他程式仍使用原本的版本，系統中同時有兩份 (同上)。以 `lib.mkPackageOption` 宣告的 `package` option 預設是 `pkgs` 中的套件 ([mkPackageOption](https://nixos.org/manual/nixos/stable/#sec-option-declarations-util-mkPackageOption))。NixOS 模組有這種 option 時，只想讓一個服務使用修改後的套件，定義這個 option 就夠了。NixOS 手冊建議模組提供這種 option，因為 overlay 讓 Nixpkgs 的求值變慢，出問題時也比較難除錯 (同上)。
+
+`override` 的參數能做到的修改，用 `override`。參數是套件作者提供的介面，函式沒有 `...` 時，名稱錯了會在求值時停止。參數沒有涵蓋的修改，例如 `src`，`patches` 與 phase，才用 `overrideAttrs`。Nixpkgs 更新後，要確認這些修改仍然有作用。
+
+需要集合中的套件都使用修改後的版本時才寫 overlay，例如修正一個許多程式連結的函式庫。代價是相依的 input-addressed 套件要在本機建置，每一個不同的 overlay 列表也多求出一個套件集合。以 overlay 修改並建置一個套件的步驟見 [練習 2](/handbook/zh-tw/nix/advanced/labs/02-overlay-a-package/)。

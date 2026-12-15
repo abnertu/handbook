@@ -1,0 +1,427 @@
+---
+title: 修補與覆寫套件
+description: 以 overrideAttrs 為 Nixpkgs 的套件加上 patch 與換版本，以 override 換掉 callPackage 傳入的參數，以 overlay 讓相依它的套件一起改變，並比較改變前後的 closure。
+sidebar:
+  order: 2
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+Nixpkgs 的套件不必複製它的定義就能修改。`overrideAttrs` 改變傳給 `stdenv.mkDerivation` 的屬性，例如 `patches` 與 `src`。`override` 以新的參數再呼叫一次套件的函式，例如換掉 `callPackage` 傳入的 `stdenv` ([Overriding](https://nixos.org/manual/nixpkgs/stable/#chap-overrides))。代價在建置: 改過的套件是另一個 derivation，store 路徑也不同，binary cache 沒有這個路徑，所以 Nix 在本機建置它，並先下載編譯器等建置相依。overlay 把改過的套件放回整個套件集合 ([Overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays))，相依它的套件的 derivation 也跟著改變，得到新的 store 路徑 ([Input-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))，同樣要在本機重新建置。只有一個程式需要改過的套件時，把改過的套件直接傳給那個程式的 `callPackage`，不用 overlay ([override](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。`builtins.getFlake` 只在啟用 `flakes` 時可用 ([getFlake](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getFlake))。
+- `tar`，`sed` 與 GNU diffutils 的 `diff`。
+- 連上網際網路。`pkgs.nix` 從 GitHub 取得 Nixpkgs，建置從 binary cache 下載相依，換版本一節另外從 GNU 的 mirror 下載原始碼。
+- 讀過 [覆寫套件與 overlay](/handbook/zh-tw/nix/advanced/concepts/overlays-and-overrides/) 與 [打包一個程式](/handbook/zh-tw/nix/basics/guides/package-a-program/)。
+
+## 固定 Nixpkgs 的版本
+
+建立工作目錄:
+
+```sh
+mkdir -p ~/override && cd ~/override
+```
+
+`pkgs.nix` 以 `builtins.getFlake` 取得固定 revision 的 Nixpkgs，再以 `import` 呼叫它，傳回套件集合。參數 `overlays` 的預設值是空列表:
+
+{/* lab: file=pkgs.nix check=nix-parse */}
+
+```nix title="pkgs.nix"
+{
+  overlays ? [ ],
+}:
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+in
+import nixpkgs {
+  system = builtins.currentSystem;
+  config = { };
+  inherit overlays;
+}
+```
+
+`config` 與 `overlays` 都明確傳入。沒有傳入時，Nixpkgs 讀取 `~/.config/nixpkgs/config.nix` ([impure.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/top-level/impure.nix#L25-L40)) 與 `~/.config/nixpkgs/overlays.nix` 或 `~/.config/nixpkgs/overlays/` ([Install overlays via configuration lookup](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-lookup))，結果依使用者的設定而不同。
+
+## 產生 patch
+
+`hello` 的 `src` 屬性是原始碼的壓縮檔。建置它，取得 store 路徑，再解開:
+
+```sh
+src=$(nix build --no-link --print-out-paths --file pkgs.nix hello.src)
+echo "$src"
+tar -xzf "$src"
+```
+
+```text
+/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz
+```
+
+把不帶參數時的問候語從 `Hello, world!` 改成 `Hello, Nix!`，再以 `diff -u` 產生 patch:
+
+```sh
+cp hello-2.12.3/src/hello.c hello.c.orig
+sed -i 's/Hello, world!/Hello, Nix!/' hello-2.12.3/src/hello.c
+diff -u --label a/src/hello.c --label b/src/hello.c hello.c.orig hello-2.12.3/src/hello.c >greeting.patch || [ $? -eq 1 ]
+cat greeting.patch
+```
+
+```text
+--- a/src/hello.c
++++ b/src/hello.c
+@@ -145,7 +145,7 @@
+ #endif
+
+   /* Having initialized gettext, get the default message. */
+-  greeting_msg = _("Hello, world!");
++  greeting_msg = _("Hello, Nix!");
+
+   /* Even exiting has subtleties.  On exit, if any writes failed, change
+      the exit status.  The /dev/full device on GNU/Linux can be used for
+```
+
+`diff` 在兩個檔案相同時以 `0` 結束，不同時以 `1` 結束，出錯時以 `2` 結束 ([diff](https://manpages.debian.org/trixie/diffutils/diff.1.en.html))。`|| [ $? -eq 1 ]` 只把 `1` 當成成功。`--label` 以指定的名稱取代標頭中的檔名與修改時間，所以產生的 patch 每次都相同。stdenv 以 `patch -p1` 套用 `patches` 中的每個檔案，`-p1` 去掉路徑的第一層 ([patchFlags](https://nixos.org/manual/nixpkgs/stable/#var-stdenv-patchFlags))，`a/src/hello.c` 與 `b/src/hello.c` 都成為原始碼目錄中的 `src/hello.c`。
+
+## 以 overrideAttrs 套用 patch
+
+`patched.nix` 把 `greeting.patch` 加進 `hello` 的 `patches`:
+
+{/* lab: file=patched.nix check=nix-parse */}
+
+```nix title="patched.nix"
+let
+  pkgs = import ./pkgs.nix { };
+in
+pkgs.hello.overrideAttrs (old: {
+  patches = (old.patches or [ ]) ++ [ ./greeting.patch ];
+})
+```
+
+`old` 是原本傳給 `stdenv.mkDerivation` 的屬性。函式傳回的屬性取代同名的屬性，其他屬性不變 ([overrideAttrs](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-overrideAttrs))。`hello` 在 Linux 上的 `patches` 是空列表 ([package.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/he/hello/package.nix#L26))。`old.patches or [ ]` 讓同一段程式碼也能用在沒有 `patches` 的套件，而且保留套件原有的 patch。
+
+建置前，以 `--dry-run` 比較原本的 `hello` 與加上 patch 的 `hello`。它只列出建置需要做的事，不實際建置 ([--dry-run](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html#opt-dry-run)):
+
+```sh
+nix build --dry-run --file pkgs.nix hello 2>&1 | grep 'will be'
+nix build --dry-run --file patched.nix 2>&1 | grep 'will be'
+```
+
+```text
+this path will be fetched (63.4 KiB download, 273.0 KiB unpacked):
+this derivation will be built:
+these 35 paths will be fetched (84.3 MiB download, 362.2 MiB unpacked):
+```
+
+原本的 `hello` 只需要從 binary cache 下載一個路徑，63.4 KiB。加上 patch 的 `hello` 要在本機建置，建置前還要下載 35 個路徑，共 84.3 MiB。下一個指令的輸出列出這些路徑，其中有編譯器 `gcc-16.2.0`。
+
+建置加上 patch 的 `hello`:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build --file patched.nix
+```
+
+```text
+this derivation will be built:
+  /nix/store/fc90dw612y5vmdv9kxx32mdfwnjgmlm5-hello-2.12.3.drv
+these 35 paths will be fetched (84.3 MiB download, 362.2 MiB unpacked):
+  /nix/store/vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0
+error: Cannot build '/nix/store/fc90dw612y5vmdv9kxx32mdfwnjgmlm5-hello-2.12.3.drv'.
+       Reason: builder failed with exit code 2.
+       Last 25 log lines:
+       > Testsuite summary for GNU Hello 2.12.3
+       > # TOTAL: 7
+       > # PASS:  5
+       > # SKIP:  1
+       > # FAIL:  1
+       > make: *** [Makefile:5632: check] Error 2
+```
+
+建置在執行測試時失敗: 7 個測試中有 1 個失敗，`make check` 以錯誤結束。Nixpkgs 的 `hello` 設定 `doCheck = true` ([package.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/he/hello/package.nix#L39))，所以預設的 `checkPhase` 執行 `make $checkTarget`，也就是套件的測試 ([The check phase](https://nixos.org/manual/nixpkgs/stable/#ssec-check-phase))。錯誤訊息只附上 log 的最後 25 行，看不出是哪個測試失敗。`nix log` 印出這次建置完整的 log，再以 `grep` 找出失敗的測試:
+
+```sh
+nix log --file patched.nix | grep -E '^(PASS|FAIL):'
+```
+
+```text
+got build log for '' from 'daemon'
+FAIL: tests/hello-1
+```
+
+第一行由 `nix log` 印出，說明 log 取自 Nix daemon。`tests/hello-1` 預期不帶參數時的輸出是 `Hello, world!`，patch 改了這個輸出，所以這個測試失敗。patch 改變程式的行為時，測試也要一起改。
+
+## 連同測試一起修改
+
+修改 `tests/hello-1`，把它的 diff 接在 `greeting.patch` 的後面。一個 patch 檔可以修改多個檔案:
+
+```sh
+cp hello-2.12.3/tests/hello-1 hello-1.orig
+sed -i 's/Hello, world!/Hello, Nix!/' hello-2.12.3/tests/hello-1
+diff -u --label a/tests/hello-1 --label b/tests/hello-1 hello-1.orig hello-2.12.3/tests/hello-1 >>greeting.patch || [ $? -eq 1 ]
+grep '^+++' greeting.patch
+```
+
+```text
++++ b/src/hello.c
++++ b/tests/hello-1
+```
+
+再建置一次並執行:
+
+```sh
+nix build --file patched.nix
+./result/bin/hello
+```
+
+```text
+this derivation will be built:
+  /nix/store/cicjwwdcjvs3g9hqvcays7nnd0v86911-hello-2.12.3.drv
+Hello, Nix!
+```
+
+## 換版本
+
+`version.nix` 把 `hello` 換成 2.12.2。`src` 是固定輸出的 derivation，換了網址就要換雜湊 ([求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/))。雜湊先寫成 `lib.fakeHash`，建置一次，再從錯誤訊息取得實際的雜湊 ([The fake hash method](https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-fetchers-updating-source-hashes-fakehash-method)):
+
+{/* lab: file=version.nix check=nix-parse */}
+
+```nix title="version.nix"
+let
+  pkgs = import ./pkgs.nix { };
+in
+pkgs.hello.overrideAttrs {
+  version = "2.12.2";
+  src = pkgs.fetchurl {
+    url = "mirror://gnu/hello/hello-2.12.2.tar.gz";
+    hash = pkgs.lib.fakeHash;
+  };
+}
+```
+
+不需要讀取原本的屬性時，`overrideAttrs` 的參數可以直接是一個 attribute set ([overrideAttrs](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-overrideAttrs))。`version` 與 `src` 要一起改。只改 `version` 時，Nixpkgs 印出警告，提醒同時改 `src` ([make-derivation.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/stdenv/generic/make-derivation.nix#L266-L300))。
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build --file version.nix --out-link old
+```
+
+```text
+error: hash mismatch in fixed-output derivation '/nix/store/rkc2q69j0d9292igrhvp3bc6bnbdghpn-hello-2.12.2.tar.gz.drv':
+         specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            got:    sha256-WpqZbcKSzCTc9BHO6H6S9qrluNE72caBm0x6nc4IGKs=
+error: Cannot build '/nix/store/c76fljq7mznxjnza0b3a1ydi5wj3hp0h-hello-2.12.2.drv'.
+       Reason: 1 dependency failed.
+```
+
+`hello-2.12.2.tar.gz.drv` 是 `src` 的 derivation。它下載了檔案，比對雜湊失敗，相依它的 `hello-2.12.2.drv` 因此無法建置。`specified` 是 `lib.fakeHash`，`got` 是下載的檔案實際的雜湊。把 `got` 的值填入 `hash`，只建置原始碼 `src`:
+
+```sh
+sed -i 's|pkgs.lib.fakeHash|"sha256-WpqZbcKSzCTc9BHO6H6S9qrluNE72caBm0x6nc4IGKs="|' version.nix
+grep 'hash =' version.nix
+nix build --file version.nix src --out-link old-src
+tar -tzf old-src | head -n 1
+```
+
+```text
+    hash = "sha256-WpqZbcKSzCTc9BHO6H6S9qrluNE72caBm0x6nc4IGKs=";
+hello-2.12.2/
+```
+
+雜湊相符，原始碼進入 store。再建置整個套件:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix build --file version.nix --out-link old
+```
+
+```text
+error: Cannot build '/nix/store/n8bpvknb3f29gyx73rv1h6kp0i71v2xs-hello-2.12.2.drv'.
+       Reason: builder failed with exit code 2.
+       > In file included from /nix/store/s6ggsikd0cy3qn71wymac3lfd5mxab5f-glibc-2.44-79-dev/include/features.h:540,
+       >                  from lib/stdlib.h:51,
+       > lib/stdlib.h:827:20: error: expected identifier or '(' before '_Generic'
+       > lib/string.h:777:20: error: expected identifier or '(' before '_Generic'
+       > make: *** [Makefile:2624: all] Error 2
+```
+
+2.12.2 的原始碼在 `lib/` 中附帶的標頭檔，與這個 Nixpkgs 的 glibc 2.44 的標頭檔衝突，編譯失敗。舊的原始碼不一定能以這個 Nixpkgs 的編譯器與 glibc 建置。所以換版本分成兩步確認: 先確認 `src` 能取得且雜湊相符，再確認整個套件能建置。
+
+## 換掉 callPackage 的參數
+
+`hello` 的 `package.nix` 是一個函式，`stdenv`，`fetchurl` 等參數由 `callPackage` 從 Nixpkgs 傳入 ([package.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/by-name/he/hello/package.nix#L1-L11))。`override` 以新的參數再呼叫這個函式 ([override](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。`override.nix` 以 `clangStdenv` 取代 `stdenv`，讓 `hello` 改用 Clang 編譯 ([Using clangStdenv](https://nixos.org/manual/nixpkgs/stable/#sec-building-packages-with-llvm-using-clang-stdenv)):
+
+{/* lab: file=override.nix check=nix-parse */}
+
+```nix title="override.nix"
+let
+  pkgs = import ./pkgs.nix { };
+in
+{
+  gcc = pkgs.hello;
+  clang = pkgs.hello.override { stdenv = pkgs.clangStdenv; };
+}
+```
+
+求出兩者的 derivation 與編譯器，不建置:
+
+```sh
+nix eval --file override.nix gcc.drvPath
+nix eval --file override.nix clang.drvPath
+nix eval --file override.nix gcc.stdenv.cc.name
+nix eval --file override.nix clang.stdenv.cc.name
+```
+
+```text
+"/nix/store/h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.drv"
+"/nix/store/aj59ycfig4pszyl4wp8kv4x0m9jxpfss-hello-2.12.3.drv"
+"gcc-wrapper-16.2.0"
+"clang-wrapper-21.1.8"
+```
+
+換掉一個參數，derivation 就不同，`stdenv` 的編譯器從 `gcc-wrapper-16.2.0` 換成 `clang-wrapper-21.1.8`。以 `--dry-run` 查看建置以 Clang 編譯的 `hello` 需要什麼:
+
+```sh
+nix build --dry-run --file override.nix clang 2>&1 | grep 'will be'
+```
+
+```text
+this derivation will be built:
+these 19 paths will be fetched (254.6 MiB download, 1.6 GiB unpacked):
+```
+
+以 Clang 編譯的 `hello` 要在本機建置，建置前還要下載 19 個路徑，共 254.6 MiB，解開後 1.6 GiB。套件的維護者通常不測試每一種參數組合，參數換成非預設值時，套件可能無法建置 ([override](https://nixos.org/manual/nixpkgs/stable/#sec-pkg-override))。
+
+## 以 overlay 換掉套件集合中的 hello
+
+`overrideAttrs` 與 `override` 只傳回一個新的套件，Nixpkgs 中的其他套件仍然使用原本的 `hello` ([Overriding](https://nixos.org/manual/nixpkgs/stable/#chap-overrides))。overlay 是一個函式，它傳回的套件加入 Nixpkgs 的套件集合，取代同名的套件 ([Overlays](https://nixos.org/manual/nixpkgs/stable/#chap-overlays))。`overlay.nix` 把加上 patch 的 `hello` 放進套件集合:
+
+{/* lab: file=overlay.nix check=nix-parse */}
+
+```nix title="overlay.nix"
+final: prev: {
+  hello = prev.hello.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./greeting.patch ];
+  });
+}
+```
+
+`prev` 是前面各層的結果，要修改的套件從它取得。`final` 是最後的套件集合，overlay 中的套件的相依從它取得 ([Defining overlays](https://nixos.org/manual/nixpkgs/stable/#sec-overlays-definition))。兩者的差別見 [覆寫套件與 overlay](/handbook/zh-tw/nix/advanced/concepts/overlays-and-overrides/)。
+
+`greeter.nix` 是一個相依 `hello` 的套件。`writeShellScriptBin` 產生一個只有 `bin/greeter` 的套件 ([writeShellScriptBin](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeShellScriptBin))，它以 `hello` 在 store 中的路徑執行 `hello`:
+
+{/* lab: file=greeter.nix check=nix-parse */}
+
+```nix title="greeter.nix"
+{ writeShellScriptBin, hello }:
+writeShellScriptBin "greeter" ''
+  exec ${hello}/bin/hello "$@"
+''
+```
+
+`compare.nix` 建立沒有 overlay 與有 overlay 的兩個套件集合，各取 `greeter` 與一個不相依 `hello` 的套件 `cowsay`。兩個 `greeter` 由各自的 `callPackage` 建立，`hello` 參數來自各自的套件集合:
+
+{/* lab: file=compare.nix check=nix-parse */}
+
+```nix title="compare.nix"
+let
+  plain = import ./pkgs.nix { };
+  patched = import ./pkgs.nix { overlays = [ (import ./overlay.nix) ]; };
+in
+{
+  plain = {
+    greeter = plain.callPackage ./greeter.nix { };
+    inherit (plain) cowsay;
+  };
+  patched = {
+    greeter = patched.callPackage ./greeter.nix { };
+    inherit (patched) cowsay;
+  };
+}
+```
+
+求出四個輸出路徑:
+
+```sh
+nix eval --file compare.nix plain.greeter.outPath
+nix eval --file compare.nix patched.greeter.outPath
+nix eval --file compare.nix plain.cowsay.outPath
+nix eval --file compare.nix patched.cowsay.outPath
+```
+
+```text
+"/nix/store/664hj05mkhj0l6ifk95l3k9xnap6py80-greeter"
+"/nix/store/0kfm8yjchc8jf4dzc68gq02j1vsc7r2v-greeter"
+"/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4"
+"/nix/store/4h2n7rzmxp7dk609nvs2sinqyb4axvaz-cowsay-3.8.4"
+```
+
+兩個 `greeter` 的路徑不同。`greeter` 的 derivation 含有 `hello` 的 store 路徑，`hello` 改變，`greeter` 的 derivation 與輸出路徑也跟著改變 ([Input-addressing](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。`cowsay` 不相依 `hello`，兩個路徑相同，binary cache 中的建置結果仍然可用。overlay 換掉的套件被越多套件相依，要在本機重新建置的套件就越多。
+
+建置兩個 `greeter` 並執行:
+
+```sh
+nix build --file compare.nix plain.greeter --out-link greeter-plain
+nix build --file compare.nix patched.greeter --out-link greeter-patched
+./greeter-plain/bin/greeter
+./greeter-patched/bin/greeter
+```
+
+```text
+this derivation will be built:
+  /nix/store/rjz9g8bmm1kpmp6jl2d4hlcn4g29rrrx-greeter.drv
+this path will be fetched (63.4 KiB download, 273.0 KiB unpacked):
+  /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+this derivation will be built:
+  /nix/store/j609g7zm5qw2h3728ii2krl7v524j250-greeter.drv
+Hello, world!
+Hello, Nix!
+```
+
+沒有 overlay 的 `greeter` 從 binary cache 下載原本的 `hello`。有 overlay 的 `greeter` 只建置了 `greeter` 本身，沒有再建置 `hello`: overlay 與 `patched.nix` 以同樣的 patch 修改同一個 `hello`，前面建置的結果可以直接使用。
+
+## 確認 closure 的變化
+
+`nix path-info` 的 `-r` (`--recursive`) 列出 closure 中的每個路徑，`-S` (`--closure-size`) 加上每個路徑的 closure 大小，`-h` (`--human-readable`) 以 KiB 與 MiB 顯示大小 ([nix path-info](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-path-info.html#opt-closure-size)):
+
+```sh
+nix path-info -rSh ./greeter-plain | grep -E 'greeter|hello'
+nix path-info -rSh ./greeter-patched | grep -E 'greeter|hello'
+```
+
+```text
+/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3   36.7 MiB
+/nix/store/664hj05mkhj0l6ifk95l3k9xnap6py80-greeter          38.5 MiB
+/nix/store/wm9gbfazj6flwrifiw384s36fmqkqrhm-hello-2.12.3   36.7 MiB
+/nix/store/0kfm8yjchc8jf4dzc68gq02j1vsc7r2v-greeter          38.5 MiB
+```
+
+兩個 closure 中的 `hello` 都是 `hello-2.12.3`，store 路徑不同。closure 的大小相同: `hello` 都是 36.7 MiB，`greeter` 都是 38.5 MiB。
+
+`nix store diff-closures` 列出兩個 closure 之間套件版本的變化 ([nix store diff-closures](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-store-diff-closures.html))，但看不出這個差別:
+
+```sh
+nix store diff-closures ./greeter-plain ./greeter-patched | wc -l
+```
+
+```text
+0
+```
+
+`diff-closures` 以去掉版本的套件名稱分組，只列出版本改變或大小變化超過 8 KiB 的套件 ([nix store diff-closures](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-store-diff-closures.html))。patch 沒有改變 `hello` 的版本，大小的變化也低於門檻。所以確認 patch 是否進入 closure 時，比較 store 路徑。
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/override
+```
+
+`result`，`old-src` 與兩個 `greeter-*` 是 GC root。刪除它們後，下次垃圾回收會刪除本頁建置的路徑，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/)。
