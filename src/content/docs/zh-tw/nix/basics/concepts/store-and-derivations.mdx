@@ -1,0 +1,78 @@
+---
+title: store 與 derivation
+description: Nix 把每個建置結果放在 /nix/store 中以雜湊命名的目錄。本頁說明 store 路徑怎麼算出來，derivation 記載了什麼，closure 是什麼，以及不同版本為什麼能並存與回復。
+sidebar:
+  order: 1
+---
+
+Nix 把每個套件放在 `/nix/store` 下自己的目錄，目錄名稱以一段雜湊開頭。本手冊固定的 Nixpkgs 中，`hello` 2.12.3 在 `/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3`。這個路徑在建置之前就能算出來，而且建置的方式改了，路徑就跟著改。
+
+## store 路徑
+
+store 路徑由三部分組成: store 目錄 (通常是 `/nix/store`)，20 bytes 的 digest，以及給人讀的名稱。digest 以 Nix32 編碼成 32 個字元，與名稱之間以 `-` 連接 ([Store Path](https://nix.dev/manual/nix/2.36/store/store-path.html))。
+
+Nixpkgs 的套件大多是 input addressing: 路徑由產生它的 derivation 決定，不是由輸出的內容決定。兩個內容相同的輸出，只要建置方式不同，路徑就不同 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。原始碼，相依套件，編譯旗標都算在建置方式內 ([Profiles](https://nix.dev/manual/nix/2.36/package-management/profiles.html))。
+
+```sh
+nix eval --raw nixpkgs#hello.outPath
+nix eval --raw nixpkgs#hello.overrideAttrs --apply 'f: (f (old: { doCheck = false; })).outPath'
+```
+
+```text
+/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+/nix/store/di420rjf2sfdxwz0z7md6ld3763grqq0-hello-2.12.3
+```
+
+第二行只關掉建置時的測試，程式本身沒有改，路徑卻不同。因為路徑在建置前就確定了，Nix 可以先向 binary cache 查詢這個路徑，有的話直接下載，不必建置。本手冊的 VM 執行 `nix build nixpkgs#hello` 時，下載了 63.4 KiB，沒有建置任何東西。
+
+## derivation
+
+derivation 是一份建置說明: 名稱，輸入，輸出，執行的系統類型，以及啟動建置程序所需的執行檔，參數與環境變數 ([Store Derivation](https://nix.dev/manual/nix/2.36/store/derivation/index.html))。Nix 語言求值的結果是 derivation，它以 `.drv` 檔存在 store 中。`hello` 的 derivation 是 `/nix/store/h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.drv`。
+
+`nix derivation show` 以 JSON 印出 derivation。`hello` 的 builder 是 store 中的 `bash`，輸入有 4 個 derivation 與 2 個原始檔，輸出只有 `out`。輸入要全部明列在 derivation 中，Nix 不會從其他欄位找出遺漏的輸入 ([Inputs](https://nix.dev/manual/nix/2.36/store/derivation/index.html#inputs))。
+
+建置時，builder 只看得到輸入的 closure。環境變數被清空，再設成 derivation 的屬性。`HOME` 是 `/homeless-shelter`，`PATH` 是 `/path-not-set`，網路只有 loopback ([Building](https://nix.dev/manual/nix/2.36/store/building.html))。所以建置用到但沒有宣告的東西，例如家目錄中的設定或網路上的檔案，會讓建置失敗，而不是悄悄得到不同的結果。[練習 1](/handbook/zh-tw/nix/basics/labs/01-first-derivation/) 不用 Nixpkgs 寫一個 derivation，並在建置 log 中看到這些值。
+
+## closure
+
+建置完成後，Nix 在每個輸出中尋找輸入的 digest，找到的就記為這個輸出的 reference，也就是執行時可能用到的相依 ([Processing outputs](https://nix.dev/manual/nix/2.36/store/building.html#processing-outputs))。一個 store 物件加上沿著 reference 能到達的所有物件，稱為它的 closure。store 只能在含有一個物件的所有 reference 時才含有這個物件 ([Store Object](https://nix.dev/manual/nix/2.36/store/store-object.html))。
+
+```sh
+nix path-info --recursive --size --closure-size --human-readable nixpkgs#hello
+```
+
+```text
+/nix/store/5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc	 197.5 KiB	 197.5 KiB
+/nix/store/f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2	   2.0 MiB	   2.0 MiB
+/nix/store/b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8     	 363.6 KiB	   2.3 MiB
+/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79     	  33.9 MiB	  36.5 MiB
+/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3      	 273.0 KiB	  36.7 MiB
+```
+
+第二欄是物件本身的大小，第三欄是它的 closure 的大小。`hello` 本身 273.0 KiB，加上 glibc 等 4 個相依後是 36.7 MiB。`hello` 直接 reference 的只有 glibc 與它自己，其他 3 個是 glibc 的相依。
+
+## 不可變，並存與回復
+
+store 物件建立後不再改變 ([Immutability](https://nix.dev/manual/nix/2.36/store/store-object.html#immutability))。本手冊的 VM 中，`hello` 的目錄與執行檔屬於 root，權限是 `r-xr-xr-x`，`lab` 帳號在其中 `touch` 一個檔案得到 `Permission denied`。
+
+不同版本有不同的路徑，所以能同時存在。同一個 Nixpkgs 中，Python 3.12 與 3.13 分別在 `…-python3-3.12.16` 與 `…-python3-3.13.18`，兩個專案各用一個，互不影響。
+
+讀者用來執行程式的是 profile。profile 是指向某個 generation 的 symlink，每個 generation 是 store 中一個以 symlink 組成的目錄。安裝或移除套件時，Nix 建立新的 generation，再把 profile 指向它，這一步在 Unix 上是原子操作 ([Profiles](https://nix.dev/manual/nix/2.36/package-management/profiles.html))。本手冊的 VM 中:
+
+| 操作 | profile 指向 | `tree` 在 PATH 中 |
+| --- | --- | --- |
+| `nix profile add nixpkgs#hello` | `profile-1-link` | 否 |
+| `nix profile add nixpkgs#tree` | `profile-2-link` | 是 |
+| `nix profile rollback` | `profile-1-link` | 否 |
+
+回復之後 `profile-2-link` 仍然存在，它的內容也還在 store 中。NixOS 以 Nix 管理整個系統設定，也能回復整個設定 ([NixOS](https://nix.dev/manual/nix/2.36/introduction.html#nixos))。Home Manager 以 `home-manager switch --rollback` 回到上一份使用者設定 ([Rollbacks](https://nix-community.github.io/home-manager/usage/rollbacks.html#sec-usage-rollbacks))。兩者的 generation 見 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/#以模組描述系統與使用者環境)。
+
+## 垃圾回收
+
+Nix 預設不會自動刪除 store 中的東西: `min-free` 的預設值 0 停用建置時的自動垃圾回收 ([min-free](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-min-free))。垃圾回收刪除從 GC root 到達不了的物件。`/nix/var/nix/gcroots` 下指向 store 的 symlink 是 root ([Garbage Collector Roots](https://nix.dev/manual/nix/2.36/package-management/garbage-collector-roots.html))，profile 的每個 generation 也是。上表的操作之後，`nix-store --gc --print-roots` 列出 `profile-1-link` 與 `profile-2-link`，所以 `tree` 要等第 2 個 generation 被刪除後才會被回收。
+
+## 取捨
+
+- 空間: 每個版本都保留到垃圾回收，舊的 generation 會留住它的整個 closure。更新後不刪除舊的 generation，store 只會變大。
+- 機密: store 中的檔案任何帳號都能讀。本手冊的 VM 中，`.drv` 檔的權限是 `r--r--r--`。不要把密碼或 token 寫進 Nix 運算式或 derivation，它們會以明文出現在 store 中。
+- 可變的資料: 程式在執行時改寫的檔案，例如資料庫與 log，不能放在 store 中。Nix 管理的是程式與設定，資料放在 store 之外。

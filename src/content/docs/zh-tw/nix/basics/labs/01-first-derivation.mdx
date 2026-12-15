@@ -1,0 +1,229 @@
+---
+title: "練習 1: 第一個 derivation"
+description: 不用 Nixpkgs，以內建的 derivation 函式寫出兩個 derivation，觀察 store 路徑何時改變，建置環境看得到什麼，以及輸出之間的 reference。
+sidebar:
+  label: "1. 第一個 derivation"
+  order: 1
+lab:
+  env: nix
+  versions: [nix]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+內建的 `derivation` 函式描述一個 store derivation，也就是一個建置步驟 ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html))。Nixpkgs 的 `stdenv.mkDerivation` 是用來代替直接呼叫它的函式 ([Using stdenv](https://nixos.org/manual/nixpkgs/stable/#sec-using-stdenv))。這個練習不用 Nixpkgs，只用 `derivation` 與 sandbox 中的 `/bin/sh` 建置一個檔案，再讓第二個 derivation 使用它。sandbox 預設有沒有 `/bin/sh`，依 Nix 的建置方式而定 ([sandbox-paths](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox-paths))。本手冊實測用官方安裝程式安裝的 Nix，它的 sandbox 中有 `/bin/sh`。
+
+## 目標
+
+完成後你能:
+
+- 在建置之前算出 derivation 與輸出的 store 路徑。
+- 說出哪些修改會改變 store 路徑，哪些不會。
+- 從建置 log 看出 builder 所在的環境。
+- 找出一個輸出 reference 了哪些 store 路徑。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。
+- 讀過 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+## 步驟
+
+<Steps>
+  1. 建立練習的目錄:
+
+     ```sh
+     mkdir -p ~/nix-lab01 && cd ~/nix-lab01
+     ```
+
+  2. 寫一個 derivation。builder 是 `/bin/sh`，它印出 `HOME` 與 `PATH`，檢查 `/home` 是否存在，再把一行文字寫進 `$out`:
+
+     {/* lab: file=first.nix check=nix-parse */}
+
+     ```nix title="first.nix"
+     derivation {
+       name = "greeting";
+       system = builtins.currentSystem;
+       builder = "/bin/sh";
+       args = [
+         "-c"
+         ''
+           echo "HOME=$HOME PATH=$PATH"
+           if [ -e /home ]; then echo "/home exists"; else echo "/home is missing"; fi
+           echo hello > $out
+         ''
+       ];
+     }
+     ```
+
+  3. 在建置之前，求出 derivation 的路徑與輸出的路徑:
+
+     ```sh
+     nix eval --file first.nix drvPath
+     nix eval --file first.nix outPath
+     [ -e "$(nix eval --raw --file first.nix outPath)" ] || echo "not built yet"
+     ```
+
+     ```text
+     "/nix/store/lfla20rk36zbqvr0darsybzzg7qszkn5-greeting.drv"
+     "/nix/store/67vc386ddyr63nxxzjjmssgi02syi1vs-greeting"
+     not built yet
+     ```
+
+     以 input addressing 決定路徑時，輸出路徑是產生它的 derivation 的函數 ([Input-addressing derivation outputs](https://nix.dev/manual/nix/2.36/store/derivation/outputs/input-address.html))。所以在另一台 x86_64-linux 的機器上寫同樣的檔案，得到同樣的路徑。`--file` 隱含 `--impure` ([nix eval](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-file))，所以可以使用 `builtins.currentSystem`。
+
+  4. 看 Nix 存進 store 的 derivation。`nix run nixpkgs#jq` 從 Nixpkgs 取得 jq 並執行，不安裝它:
+
+     ```sh
+     nix derivation show --file first.nix | nix run nixpkgs#jq -- '.derivations[].env'
+     ```
+
+     ```text
+     {
+       "builder": "/bin/sh",
+       "name": "greeting",
+       "out": "/nix/store/67vc386ddyr63nxxzjjmssgi02syi1vs-greeting",
+       "system": "x86_64-linux"
+     }
+     ```
+
+     `.nix` 檔中除了 `args` 以外的屬性都成了環境變數 ([Derivations](https://nix.dev/manual/nix/2.36/language/derivations.html))，`out` 是第 3 步算出的輸出路徑。
+
+  5. 建置並讀取輸出。`nix build` 在目前的目錄建立 `result`，它是指向輸出的 symlink:
+
+     ```sh
+     nix build --file first.nix --print-out-paths
+     cat result
+     ```
+
+     ```text
+     /nix/store/67vc386ddyr63nxxzjjmssgi02syi1vs-greeting
+     hello
+     ```
+
+  6. 讀取建置 log:
+
+     ```sh
+     nix log --file first.nix
+     ```
+
+     ```text
+     HOME=/homeless-shelter PATH=/path-not-set
+     /home is missing
+     ```
+
+     builder 看不到 `/home`，`HOME` 指向不存在的目錄，`PATH` 也沒有任何指令。建置只能用到 derivation 宣告的輸入，以及 sandbox 掛載的少數路徑，例如 `/bin/sh` ([sandbox-paths](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-sandbox-paths))。
+
+  7. 改變輸出的內容，再建置一次:
+
+     ```sh
+     sed -i 's/echo hello >/echo hello again >/' first.nix
+     nix build --file first.nix --print-out-paths
+     cat result
+     ls -d /nix/store/*-greeting
+     ```
+
+     ```text
+     /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
+     hello again
+     /nix/store/67vc386ddyr63nxxzjjmssgi02syi1vs-greeting
+     /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
+     ```
+
+     新的輸出有新的路徑，舊的輸出還在 store 中。`result` 改指向新的輸出。
+
+  8. 在檔案開頭加一行註解，再算一次輸出路徑:
+
+     ```sh
+     sed -i '1i # this comment does not change the derivation' first.nix
+     nix eval --file first.nix outPath
+     ```
+
+     ```text
+     "/nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting"
+     ```
+
+     路徑與第 7 步相同。路徑由求值得到的 derivation 決定，註解與排版不影響它。
+
+  9. 寫第二個 derivation，讀取第一個的輸出。`import ./first.nix` 求出第一個 derivation，在字串中插入它時得到它的輸出路徑，Nix 也把它記為輸入:
+
+     {/* lab: file=second.nix check=nix-parse */}
+
+     ```nix title="second.nix"
+     let
+       first = import ./first.nix;
+     in
+     derivation {
+       name = "greeting-world";
+       system = builtins.currentSystem;
+       builder = "/bin/sh";
+       args = [
+         "-c"
+         ''
+           read -r line < ${first}
+           echo "$line, world" > $out
+           echo "made from ${first}" >> $out
+         ''
+       ];
+     }
+     ```
+
+     ```sh
+     nix build --file second.nix --print-out-paths --out-link result-second
+     cat result-second
+     ```
+
+     ```text
+     /nix/store/7kyqli32h2m06cxfgh1g05zajzqz4w15-greeting-world
+     hello again, world
+     made from /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
+     ```
+
+  10. 找出第二個輸出的 reference:
+
+      ```sh
+      nix-store --query --references ./result-second
+      nix why-depends ./result-second ./result
+      ```
+
+      ```text
+      /nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
+      /nix/store/7kyqli32h2m06cxfgh1g05zajzqz4w15-greeting-world
+      ```
+
+      `nix why-depends` 從第二個輸出畫出到第一個輸出的路徑。第二個輸出的內容含有第一個輸出的路徑，所以建置後 Nix 把它記為 reference。
+</Steps>
+
+## 確認結果
+
+第二個輸出的 closure 有兩個路徑，它自己與第一個輸出:
+
+```sh
+nix path-info --recursive ./result-second
+```
+
+```text
+/nix/store/b6f4p74y0d7yqhmlmyvj4hlinc5kkgp4-greeting
+/nix/store/7kyqli32h2m06cxfgh1g05zajzqz4w15-greeting-world
+```
+
+## 清理
+
+刪掉 `result` 連結後，從 GC root 到達不了這些輸出，`nix store delete` 才能刪除它們:
+
+```sh
+cd ~/nix-lab01
+rm result result-second
+nix store delete /nix/store/*-greeting-world /nix/store/*-greeting
+cd ~ && rm -r ~/nix-lab01
+```
+
+## 延伸挑戰
+
+- 讓 builder 以非 0 的結束碼結束，加上 `--keep-failed` 建置，找出 Nix 保留的建置目錄。
+- 給第一個 derivation 加上 `outputs = [ "out" "doc" ];`，在 builder 中寫入 `$doc`，再看 `nix derivation show` 的輸出有什麼不同。
+- 把第二個 derivation 中的 `${first}` 換成第一個輸出的路徑字串，看第二個 derivation 還能不能建置，並說明原因。

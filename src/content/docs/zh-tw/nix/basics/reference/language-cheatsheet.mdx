@@ -1,0 +1,125 @@
+---
+title: Nix 語言速查
+description: Nix 語言的型別，語法，運算子與常用內建函式。每個例子都列出 Nix 2.36 求出的值，並連到 Nix 手冊的對應章節。
+sidebar:
+  label: 語言速查
+  order: 1
+---
+
+本頁的每個 "結果" 都是 Nix 2.36.1 以 `nix eval --expr` 求出的值。語法的完整定義見 [Language](https://nix.dev/manual/nix/2.36/language/index.html)，用法的說明見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/)。
+
+## 型別
+
+`builtins.typeOf` 傳回一個值的型別名稱。
+
+| 型別 | 寫法 | `typeOf` 的結果 | 說明 |
+| --- | --- | --- | --- |
+| [整數](https://nix.dev/manual/nix/2.36/language/types.html#type-int) | `42` | `"int"` | `7 / 2` 是 `3`，整數相除捨去小數 |
+| [浮點數](https://nix.dev/manual/nix/2.36/language/types.html#type-float) | `1.5` | `"float"` | `7.0 / 2` 是 `3.5` |
+| [布林](https://nix.dev/manual/nix/2.36/language/types.html#type-bool) | `true`，`false` | `"bool"` | |
+| [null](https://nix.dev/manual/nix/2.36/language/types.html#type-null) | `null` | `"null"` | |
+| [字串](https://nix.dev/manual/nix/2.36/language/types.html#type-string) | `"a"`，`''多行''` | `"string"` | 見下方的 [字串](#字串) |
+| [路徑](https://nix.dev/manual/nix/2.36/language/types.html#type-path) | `./x.nix`，`/etc/hosts` | `"path"` | 相對路徑以所在檔案的目錄為準，不加引號 |
+| [列表](https://nix.dev/manual/nix/2.36/language/types.html#type-list) | `[ 1 "a" ]` | `"list"` | 元素以空格分隔 |
+| [attribute set](https://nix.dev/manual/nix/2.36/language/types.html#type-attrs) | `{ a = 1; }` | `"set"` | 每個屬性以 `;` 結尾 |
+| [函式](https://nix.dev/manual/nix/2.36/language/types.html#type-function) | `x: x` | `"lambda"` | 只有一個參數 |
+
+## 語法
+
+| 語法 | 例子 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| [`let`](https://nix.dev/manual/nix/2.36/language/syntax.html#let-expressions) | `let a = 1; in { inherit a; b = a + 1; }` | `{ a = 1; b = 2; }` | 繫結可以互相引用，名稱在 `let` 與 `in` 之後都可用 ([Nix language basics](https://nix.dev/tutorials/nix-language.html#let-in)) |
+| [`rec`](https://nix.dev/manual/nix/2.36/language/syntax.html#recursive-sets) | `rec { a = 1; b = a + 1; }` | `{ a = 1; b = 2; }` | 屬性可以引用同一個 set 的屬性 |
+| [`inherit`](https://nix.dev/manual/nix/2.36/language/syntax.html#inheriting-attributes) | `{ inherit x; }`，`{ inherit (s) x; }` | | 等於 `x = x;` 與 `x = s.x;` |
+| [`with`](https://nix.dev/manual/nix/2.36/language/syntax.html#with-expressions) | `with s; x + y` | | `s` 的屬性可以直接使用，但不遮住 `let` 與參數定義的名稱 |
+| [`if`](https://nix.dev/manual/nix/2.36/language/syntax.html#conditionals) | `if 1 == 1 then "yes" else "no"` | `"yes"` | 一定要有 `else` |
+| [`assert`](https://nix.dev/manual/nix/2.36/language/syntax.html#assertions) | `assert 1 < 2; "ok"` | `"ok"` | 條件不成立時求值失敗 |
+| [屬性選取](https://nix.dev/manual/nix/2.36/language/operators.html#attribute-selection) | `{ a.b = 1; }.a.b or 0` | `1` | `or` 在屬性不存在時給預設值 |
+| [`?`](https://nix.dev/manual/nix/2.36/language/operators.html#has-attribute) | `{ } ? a` | `false` | 檢查屬性是否存在 |
+| [函式](https://nix.dev/manual/nix/2.36/language/syntax.html#functions) | `{ name, greeting ? "hi", ... }@args: name` | | set 參數，預設值，接受其他名稱，綁定整個 set |
+| [註解](https://nix.dev/manual/nix/2.36/language/syntax.html#comments) | `# 一行`，`/* 多行 */` | | |
+
+一個以 set 為參數的函式，函式的本體是一個 `let` 運算式:
+
+{/* lab: parse=expr */}
+
+```nix
+{
+  name,
+  greeting ? "hello",
+  ...
+}@args:
+let
+  extra = builtins.removeAttrs args [
+    "name"
+    "greeting"
+  ];
+in
+{
+  message = "${greeting}, ${name}";
+  extraNames = builtins.attrNames extra;
+}
+```
+
+## 運算子
+
+| 運算子 | 例子 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| [`+`](https://nix.dev/manual/nix/2.36/language/operators.html#string-concatenation) | `"a" + "b"` | `"ab"` | 數字相加，字串或路徑串接 |
+| [`++`](https://nix.dev/manual/nix/2.36/language/operators.html#operators) | `[ 1 ] ++ [ 2 ]` | `[ 1 2 ]` | 串接列表 |
+| [`//`](https://nix.dev/manual/nix/2.36/language/operators.html#update) | `{ a = 1; } // { a = 2; b = 3; }` | `{ a = 2; b = 3; }` | 右邊的屬性取代左邊同名的屬性，只合併最上層 |
+| [`==`，`!=`](https://nix.dev/manual/nix/2.36/language/operators.html#equality) | `{ a = 1; } == { a = 1; }` | `true` | 比較值，set 與列表逐一比較 |
+| [`&&`，`\|\|`，`!`](https://nix.dev/manual/nix/2.36/language/operators.html#logical-conjunction) | `!true \|\| false && true` | `false` | `&&` 比 `\|\|` 先結合 |
+| [`->`](https://nix.dev/manual/nix/2.36/language/operators.html#logical-implication) | `true -> false` | `false` | 等於 `!a \|\| b` |
+
+## 字串
+
+| 寫法 | 意義 |
+| --- | --- |
+| `"hello ${name}"` | 插入一個值。值必須能轉成字串，數字要先用 `toString` ([String interpolation](https://nix.dev/manual/nix/2.36/language/string-interpolation.html)) |
+| `''` 包住的多行字串 | 去掉每一行共同的縮排，常用來寫 shell 腳本 |
+| `''${` | 在 `''` 字串中表示原文的 `${` |
+| `"\${"` | 在 `"` 字串中表示原文的 `${` |
+| `"\n"`，`"\t"`，`"\""` | `"` 字串的跳脫字元 |
+
+## 常用內建函式
+
+內建函式都在 `builtins` 中，其中 `map`，`toString`，`import`，`throw`，`removeAttrs` 與 `derivation` 等也放在全域範圍，不必加 `builtins.` ([Built-ins](https://nix.dev/manual/nix/2.36/language/builtins.html))。
+
+| 函式 | 例子 | 結果 |
+| --- | --- | --- |
+| [`map`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-map) | `map (x: x + 1) [ 1 2 ]` | `[ 2 3 ]` |
+| [`builtins.filter`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-filter) | `builtins.filter (x: x > 1) [ 1 2 3 ]` | `[ 2 3 ]` |
+| [`builtins.foldl'`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-foldl') | `builtins.foldl' (acc: x: acc + x) 0 [ 1 2 3 ]` | `6` |
+| [`builtins.genList`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-genList) | `builtins.genList (i: i * 2) 3` | `[ 0 2 4 ]` |
+| [`builtins.length`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-length) | `builtins.length [ 1 2 3 ]` | `3` |
+| [`builtins.elem`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-elem) | `builtins.elem 2 [ 1 2 3 ]` | `true` |
+| [`builtins.head`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-head)，[`builtins.tail`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-tail) | `builtins.tail [ 1 2 ]` | `[ 2 ]` |
+| [`builtins.attrNames`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-attrNames) | `builtins.attrNames { b = 1; a = 2; }` | `[ "a" "b" ]` |
+| [`builtins.attrValues`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-attrValues) | `builtins.attrValues { b = 1; a = 2; }` | `[ 2 1 ]`，依名稱排序後的順序 |
+| [`builtins.mapAttrs`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-mapAttrs) | `builtins.mapAttrs (name: value: value * 10) { a = 1; b = 2; }` | `{ a = 10; b = 20; }` |
+| [`builtins.listToAttrs`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-listToAttrs) | `builtins.listToAttrs [ { name = "a"; value = 1; } ]` | `{ a = 1; }` |
+| [`builtins.hasAttr`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-hasAttr) | `builtins.hasAttr "a" { a = 1; }` | `true` |
+| [`removeAttrs`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-removeAttrs) | `removeAttrs { a = 1; b = 2; } [ "a" ]` | `{ b = 2; }` |
+| [`builtins.isAttrs`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-isAttrs) | `builtins.isAttrs { }` | `true` |
+| [`toString`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-toString) | `toString [ 1 "a" ]` | `"1 a"` |
+| [`builtins.concatStringsSep`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-concatStringsSep) | `builtins.concatStringsSep "," [ "a" "b" ]` | `"a,b"` |
+| [`builtins.replaceStrings`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-replaceStrings) | `builtins.replaceStrings [ "-" ] [ "_" ] "a-b-c"` | `"a_b_c"` |
+| [`builtins.match`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-match) | `builtins.match "v([0-9]+)\\.([0-9]+)" "v2.36"` | `[ "2" "36" ]`，比對整個字串 |
+| [`builtins.split`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-split) | `builtins.split "," "a,b"` | `[ "a" [ ] "b" ]` |
+| [`builtins.toJSON`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-toJSON) | `builtins.toJSON { a = [ 1 true ]; }` | `"{\"a\":[1,true]}"` |
+| [`builtins.fromJSON`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-fromJSON) | `builtins.fromJSON ''{"a": 1}''` | `{ a = 1; }` |
+| [`builtins.toFile`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-toFile) | `builtins.toFile "hello.txt" "hello"` | `"/nix/store/q790zdjk75hm2cn42nh77pqw4gbv1b88-hello.txt"`，寫進 store 的檔案 |
+| [`builtins.tryEval`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-tryEval) | `builtins.tryEval (throw "boom")` | `{ success = false; value = false; }` |
+| [`builtins.seq`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-seq) | `builtins.seq (throw "boom") 1` | 錯誤 `boom`，先求出第一個參數 |
+| [`builtins.trace`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-trace) | `builtins.trace "seen" 1` | `1`，stderr 印出 `trace: seen` |
+| [`throw`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-throw) | `throw "boom"` | 求值時以錯誤 `boom` 失敗 |
+| [`import`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-import) | `import ./greeting.nix` | 檔案中運算式的值 |
+
+下列內建值與函式依賴執行環境。`--expr` 與 flake 預設以 pure evaluation 求值，這時 `currentSystem` 不存在，`getEnv` 傳回 `""` 而不報錯 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))，`readFile` 只能讀取以雜湊指定的檔案，例如 flake 中的檔案，不能讀取 `--expr` 中的本機路徑 ([pure-eval](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-pure-eval))。下表是加上 `--impure` 時的結果:
+
+| 內建值與函式 | `--impure` 時的例子 | 結果 |
+| --- | --- | --- |
+| [`builtins.currentSystem`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-currentSystem) | `builtins.currentSystem` | `"x86_64-linux"` |
+| [`builtins.getEnv`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getEnv) | `builtins.getEnv "HOME"` | `"/home/lab"` |
+| [`builtins.readFile`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-readFile) | `builtins.readFile ./hi.txt` | 檔案的內容，例如 `"hi"` |
