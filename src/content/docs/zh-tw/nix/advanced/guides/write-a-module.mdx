@@ -1,0 +1,279 @@
+---
+title: 寫一個模組
+description: 不用 NixOS，以 lib.evalModules 宣告 option，以型別擋下錯誤的值，從第二個模組定義值，加上 assertion，並以唯讀的 option 提供模組算出的值。
+sidebar:
+  order: 1
+lab:
+  env: nix
+  versions: [nix]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+`lib.evalModules` 把一組模組 (module) 合併成一份設定，不需要 NixOS。NixOS 與 Home Manager 都是呼叫它求出設定的應用程式 ([lib.evalModules](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules))。模組系統是 Nixpkgs `lib` 中的一個 Nix 函式庫，與一般的 Nix 運算式相比，它多了文件，型別檢查與組合 ([Introduction](https://nixos.org/manual/nixpkgs/stable/#module-system-introduction))。代價是每個值都要先有一個 `mkOption` 宣告，定義沒有宣告的 option 是錯誤 ([Option Declarations](https://nixos.org/manual/nixos/stable/#sec-option-declarations))，而且求值要先取得 Nixpkgs。設定只有一個來源，也不需要型別檢查時，一個函式或 attribute set 就夠了。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。`builtins.getFlake` 只在啟用 `flakes` 時可用 ([getFlake](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getFlake))。
+- 讀過 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/)。本頁用到的函式與型別列在 [`lib` 函式與型別](/handbook/zh-tw/nix/advanced/reference/lib-functions/)。
+
+## 宣告 option
+
+本頁的例子是一個虛構的 service，有四個 option: 是否啟用，監聽的 port，可以使用它的帳號，以及由 port 與帳號產生的設定檔內容。建立工作目錄:
+
+```sh
+mkdir -p ~/service-module && cd ~/service-module
+```
+
+`service.nix` 宣告這四個 option，並定義設定檔的內容:
+
+{/* lab: file=service.nix check=nix-parse */}
+
+```nix title="service.nix"
+{ config, lib, ... }:
+let
+  cfg = config.service;
+in
+{
+  options.service = {
+    enable = lib.mkEnableOption "the example service";
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8080;
+      description = "TCP port that the service listens on.";
+    };
+    users = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Accounts that may use the service.";
+    };
+    configText = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      description = "Configuration file that this module generates.";
+    };
+  };
+
+  config = {
+    service.configText = ''
+      port = ${toString cfg.port}
+      users = ${lib.concatStringsSep "," cfg.users}
+    '';
+    assertions = [
+      {
+        assertion = !cfg.enable || cfg.users != [ ];
+        message = "service.enable needs at least one entry in service.users";
+      }
+    ];
+  };
+}
+```
+
+這個模組是一個函式。它傳回的 `options` 是 option 的宣告，`config` 是 option 的定義 ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))。`lib.evalModules` 傳給模組的參數包括 `config` (所有 option 的值) 與 `lib` (Nixpkgs 的函式庫)。NixOS 手冊的模組範例以 `pkgs` 為參數，但 `pkgs` 不是 `lib.evalModules` 內建的參數 ([Module arguments](https://nixos.org/manual/nixpkgs/stable/#module-system-module-arguments))，本頁的模組不使用它。
+
+`mkOption` 的 `type` 檢查每個定義，也決定多個定義怎麼合併 ([mkOption](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.options.mkOption))。`mkEnableOption` 宣告一個預設為 `false` 的布林 option ([mkEnableOption](https://nixos.org/manual/nixos/stable/#sec-option-declarations-util-mkEnableOption))。`types.port` 是 `types.ints.u16` 的別名，接受 0 到 65535 的整數 ([lib.types.port](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.port)，[lib.types.ints](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.ints))。`types.listOf types.str` 是字串的列表，多個定義串接成一個列表 ([lib.types.listOf](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.listOf))。`default` 只在沒有任何模組定義這個 option 時使用 ([Option Declarations](https://nixos.org/manual/nixos/stable/#sec-option-declarations))。
+
+`configText` 是模組算出的衍生值。它在 `config` 中的定義讀取合併後的 `cfg.port` 與 `cfg.users`，所以其他模組定義的值也會反映在其中。`readOnly = true` 的 option 只能有一個定義 ([mkOption](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.options.mkOption))，其他模組可以讀取它，不能再定義它。`configText` 沒有 `default`，因為 `readOnly` 計算定義的個數時也算入預設值 ([lib/modules.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules.nix#L1289-L1310))。
+
+`service.nix` 的 `config` 也在 `assertions` 中加入一個條件。`assertions` 由另一個模組宣告，任何模組都能在其中加入條件，各模組的定義串接成一個列表。NixOS 也在一個共用的模組中宣告 `assertions` ([assertions.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules/generic/assertions.nix)):
+
+{/* lab: file=assertions.nix check=nix-parse */}
+
+```nix title="assertions.nix"
+{ lib, ... }:
+{
+  options.assertions = lib.mkOption {
+    type = lib.types.listOf (
+      lib.types.submodule {
+        options = {
+          assertion = lib.mkOption { type = lib.types.bool; };
+          message = lib.mkOption { type = lib.types.str; };
+        };
+      }
+    );
+    default = [ ];
+    description = "Conditions that must hold, each with an error message.";
+  };
+}
+```
+
+`types.submodule` 的值本身是一組 option ([lib.types.submodule](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.submodule))。這裡列表的每個元素有兩個 option: 布林的 `assertion` 與字串的 `message`。
+
+## 從第二個模組定義值
+
+`site.nix` 只定義值，不宣告 option。這樣的模組可以省略 `config`，不讀取參數時也不必是函式 ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules)):
+
+{/* lab: file=site.nix check=nix-parse */}
+
+```nix title="site.nix"
+{
+  service.enable = true;
+  service.port = 8443;
+  service.users = [
+    "alice"
+    "bob"
+  ];
+}
+```
+
+`eval.nix` 以 `builtins.getFlake` 取得固定 revision 的 Nixpkgs，再以 `lib.evalModules` 合併三個模組:
+
+{/* lab: file=eval.nix check=nix-parse */}
+
+```nix title="eval.nix"
+{
+  siteModules ? [ ./site.nix ],
+}:
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+  inherit (nixpkgs) lib;
+  result = lib.evalModules {
+    modules = [
+      ./assertions.nix
+      ./service.nix
+    ]
+    ++ siteModules;
+  };
+  cfg = result.config;
+in
+{
+  inherit (result) config;
+  checked = lib.asserts.checkAssertWarn cfg.assertions [ ] cfg.service.configText;
+}
+```
+
+`modules` 是要合併的模組列表 ([modules](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules-param-modules))，回傳值的 `config` 是所有 option 的值 ([config](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules-return-value-config))。`siteModules` 的預設值是 `[ ./site.nix ]`，後面的指令以 `--arg` 換成其他模組 ([--arg](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-arg))。`checked` 在 assertion 一節說明。
+
+求出 `service` 的所有 option:
+
+```sh
+nix eval --file eval.nix config.service
+```
+
+```text
+{ configText = "port = 8443\nusers = alice,bob\n"; enable = true; port = 8443; users = [ "alice" "bob" ]; }
+```
+
+`port` 是 `site.nix` 定義的 `8443`，不是預設的 `8080`。`configText` 由 `service.nix` 算出，其中的 port 與帳號來自 `site.nix`。
+
+每個 assertion 都成立時，`checked` 就是 `service.configText`。`--raw` 印出字串本身，不加引號與跳脫 ([--raw](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-eval.html#opt-raw)):
+
+```sh
+nix eval --raw --file eval.nix checked
+```
+
+```text
+port = 8443
+users = alice,bob
+```
+
+## 以型別擋下錯誤的值
+
+`bad-port.nix` 把 port 定義成 `70000`。它是整數，但超出 `types.port` 的範圍:
+
+{/* lab: file=bad-port.nix check=nix-parse */}
+
+```nix title="bad-port.nix"
+{
+  service.port = 70000;
+}
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix eval --file eval.nix --arg siteModules '[ ./bad-port.nix ]' config.service.port
+```
+
+```text
+error: A definition for option `service.port' is not of type `16 bit unsigned integer; between 0 and 65535 (both inclusive)'. Definition values:
+- In `…/service-module/bad-port.nix': 70000
+```
+
+Nix 先印出求值的堆疊，每一項以 `…` 開頭，這裡省略，只列最後的錯誤。錯誤中的 `…` 是家目錄的路徑，後面的錯誤也一樣。
+
+錯誤列出 option 的名稱，型別的說明，以及不符合型別的定義所在的檔案。設定分散在多個模組時，從這個檔名找到錯誤的定義。
+
+## 以 assertion 檢查多個 option
+
+型別的 `check` 只拿到一個定義的值 ([mkOptionType](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.mkOptionType))，看不到其他 option。`service.nix` 的條件牽涉兩個 option: `service.enable` 是 `true` 時，`service.users` 不能是空的。所以它寫成 assertion，不寫成型別。Nacre 的 [configuration-assertions.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-assertions.nix#L1) 在開頭註明同樣的分工: 型別檢查單一的值，跨多個 option 的規則寫成 assertion。
+
+`enable-only.nix` 啟用 service，但沒有定義帳號:
+
+{/* lab: file=enable-only.nix check=nix-parse */}
+
+```nix title="enable-only.nix"
+{
+  service.enable = true;
+}
+```
+
+條件不成立，讀取 option 仍然成功:
+
+```sh
+nix eval --file eval.nix --arg siteModules '[ ./enable-only.nix ]' config.service.port
+nix eval --file eval.nix --arg siteModules '[ ./enable-only.nix ]' config.assertions
+```
+
+```text
+8080
+[ { assertion = false; message = "service.enable needs at least one entry in service.users"; } ]
+```
+
+`port` 是預設的 `8080`，`config.assertions` 中的元素是 `assertion = false`。`lib.evalModules` 不檢查 `assertions`，對它而言這只是一個普通的 option。
+
+檢查 assertion 是呼叫 `lib.evalModules` 的程式的工作。`eval.nix` 的 `checked` 呼叫 `lib.asserts.checkAssertWarn`。有任何 `assertion` 是 `false` 時，它以這些元素的 `message` 組成錯誤並 throw。沒有不成立的條件時，它印出第二個參數中的警告，再傳回第三個參數 ([checkAssertWarn](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.asserts.checkAssertWarn))。本例沒有警告，第二個參數是空列表:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix eval --raw --file eval.nix --arg siteModules '[ ./enable-only.nix ]' checked
+```
+
+```text
+error:
+Failed assertions:
+- service.enable needs at least one entry in service.users
+```
+
+NixOS 替模組做這件事。它在求出系統的 derivation 時，以同一個函式檢查 `assertions` 與 `warnings` ([top-level.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/modules/system/activation/top-level.nix#L64))，所以 NixOS 的模組只要定義 `assertions` ([Warnings and Assertions](https://nixos.org/manual/nixos/stable/#sec-assertions))。Nacre 的 [eval-configuration.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/eval-configuration.nix#L1-L4) 同時提供兩種結果: 不檢查的 `config` 讓測試讀取 assertion 的訊息，`checked` 在每個 assertion 都成立時才傳回設定。
+
+## 唯讀的衍生值
+
+`set-text.nix` 以 `lib.mkForce` 定義 `service.configText`:
+
+{/* lab: file=set-text.nix check=nix-parse */}
+
+```nix title="set-text.nix"
+{ lib, ... }:
+{
+  service.configText = lib.mkForce "port = 1\n";
+}
+```
+
+`mkForce` 等於 `mkOverride 50`。一般的定義的優先順序是 100，數字最小的定義留下，其他定義被捨棄 ([Setting Priorities](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities))。所以沒有 `readOnly` 的 option 會改用這個值。`readOnly` 則在處理優先順序之前計算定義的個數 ([lib/modules.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules.nix#L1289-L1310))，`service.nix` 的定義加上這一個是兩個:
+
+{/* lab: exit=nonzero */}
+
+```sh
+nix eval --file eval.nix --arg siteModules '[ ./site.nix ./set-text.nix ]' config.service.configText
+```
+
+```text
+error: The option `service.configText' is read-only, but it's set multiple times. Definition values:
+- In `…/service-module/set-text.nix':
+    ''
+      port = 1
+    ''
+- In `…/service-module/service.nix':
+```
+
+錯誤列出兩個定義與它們所在的檔案。其他模組因此無法以自己的定義取代模組算出的值，連 `mkForce` 也不行。
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/service-module
+```

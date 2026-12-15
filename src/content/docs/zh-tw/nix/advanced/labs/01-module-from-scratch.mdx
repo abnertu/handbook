@@ -1,0 +1,290 @@
+---
+title: "練習 1: 從零寫模組"
+description: 寫兩個互相設定的模組並以 lib.evalModules 求值，觀察列表的合併，單一值的衝突，mkDefault，mkForce 與 mkIf 的效果，以及模組的順序如何影響列表。
+sidebar:
+  label: "1. 從零寫模組"
+  order: 1
+lab:
+  env: nix
+  versions: [nix]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
+:::
+
+一個 option 可以由好幾個模組定義，模組系統依 option 的型別合併這些定義: `listOf` 把列表接起來 ([lib.types.listOf](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.listOf))，`str` 不能合併兩個不同的值 ([lib.types.str](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.str))。這個練習寫兩個互相設定 option 的模組，以 `lib.evalModules` 求值，再逐步改變定義的優先順序，條件與模組的順序。
+
+## 目標
+
+完成後你能:
+
+- 在一個模組宣告 option，在另一個模組定義它。
+- 說出列表與字串的 option 有多個定義時，各自怎麼合併。
+- 以 `lib.mkDefault` 與 `lib.mkForce` 解決兩個定義的衝突。
+- 以 `lib.mkIf` 讓一組定義依另一個 option 的值生效。
+- 說出模組的順序影響什麼，並以 `lib.mkBefore` 固定列表的順序。
+
+## 先決條件
+
+- 啟用 `nix-command` 與 `flakes` 的 Nix 2.36，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/) 的先決條件。`builtins.getFlake` 只在啟用 `flakes` 時可用 ([getFlake](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-getFlake))。
+- 讀過 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/)。
+
+## 步驟
+
+<Steps>
+  1. 建立練習的目錄:
+
+     ```sh
+     mkdir -p ~/nix-adv-lab01 && cd ~/nix-adv-lab01
+     ```
+
+  2. 寫第一個模組 `base.nix`。它是一個函式，回傳的 set 以 `options` 宣告 option，以 `config` 定義 option 的值。一個模組可以定義其他模組宣告的 option ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))。`base.nix` 宣告 `motd` 與 `firewall.allowedTCPPorts`，並定義下一步的 `web.nix` 才宣告的 `web.port`:
+
+     {/* lab: file=base.nix check=nix-parse */}
+
+     ```nix title="base.nix"
+     { lib, ... }:
+     {
+       options = {
+         motd = lib.mkOption {
+           type = lib.types.str;
+           description = "Message shown at login.";
+         };
+         firewall.allowedTCPPorts = lib.mkOption {
+           type = lib.types.listOf lib.types.port;
+           default = [ ];
+           description = "TCP ports that the firewall opens.";
+         };
+       };
+
+       config = {
+         motd = "Welcome to the lab";
+         firewall.allowedTCPPorts = [ 22 ];
+         web.port = 8080;
+       };
+     }
+     ```
+
+  3. 寫第二個模組 `web.nix`。它宣告 `web.enable` 與 `web.port`，並把 `config.web.port` 加進 `base.nix` 宣告的 `firewall.allowedTCPPorts`。參數 `config` 是所有模組合併後的 option 值 ([Module arguments](https://nixos.org/manual/nixpkgs/stable/#module-system-module-arguments))，所以 `web.nix` 讀到的 `web.port` 包含 `base.nix` 的定義。`lib.mkEnableOption` 宣告一個預設為 `false` 的 `bool` option ([mkEnableOption](https://nixos.org/manual/nixos/stable/#sec-option-declarations-util-mkEnableOption))，第 8 步才用到它:
+
+     {/* lab: file=web.nix check=nix-parse */}
+
+     ```nix title="web.nix"
+     { config, lib, ... }:
+     {
+       options.web = {
+         enable = lib.mkEnableOption "the web server";
+         port = lib.mkOption {
+           type = lib.types.port;
+           default = 80;
+           description = "Port that the web server listens on.";
+         };
+       };
+
+       config = {
+         firewall.allowedTCPPorts = [ config.web.port ];
+       };
+     }
+     ```
+
+  4. 寫 `eval.nix`。它以 `builtins.getFlake` 取得本手冊固定 revision 的 Nixpkgs，只使用其中的 `lib`。`lib.evalModules` 合併 `modules` 列出的模組，回傳值的 `config` 是每個 option 的值 ([lib.evalModules](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules)):
+
+     {/* lab: file=eval.nix check=nix-parse */}
+
+     ```nix title="eval.nix"
+     let
+       nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+     in
+     nixpkgs.lib.evalModules {
+       modules = [
+         ./base.nix
+         ./web.nix
+       ];
+     }
+     ```
+
+     求出 `config`:
+
+     ```sh
+     nix eval --file eval.nix config
+     ```
+
+     ```text
+     { firewall = { allowedTCPPorts = [ 8080 22 ]; }; motd = "Welcome to the lab"; web = { enable = false; port = 8080; }; }
+     ```
+
+     `firewall.allowedTCPPorts` 有兩個元素，各來自一個模組。`web.port` 是 `base.nix` 定義的 8080，不是宣告中的預設值 80。預設值的優先順序是 1500，一般定義的優先順序是 100，模組系統只保留數字最小的定義 ([Setting Priorities](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities))。`web.enable` 沒有任何定義，所以是預設值 `false`。
+
+  5. 讓 `web.nix` 也定義 `motd`。新的 `web.nix` 只在 `config` 多了 `motd` 這一行:
+
+     {/* lab: file=web.nix check=nix-parse */}
+
+     ```nix title="web.nix"
+     { config, lib, ... }:
+     {
+       options.web = {
+         enable = lib.mkEnableOption "the web server";
+         port = lib.mkOption {
+           type = lib.types.port;
+           default = 80;
+           description = "Port that the web server listens on.";
+         };
+       };
+
+       config = {
+         firewall.allowedTCPPorts = [ config.web.port ];
+         motd = "Web server on port ${toString config.web.port}";
+       };
+     }
+     ```
+
+     {/* lab: exit=nonzero */}
+
+     ```sh
+     nix eval --file eval.nix config.motd
+     ```
+
+     ```text
+     error: The option `motd' has conflicting definition values:
+     - In `…/nix-adv-lab01/web.nix': "Web server on port 8080"
+     - In `…/nix-adv-lab01/base.nix': "Welcome to the lab"
+     Use `lib.mkForce value` or `lib.mkDefault value` to change the priority on any of these definitions.
+     ```
+
+     Nix 先印出求值的堆疊，每一項以 `…` 開頭，這裡省略。錯誤中的 `…` 是家目錄的路徑，後面的輸出也一樣。
+
+     `motd` 的兩個定義值不同，優先順序都是 100，模組系統選不出一個值，求值失敗。錯誤訊息列出兩個定義所在的檔案，並建議以 `lib.mkForce` 或 `lib.mkDefault` 改變其中一個的優先順序。
+
+  6. 把 `web.nix` 的 `motd` 改成以 `lib.mkDefault` 定義:
+
+     ```sh
+     sed -i 's/motd = "/motd = lib.mkDefault "/' web.nix
+     nix eval --file eval.nix config
+     ```
+
+     ```text
+     { firewall = { allowedTCPPorts = [ 8080 22 ]; }; motd = "Welcome to the lab"; web = { enable = false; port = 8080; }; }
+     ```
+
+     `lib.mkDefault` 等於 `lib.mkOverride 1000` ([Setting Priorities](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities))。`base.nix` 的一般定義是 100，數字較小，所以 `web.nix` 的定義被丟掉，`motd` 是 `base.nix` 的值。
+
+  7. 把 `lib.mkDefault` 換成 `lib.mkForce`:
+
+     ```sh
+     sed -i 's/lib.mkDefault/lib.mkForce/' web.nix
+     nix eval --file eval.nix config
+     ```
+
+     ```text
+     { firewall = { allowedTCPPorts = [ 8080 22 ]; }; motd = "Web server on port 8080"; web = { enable = false; port = 8080; }; }
+     ```
+
+     `lib.mkForce` 等於 `lib.mkOverride 50`，比 `base.nix` 的 100 小，這次 `web.nix` 的值勝出。`web.nix` 不必修改 `base.nix` 就能覆蓋它的定義。
+
+  8. 讓 `web.nix` 的定義只在 `web.enable` 為 `true` 時生效。以 `lib.mkIf` 包住整個 `config`:
+
+     ```sh
+     sed -i 's/^  config = {$/  config = lib.mkIf config.web.enable {/' web.nix
+     nix eval --file eval.nix config
+     ```
+
+     ```text
+     { firewall = { allowedTCPPorts = [ 22 ]; }; motd = "Welcome to the lab"; web = { enable = false; port = 8080; }; }
+     ```
+
+     `web.enable` 是預設值 `false`，`web.nix` 的兩個定義都不存在了: `firewall.allowedTCPPorts` 只剩 22，`motd` 回到 `base.nix` 的值，即使 `web.nix` 的 `motd` 用了 `lib.mkForce`。`lib.mkIf` 把條件推到它包住的每一個定義上 ([Delaying Conditionals](https://nixos.org/manual/nixos/stable/#sec-option-definitions-delaying-conditionals))。模組系統先去掉條件不成立的定義，再比較優先順序 ([mergeDefinitions](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules.nix#L1391-L1415))。
+
+  9. 在 `base.nix` 開啟 `web.nix` 宣告的 `web.enable`。下列 `sed` 在 `web.port = 8080;` 後面加上 `web.enable = true;`:
+
+     ```sh
+     sed -i 's/web.port = 8080;/& web.enable = true;/' base.nix
+     nix eval --file eval.nix config
+     ```
+
+     ```text
+     { firewall = { allowedTCPPorts = [ 8080 22 ]; }; motd = "Web server on port 8080"; web = { enable = true; port = 8080; }; }
+     ```
+
+     條件成立，`web.nix` 的兩個定義回來了，`motd` 再次是 `web.nix` 的值。`web.nix` 的定義是否生效，取決於 `base.nix` 定義的 `web.enable`。
+
+  10. 交換模組的順序。`compare.nix` 以兩種順序各求值一次，`same` 比較兩個 `config` 是否相等:
+
+      {/* lab: file=compare.nix check=nix-parse */}
+
+      ```nix title="compare.nix"
+      let
+        nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+        evaluate = modules: (nixpkgs.lib.evalModules { inherit modules; }).config;
+        forward = evaluate [
+          ./base.nix
+          ./web.nix
+        ];
+        reversed = evaluate [
+          ./web.nix
+          ./base.nix
+        ];
+      in
+      {
+        inherit forward reversed;
+        same = forward == reversed;
+      }
+      ```
+
+      ```sh
+      nix eval --file compare.nix forward
+      nix eval --file compare.nix reversed
+      ```
+
+      ```text
+      { firewall = { allowedTCPPorts = [ 8080 22 ]; }; motd = "Web server on port 8080"; web = { enable = true; port = 8080; }; }
+      { firewall = { allowedTCPPorts = [ 22 8080 ]; }; motd = "Web server on port 8080"; web = { enable = true; port = 8080; }; }
+      ```
+
+      兩種順序得到同樣的 `motd` 與 `web`。`firewall.allowedTCPPorts` 的元素相同，位置卻交換了: 沒有指定順序的列表定義，在這個 Nixpkgs 版本中依模組在 `modules` 中的位置倒過來接起來，後面的模組的元素排在前面。依賴這個順序的設定，在模組列表調整時就會改變。
+
+  11. 以 `lib.mkBefore` 讓 22 排在列表的最前面:
+
+      ```sh
+      sed -i 's/\[ 22 \]/lib.mkBefore [ 22 ]/' base.nix
+      nix eval --file compare.nix forward.firewall.allowedTCPPorts
+      nix eval --file compare.nix same
+      ```
+
+      ```text
+      [ 22 8080 ]
+      true
+      ```
+
+      `lib.mkBefore` 與 `lib.mkAfter` 等於 `lib.mkOrder 500` 與 `lib.mkOrder 1500`，沒有指定時是 1000 ([Ordering Definitions](https://nixos.org/manual/nixos/stable/#sec-option-definitions-ordering))。合併列表之前，模組系統依這個數字由小到大排列定義，所以兩種順序都把 22 排在最前面，`same` 是 `true`。這個數字只決定順序，不決定定義是否保留，這點與優先順序不同。
+</Steps>
+
+## 確認結果
+
+option 的 `definitionsWithLocations` 列出模組系統處理 `mkIf`，篩選優先順序並依 `mkOrder` 的數字排列之後留下的定義，每個定義附上所在的檔案 ([mergeDefinitions](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules.nix#L1391-L1425)，[evalOptionValue](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/modules.nix#L1324-L1327))。`motd` 只留下 `web.nix` 的定義，`firewall.allowedTCPPorts` 留下兩個模組的定義，`base.nix` 的排在前面。`base.nix` 的定義附有 `priority = 500`，這是 `lib.mkBefore` 給的順序，不是優先順序:
+
+```sh
+nix eval --file eval.nix options.motd.definitionsWithLocations
+nix eval --file eval.nix options.firewall.allowedTCPPorts.definitionsWithLocations
+```
+
+```text
+[ { file = "…/nix-adv-lab01/web.nix"; value = "Web server on port 8080"; } ]
+[ { file = "…/nix-adv-lab01/base.nix"; priority = 500; value = [ 22 ]; } { file = "…/nix-adv-lab01/web.nix"; value = [ 8080 ]; } ]
+```
+
+## 清理
+
+這個練習只求值，沒有建置任何 derivation，刪除目錄即可:
+
+```sh
+cd ~ && rm -r ~/nix-adv-lab01
+```
+
+## 延伸挑戰
+
+- 把 `web.nix` 的 `lib.mkIf config.web.enable { ... }` 改成 `if config.web.enable then { ... } else { }`，看求值得到什麼錯誤，再依 [Delaying Conditionals](https://nixos.org/manual/nixos/stable/#sec-option-definitions-delaying-conditionals) 說明 `lib.mkIf` 為什麼沒有這個問題。
+- 在 `base.nix` 加上 `imports = [ ./web.nix ];`，把 `eval.nix` 的 `modules` 改成只有 `./base.nix`，確認 `nix eval --file eval.nix config` 與 `nix eval --file compare.nix forward` 印出相同的值。
+- 寫第三個模組，以 `lib.mkAfter` 把 443 加進 `firewall.allowedTCPPorts`。把它放在 `modules` 的開頭與結尾各求值一次，確認兩次 443 都排在最後。

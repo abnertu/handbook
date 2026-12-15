@@ -1,0 +1,243 @@
+---
+title: 模組系統
+description: NixOS 與 Home Manager 以模組系統把許多模組求值成一份設定。本頁說明 option 的宣告與定義，依型別的合併，mkDefault 與 mkForce 的優先順序，mkIf，import 順序為什麼不決定結果，以及 generation 與回復。
+sidebar:
+  order: 1
+---
+
+兩個 NixOS 模組都設定 `environment.systemPackages` 時，兩份套件列表被接成一份。兩個模組把 `services.httpd.adminAddr` 設成不同的值時，`nixos-rebuild` 以錯誤停止 ([Modularity](https://nixos.org/manual/nixos/stable/#sec-modularity))。決定結果的是模組系統 (module system): 它收集每個模組對同一個 option 的定義，依優先順序過濾，再依 option 的型別合併。NixOS 與 Home Manager 都以它把許多模組組成一份設定 ([lib.evalModules](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules))，再建置成一個 generation。代價是一個 option 的值可能來自任何一個模組，只讀一個檔案看不出最後的值。只有一個地方設定所有的值時，例如一個套件或一個 devShell，函式的參數就夠了，合併與優先順序都用不到。
+
+## 模組的結構
+
+模組是一個 attribute set，或傳回 attribute set 的函式。`imports` 列出一起求值的其他模組，`options` 是 option 的宣告，`config` 是 option 的定義 ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))。函式形式的模組從參數取得 `lib` (Nixpkgs 的函式庫) 與 `config` (所有 option 合併後的值) ([Module arguments](https://nixos.org/manual/nixpkgs/stable/#module-system-module-arguments))。
+
+下面四個檔案描述一台虛構的主機。`options.nix` 只有宣告:
+
+{/* lab: parse=expr */}
+
+```nix
+# options.nix
+{ lib, ... }:
+{
+  options = {
+    web.enable = lib.mkEnableOption "the web server";
+    web.port = lib.mkOption {
+      type = lib.types.port;
+      default = 8080;
+    };
+    motd = lib.mkOption {
+      type = lib.types.str;
+      description = "Message of the day.";
+    };
+    packages = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
+  };
+}
+```
+
+宣告寫出 option 的名稱，型別，預設值與說明。`motd` 沒有 `default`，所以必須有模組定義它，否則出現錯誤。定義一個沒有被任何模組宣告的 option 也是錯誤 ([Option Declarations](https://nixos.org/manual/nixos/stable/#sec-option-declarations))。`lib.mkEnableOption` 建立一個預設為 `false` 的布林 option ([mkEnableOption](https://nixos.org/manual/nixos/stable/#sec-option-declarations-util))。
+
+Nacre 的 [`lib/configuration-options.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-options.nix#L124-L127) 中有一個同樣形式的宣告 (節錄):
+
+{/* lab: parse=attrs free=mkOption,named */}
+
+```nix
+name = mkOption {
+  type = named;
+  description = "Host identity and deployment output prefix.";
+};
+```
+
+它沒有 `default`，每一份設定都必須定義它。`named` 是同一個檔案第 15 行定義的 `types.strMatching "[a-z][a-z0-9_-]*"`，值必須符合這個 regular expression ([lib.types.strMatching](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.strMatching))。型別不符的值在求值時就以錯誤停止，還沒有建置任何東西，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/)。
+
+`web.nix` 沒有宣告，它讀取 `web.enable` 與 `web.port`，定義 `packages` 與 `motd`。一個模組可以定義其他模組宣告的 option ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules)):
+
+{/* lab: parse=expr */}
+
+```nix
+# web.nix
+{ config, lib, ... }:
+{
+  config = lib.mkIf config.web.enable {
+    packages = [ "nginx" ];
+    motd = lib.mkDefault "web server on port ${toString config.web.port}";
+  };
+}
+```
+
+`tools.nix` 與 `host.nix` 只有定義。只定義而不宣告的模組可以省略 `config =`，直接寫定義 (同上):
+
+{/* lab: parse=expr */}
+
+```nix
+# tools.nix
+{ packages = [ "curl" ]; }
+```
+
+{/* lab: parse=expr */}
+
+```nix
+# host.nix
+{
+  imports = [
+    ./options.nix
+    ./web.nix
+    ./tools.nix
+  ];
+  web.enable = true;
+  web.port = 80;
+  packages = [ "git" ];
+}
+```
+
+`lib.evalModules` 接受一個模組的列表，把它們合併成最後的設定。傳回值的 `config` 是所有 option 的值，`options` 是所有的宣告 ([lib.evalModules](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules))。下面的 `eval.nix` 以本手冊固定的 Nixpkgs 求值 `host.nix`:
+
+{/* lab: parse=expr */}
+
+```nix
+# eval.nix
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+in
+nixpkgs.lib.evalModules { modules = [ ./host.nix ]; }
+```
+
+```sh
+nix eval --json --file eval.nix config
+```
+
+```text
+{"motd":"web server on port 80","packages":["curl","nginx","git"],"web":{"enable":true,"port":80}}
+```
+
+`web.nix` 讀到的 `config.web.port` 是 `host.nix` 定義的 `80`。`config` 參數是合併後的完整設定，每個模組讀到的都是同一份最後的值。Nix 是惰性的，所以只要沒有一個值依賴它自己，模組就能讀取自己也參與產生的結果 ([Modularity](https://nixos.org/manual/nixos/stable/#sec-modularity))。
+
+寫一組 option 與模組的完整步驟見 [操作指南](/handbook/zh-tw/nix/advanced/guides/write-a-module/)，[練習 1](/handbook/zh-tw/nix/advanced/labs/01-module-from-scratch/) 從零寫兩個互相設定的模組。
+
+## 合併
+
+多個模組定義同一個 option 時，option 的型別決定怎麼合併 ([lib.types](https://nixos.org/manual/nixpkgs/stable/#sec-functions-library-types))。上面的 `packages` 是 `listOf str`，三個模組的列表被接成一個。`motd` 是 `str`，只有 `web.nix` 定義它，不需要合併。
+
+| 型別 | 多個定義時 |
+| --- | --- |
+| [`types.listOf`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.listOf) | 接成一個列表 |
+| [`types.attrsOf`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.attrsOf) | 合併成一個 attribute set |
+| [`types.lines`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.lines) | 以換行接成一個字串 |
+| [`types.bool`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.bool)，[`types.str`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.str) | 依優先順序過濾後，所有定義必須是同一個值，否則錯誤 ([lib/types.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/lib/types.nix#L738-L744)) |
+
+## 優先順序
+
+每個定義有一個優先順序，數字越小越優先。合併之前，數字不是最小的定義全部被丟棄 ([Setting Priorities](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities)):
+
+| 寫法 | 優先順序 |
+| --- | --- |
+| `lib.mkForce` | 50 |
+| 一般的定義 | 100 |
+| `lib.mkDefault` | 1000 |
+| 宣告中的 `default` | 1500 |
+| `lib.mkOverride n` | `n` |
+
+`lib.mkDefault` 的優先順序 1000 小於宣告中 `default` 的 1500，大於一般的定義 (100)，所以 `web.nix` 以 `lib.mkDefault` 定義的 `motd` 讓給任何一般的定義。`host.nix` 加上一行一般的定義:
+
+{/* lab: parse=attrs */}
+
+```nix
+motd = "maintenance at 22:00";
+```
+
+`motd` 就變成 `maintenance at 22:00`，因為 100 比 1000 小，`web.nix` 的定義被丟棄。再在 `tools.nix` 定義 `motd = "hello";`，兩個定義的優先順序都是 100，值不同，`str` 不能合併，`nix eval --raw --file eval.nix config.motd` 失敗:
+
+```text
+…
+
+       error: The option `motd' has conflicting definition values:
+       - In `…/modsys/tools.nix': "hello"
+       - In `…/modsys/host.nix': "maintenance at 22:00"
+       Use `lib.mkForce value` or `lib.mkDefault value` to change the priority on any of these definitions.
+```
+
+第一行的 `…` 代表錯誤前面省略的幾行，路徑開頭的 `…` 是執行例子的帳號的家目錄 `/home/lab`，四個檔案放在其中的 `modsys` 目錄。錯誤列出兩個定義所在的檔案，並建議以 `lib.mkForce` 或 `lib.mkDefault` 改變其中一個的優先順序。把 `tools.nix` 的定義改成 `lib.mkForce "hello"` 後，它的優先順序是 50，`motd` 是 `hello`。
+
+## 條件: mkIf 與 mkMerge
+
+`web.nix` 只在 `web.enable` 是 `true` 時定義 `packages` 與 `motd`。這個條件不能寫成 Nix 的 `if`:
+
+{/* lab: parse=expr */}
+
+```nix
+# web.nix，錯誤的寫法
+{ config, lib, ... }:
+{
+  config =
+    if config.web.enable then
+      {
+        packages = [ "nginx" ];
+        motd = lib.mkDefault "web server on port ${toString config.web.port}";
+      }
+    else
+      { };
+}
+```
+
+`nix eval --json --file eval.nix config` 失敗:
+
+```text
+…
+
+       … while evaluating the module argument `config' in "…/modsys/web.nix":
+
+       … if you get an infinite recursion here, you probably reference `config` in `imports`. If you are trying to achieve a conditional import behavior dependent on `config`, consider importing unconditionally, and using `mkEnableOption` and `mkIf` to control its effect.
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: infinite recursion encountered
+```
+
+第一行的 `…` 代表錯誤前面省略的幾行，路徑開頭的 `…` 是家目錄 `/home/lab`。以 `… while` 開頭的一行指出 `web.nix` 的 `config` 參數，以 `… if you` 開頭的一行是模組系統的提示，這兩行開頭的 `…` 是 Nix 印出的原文。提示假設的原因是在 `imports` 中讀取 `config`，本例的原因不同，但提示建議的 `mkIf` 正是解法。
+
+`config.web.enable` 的值取決於每個模組的定義，其中也包括這個 `if` 正在產生的定義，所以求值時無限遞迴。`lib.mkIf` 把條件推進每一個定義中，效果等於每個定義各自寫一個 `if` ([Delaying Conditionals](https://nixos.org/manual/nixos/stable/#sec-option-definitions-delaying-conditionals))。模組定義了哪些 option 不再取決於條件，條件只決定值有沒有被採用。
+
+一個模組同時有無條件與有條件的定義時，以 `lib.mkMerge` 把幾組定義合在一起，效果與分成幾個模組相同 ([Merging Configurations](https://nixos.org/manual/nixos/stable/#sec-option-definitions-merging))。
+
+## import 順序不決定結果
+
+把 `host.nix` 的 `imports` 反過來寫 (`host.nix` 定義了 `motd`):
+
+| `imports` | `motd` | `packages` |
+| --- | --- | --- |
+| `./options.nix`，`./web.nix`，`./tools.nix` | `maintenance at 22:00` | `curl`，`nginx`，`git` |
+| `./tools.nix`，`./web.nix`，`./options.nix` | `maintenance at 22:00` | `nginx`，`curl`，`git` |
+
+哪一個定義被採用由優先順序決定，與 `imports` 的順序無關。兩個同樣優先而值不同的 `str` 定義，不論順序都是衝突。順序影響的是列表這類把定義接起來的型別: NixOS 手冊的例子中，`configuration.nix` 的列表元素排在其他模組的元素之後 ([Modularity](https://nixos.org/manual/nixos/stable/#sec-modularity))。元素的先後有意義時，以 `lib.mkBefore` 或 `lib.mkAfter` 明確指定。它們等於 `lib.mkOrder 500` 與 `lib.mkOrder 1500`，沒有指定的定義是 1000。順序與優先順序不同，不影響定義是否被採用 ([Ordering Definitions](https://nixos.org/manual/nixos/stable/#sec-option-definitions-ordering))。
+
+模組也無法以位置表達優先。NixOS 預設的模組由 `modules/module-list.nix` 列出，不必寫進 `imports` ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))，使用者的 `configuration.nix` 決定不了自己排在它們的前面或後面。每個模組讀到的 `config` 又是最後的值，沒有 "到目前為止" 的中間狀態。所以要蓋過另一個模組的值，是把優先順序寫在定義的值裡，例如 `lib.mkForce`，而不是調整 `imports` 的順序。
+
+自己組出模組列表的專案也要固定列表的順序。Nacre 的模組登記在一個 attribute set 中，[`modules/default.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/default.nix#L7) 的開頭註明這些模組依項目名稱的順序合併，列表的合併跟著這個順序。
+
+## 以模組描述系統與使用者環境
+
+NixOS 的 `/etc/nixos/configuration.nix` 本身是一個模組，它與 Nixpkgs `nixos/modules` 目錄中的模組一起求值成整個系統的設定 ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))。`nixos-rebuild switch` 建置這份設定，把它設為開機的預設，再讓執行中的系統切換過去，例如重新啟動服務 ([Changing the Configuration](https://nixos.org/manual/nixos/stable/#sec-changing-config))。每一份系統設定是 profile `/nix/var/nix/profiles/system` 的一個 generation，`/nix/var/nix/profiles/system-N-link` 指向第 N 個 generation 在 store 中的目錄 ([Cleaning the Nix Store](https://nixos.org/manual/nixos/stable/#sec-nix-gc)，[Rolling Back Configuration Changes](https://nixos.org/manual/nixos/stable/#sec-rollback))。
+
+Home Manager 對一個帳號做同樣的事。`~/.config/home-manager/home.nix` 是模組，建置產生 store 中的一個目錄，含有家目錄的檔案與使用者 profile 的程式。建置時檢查設定，定義不存在的 option 或型別錯誤的值都讓建置失敗。建置成功後，activation 把這些檔案與程式放進使用者的環境。`home-manager switch` 依序執行建置與 activation ([Using Home Manager](https://nix-community.github.io/home-manager/usage.html))。兩者都先建置再切換，所以前面的衝突這類錯誤讓指令在切換之前就停止，執行中的系統或家目錄沒有改變。
+
+回復是切換到另一個已經在 store 中的 generation，不重新求值。`nixos-rebuild switch --rollback` 等於執行 `/nix/var/nix/profiles/system-N-link/bin/switch-to-configuration switch`，N 是要回到的 generation 的編號。GRUB 的開機選單也列出每一個還沒被垃圾回收的 generation ([Rolling Back Configuration Changes](https://nixos.org/manual/nixos/stable/#sec-rollback))。`home-manager switch --rollback` 把上一個設定變回目前的設定，`home-manager generations` 列出每一個 generation ([Rollbacks](https://nix-community.github.io/home-manager/usage/rollbacks.html))。這與 `nix profile rollback` 的機制相同，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+## 取捨
+
+要知道一個 option 最後的值，NixOS 提供 `nixos-option` 印出合併後的值 ([Modularity](https://nixos.org/manual/nixos/stable/#sec-modularity))。`lib.evalModules` 傳回的 `options` 中，每個 option 的 `files` 列出被採用的定義所在的檔案。`host.nix` 定義 `motd` 之後:
+
+```sh
+nix eval --json --file eval.nix options.motd.files
+```
+
+```text
+["…/modsys/host.nix"]
+```
+
+`…` 是家目錄 `/home/lab`。`web.nix` 的 `lib.mkDefault` 被丟棄，所以不在其中。
+
+`lib.mkForce` 丟棄同一個 option 所有數字較大的定義，不只是想蓋過的那一個。用在列表上時，其他模組加入的元素也一起消失: `tools.nix` 寫成 `packages = lib.mkForce [ "curl" ];` 後，`packages` 只剩 `curl`，`web.nix` 的 `nginx` 與 `host.nix` 的 `git` 都被丟棄。只想改變元素的先後時，用不丟棄任何定義的 `lib.mkBefore` 與 `lib.mkAfter`。
+
+generation 只包含 store 中的程式與設定。store 以外的資料不屬於任何 generation，例如 PostgreSQL 預設放在 `/var/lib/postgresql/$psqlSchema` 的資料庫 ([Configuring](https://nixos.org/manual/nixos/stable/#module-services-postgres-configuring))，回復不會把它們還原成舊 generation 當時的內容。舊的 generation 被刪除後也不能再回復: `nix-collect-garbage -d` 刪除舊的 GC root，同時移除回復到它們的能力 ([Cleaning the Nix Store](https://nixos.org/manual/nixos/stable/#sec-nix-gc))。

@@ -1,0 +1,134 @@
+---
+title: lib 函式與 option 型別速查
+description: 模組系統的函式，attribute set，列表與字串的常用函式，以及 option 型別如何合併多個定義。每個例子都列出以 Nixpkgs 26.11 的 lib 求出的值。
+sidebar:
+  label: lib 函式與型別
+  order: 1
+---
+
+`lib` 是 Nixpkgs 的函式庫 ([Nixpkgs Library Functions](https://nixos.org/manual/nixpkgs/stable/#sec-functions-library))。Nixpkgs 的 flake 以輸出 `lib` 提供它，模組由參數 `lib` 取得它 ([Module arguments](https://nixos.org/manual/nixpkgs/stable/#module-system-module-argument-lib))。宣告，定義與合併的模型見 [模組系統](/handbook/zh-tw/nix/advanced/concepts/module-system/)，Nix 語言與 `builtins` 見 [Nix 語言速查](/handbook/zh-tw/nix/basics/reference/language-cheatsheet/)。
+
+## 例子的求值方式
+
+每個 "結果" 都是 Nix 2.36.1 以 `nix eval --expr` 求出的值: 運算式是下面的 `let`，`in` 之後換成該列的例子。`evalOption` 以 [`lib.evalModules`](https://nixos.org/manual/nixpkgs/stable/#module-system-lib-evalModules) 求出一組模組: 第一個模組以 `decl` 宣告 option `x`，`defs` 的每個元素各是一個定義 `x` 的模組。它傳回 `x` 合併後的值。`merge` 是只指定型別的 `evalOption`。
+
+{/* lab: parse=expr */}
+
+```nix
+let
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+  inherit (nixpkgs) lib;
+  inherit (lib) types;
+  pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  evalOption =
+    decl: defs:
+    (lib.evalModules {
+      modules = [ { options.x = decl; } ] ++ map (value: { x = value; }) defs;
+    }).config.x;
+  merge = type: evalOption (lib.mkOption { inherit type; });
+in
+merge (types.listOf types.str) [
+  [ "a" ]
+  [ "b" ]
+]
+```
+
+把它存成 `examples.nix`，`nix eval --file examples.nix` 求出的值與 `--expr` 相同。
+
+## 宣告與定義
+
+| 函式 | 例子 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| [`lib.mkOption`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.options.mkOption) | `evalOption (lib.mkOption { type = types.int; default = 1; }) [ ]` | `1` | 宣告一個 option。`type` 檢查並合併定義，沒有定義時取 `default` |
+| [`lib.mkEnableOption`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.options.mkEnableOption) | `evalOption (lib.mkEnableOption "foo") [ ]` | `false` | 宣告型別 `types.bool`，預設 `false` 的 option，說明文字是 `Whether to enable foo.` |
+| [`lib.mkIf`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-delaying-conditionals) | `merge (types.listOf types.str) [ [ "a" ] (lib.mkIf false [ "b" ]) ]` | `[ "a" ]` | 條件為 `false` 時這個定義不存在。以 `if` 包住整個 `config` 而條件引用 `config` 時會無限遞迴，`mkIf` 把條件推進每個定義，不會無限遞迴 |
+| [`lib.mkMerge`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-merging) | `merge (types.listOf types.str) [ (lib.mkMerge [ [ "a" ] (lib.mkIf true [ "b" ]) ]) ]` | `[ "a" "b" ]` | 列表的每一項當成另一個模組的定義，可以混合 `mkIf` 的定義 |
+| [`lib.mkDefault`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities) | `merge types.str [ (lib.mkDefault "a") "b" ]` | `"b"` | 優先順序 1000，一般的定義優先於它 |
+| [`lib.mkForce`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities) | `merge types.str [ (lib.mkForce "a") "b" ]` | `"a"` | 優先順序 50，優先於一般的定義 |
+| [`lib.mkOverride`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities) | `merge types.str [ (lib.mkOverride 10 "a") (lib.mkForce "b") ]` | `"a"` | 指定優先順序的數字 |
+| [`lib.mkBefore`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-ordering) | `merge (types.listOf types.str) [ (lib.mkBefore [ "a" ]) [ "b" ] ]` | `[ "a" "b" ]` | 順序 500，排在沒有指定順序的定義前面 |
+| [`lib.mkAfter`](https://nixos.org/manual/nixos/stable/#sec-option-definitions-ordering) | `merge (types.listOf types.str) [ [ "a" ] (lib.mkAfter [ "b" ]) ]` | `[ "a" "b" ]` | 順序 1500，排在沒有指定順序的定義後面 |
+
+## 優先順序與順序
+
+一個 option 有多個定義時，模組系統只保留優先順序數字最小的定義，其餘丟棄 ([Setting Priorities](https://nixos.org/manual/nixos/stable/#sec-option-definitions-setting-priorities))。
+
+| 寫法 | 優先順序 |
+| --- | --- |
+| `lib.mkOption` 的 `default` | 1500 |
+| `lib.mkDefault` | 1000 |
+| 一般的定義 | 100 |
+| `lib.mkForce` | 50 |
+| `lib.mkOverride n` | `n` |
+
+所以 `lib.mkDefault` 的定義優先於 `default`: `evalOption (lib.mkOption { type = types.int; default = 1; }) [ (lib.mkDefault 2) ]` 的結果是 `2`。
+
+順序決定保留下來的定義以什麼先後合併，不影響定義是否保留。沒有指定順序的定義是 1000，`lib.mkBefore` 是 500，`lib.mkAfter` 是 1500 ([Ordering Definitions](https://nixos.org/manual/nixos/stable/#sec-option-definitions-ordering))。
+
+順序相同的定義之間，先後不一定是模組排列的先後。下方型別表中 `types.listOf`，`types.lines` 與 `types.attrsOf` 的例子以 `defs` 的相反順序合併，`types.submodule` 例子中的 `hosts` 則依原來的順序。元素的先後有意義時，以 `lib.mkBefore` 或 `lib.mkAfter` 標示，不要依賴模組的排列。
+
+## option 型別
+
+`lib.mkOption` 的 `type` 檢查每個定義的值，也決定多個定義怎麼合併成一個值。其他型別見 Nixpkgs 手冊的 [lib.types](https://nixos.org/manual/nixpkgs/stable/#sec-functions-library-types)。
+
+`bool`，`str`，`int`，`port`，`path` 與 `enum` 的多個定義必須是同一個值，否則求值失敗。優先順序在合併之前套用，所以 `lib.mkDefault` 的定義遇到一般的定義時已被丟棄，不會衝突。
+
+| 型別 | 例子 | 結果 | 多個定義 |
+| --- | --- | --- | --- |
+| [`types.bool`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.bool) | `merge types.bool [ true false ]` | 求值失敗: ``The option `x' has conflicting definition values`` | 值必須相同。任一個 `true` 就成立時用 [`types.boolByOr`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.boolByOr) |
+| [`types.str`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.str) | `merge types.str [ "a" "b" ]` | 求值失敗: ``The option `x' has conflicting definition values`` | 值必須相同 |
+| [`types.int`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.int) | `merge types.int [ (lib.mkDefault 1) 2 ]` | `2` | 值必須相同 |
+| [`types.port`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.port) | `merge types.port [ 70000 ]` | 求值失敗，值不是 `16 bit unsigned integer; between 0 and 65535 (both inclusive)` | 值必須相同。值是 0 到 65535 的整數 (`types.ints.u16`) |
+| [`types.path`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.path) | `merge types.path [ "etc/hosts" ]` | 求值失敗，值不是 `absolute path` | 值必須相同。值是以 `/` 開頭的路徑 |
+| [`types.package`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.package) | `merge types.package [ pkgs.hello pkgs.hello ]` | 求值失敗: ``The option `x' is defined multiple times while it's expected to be unique`` | 只能有一個定義，兩個相同的定義也失敗 |
+| [`types.enum`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.enum) | `merge (types.enum [ "a" "b" ]) [ "c" ]` | 求值失敗，值不是 `one of "a", "b"` | 值必須相同。值是列表中的一個元素 |
+| [`types.lines`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.lines) | `merge types.lines [ "a" "b" ]` | `"b\na"` | 以換行 `"\n"` 串接 |
+| [`types.listOf`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.listOf) | `merge (types.listOf types.str) [ [ "a" ] [ "b" ] ]` | `[ "b" "a" ]` | 串接所有定義的列表，每個元素依元素的型別檢查 |
+| [`types.attrsOf`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.attrsOf) | `merge (types.attrsOf (types.listOf types.str)) [ { a = [ "x" ]; } { a = [ "y" ]; b = [ ]; } ]` | `{ a = [ "y" "x" ]; b = [ ]; }` | 合併成一個 attribute set，同名屬性的定義依值的型別合併 |
+| [`types.nullOr`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.nullOr) | `merge (types.nullOr types.str) [ null "a" ]` | 求值失敗: ``The option `x` is defined both null and not null`` | 全部是 `null` 時是 `null`，都不是 `null` 時依內層的型別合併，兩者混合時求值失敗 |
+| [`types.submodule`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.submodule) | 見下方的例子 | 見下方的例子 | 每個定義是一個模組，子 option 各自依型別合併 |
+
+`types.submodule` 宣告一組子 option。與 `types.attrsOf` 或 `types.listOf` 合用時，每個屬性或元素各是一個子模組 ([submodule](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.submodule))。下面的兩個定義各是一個模組，`hosts` 依 `types.listOf` 串接，`port` 沒有定義而取 `default`:
+
+{/* lab: parse=expr free=lib,merge,types */}
+
+```nix
+merge
+  (types.submodule {
+    options.hosts = lib.mkOption { type = types.listOf types.str; };
+    options.port = lib.mkOption {
+      type = types.port;
+      default = 80;
+    };
+  })
+  [
+    { hosts = [ "a" ]; }
+    { hosts = [ "b" ]; }
+  ]
+```
+
+結果是 `{ hosts = [ "a" "b" ]; port = 80; }`。
+
+## attribute set
+
+| 函式 | 例子 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| [`lib.genAttrs`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.genAttrs) | `lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: "hello-${system}")` | `{ aarch64-linux = "hello-aarch64-linux"; x86_64-linux = "hello-x86_64-linux"; }` | 列表的每個名稱成為一個屬性，值由函式算出 |
+| [`lib.mapAttrs'`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.mapAttrs-prime) | `lib.mapAttrs' (name: value: lib.nameValuePair "${name}-x" (value * 10)) { a = 1; b = 2; }` | `{ a-x = 10; b-x = 20; }` | 同時改名稱與值，函式傳回 `nameValuePair` |
+| [`lib.nameValuePair`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.nameValuePair) | `lib.nameValuePair "a" 1` | `{ name = "a"; value = 1; }` | `builtins.listToAttrs` 接受的形式 |
+| [`lib.filterAttrs`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.filterAttrs) | `lib.filterAttrs (name: value: value != null) { a = 1; b = null; }` | `{ a = 1; }` | 保留函式傳回 `true` 的屬性 |
+| [`lib.optionalAttrs`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.optionalAttrs) | `{ a = 1; } // lib.optionalAttrs false { b = 2; }` | `{ a = 1; }` | 條件為 `true` 時傳回整個 set，否則傳回 `{ }` |
+| [`lib.attrByPath`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.attrByPath) | `lib.attrByPath [ "a" "c" ] 0 { a.b = 1; }` | `0` | 路徑不存在時傳回預設值。路徑的長度固定時，`x.a.c or 0` 就夠了 |
+| [`lib.recursiveUpdate`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.recursiveUpdate) | `lib.recursiveUpdate { a.b = 1; a.c = 2; } { a.b = 3; }` | `{ a = { b = 3; c = 2; }; }` | 逐層合併，遇到不是 attribute set 的值時右邊取代左邊。同一例子用 `//` 的結果是 `{ a = { b = 3; }; }` |
+
+## 列表與字串
+
+| 函式 | 例子 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| [`lib.optional`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.lists.optional) | `[ "a" ] ++ lib.optional false "b"` | `[ "a" ]` | 條件為 `true` 時傳回只有這個元素的列表，否則傳回 `[ ]` |
+| [`lib.optionals`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.lists.optionals) | `[ "a" ] ++ lib.optionals true [ "b" "c" ]` | `[ "a" "b" "c" ]` | 條件為 `true` 時傳回整個列表，否則傳回 `[ ]` |
+| [`lib.optionalString`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.strings.optionalString) | `"run" + lib.optionalString true " --verbose"` | `"run --verbose"` | 條件為 `true` 時傳回字串，否則傳回 `""` |
+| [`lib.concatMapStringsSep`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.strings.concatMapStringsSep) | `lib.concatMapStringsSep "\n" (name: "export ${name}=1") [ "A" "B" ]` | `"export A=1\nexport B=1"` | 對每個元素套用函式，再以分隔字串串接 |
+| [`lib.makeBinPath`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.strings.makeBinPath) | `lib.makeBinPath [ pkgs.hello pkgs.jq ]` | `"/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3/bin:/nix/store/c6jla31hdxqnyqsjqjaapic672frynyz-jq-1.8.2-bin/bin"` | 產生 `PATH` 形式的字串。`jq` 有 `bin` 輸出，所以取 `bin` 輸出的目錄 |
+| [`lib.getExe`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.meta.getExe) | `lib.getExe pkgs.hello` | `"/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3/bin/hello"` | 套件 `meta.mainProgram` 指定的執行檔路徑 |
+| [`lib.escapeShellArg`](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.strings.escapeShellArg) | `lib.escapeShellArg "a b"` | `"'a b'"` | 字串有特殊字元時加上引號，shell 把它當成一個參數。`lib.escapeShellArg "abc"` 的結果是 `"abc"` |
