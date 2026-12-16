@@ -186,6 +186,29 @@ test('XML blocks with a duplicate attribute or a mismatched close tag are report
 	);
 });
 
+test('free= names belong to a parse= excerpt, not to a nix file block', async () => {
+	const text = page([
+		'{/* lab: file=flake.nix check=nix-parse free=pkgs */}',
+		'',
+		'```nix title="flake.nix"',
+		'{ outputs = _: { inherit pkgs; }; }',
+		'```',
+		'',
+		'{/* lab: free=pkgs */}',
+		'',
+		'```nix',
+		'pkgs.hello',
+		'```',
+	]);
+	const found = await problems(text);
+
+	assert.deepEqual(
+		found.map((line) => line.split(': ').slice(0, 2).join(': ')),
+		['4: nix', '10: nix'],
+	);
+	assert.match(found[0] ?? '', /free= needs parse=/);
+});
+
 test('the Nix parser checks a nix block inside its wrapper, with the names that it declares', async () => {
 	const text = page([
 		'{/* lab: parse=attrs free=pkgs */}',

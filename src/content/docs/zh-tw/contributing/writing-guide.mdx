@@ -189,7 +189,7 @@ lab:
 | `show=<路徑>` | 區塊是既有檔案的節錄。lab 工具確認區塊是該檔案的連續片段 |
 | `check=<檢查器>` | 寫入後執行檢查器: `actionlint`，`gitlab-ci-lint`，`compose-config` 或 `nix-parse` |
 | `parse=expr`，`parse=attrs`，`parse=let` | 不是完整檔案的 `nix` 區塊的包裝: `expr` 是一個運算式，`attrs` 是一組屬性，`let` 是 `let` 的繫結。`npm run format`，`npm run lint` 與 lab 工具都在包裝內處理這個區塊 |
-| `free=<名稱>,<名稱>` | 有 `parse=` 的 `nix` 片段從周圍的程式碼取得的變數，例如 `free=pkgs,lib`。Nix 的 parser 把其他沒有宣告的變數當成錯誤，`with` 引入的名稱除外 |
+| `free=<名稱>,<名稱>` | 有 `parse=` 的 `nix` 片段從周圍的程式碼取得的變數，例如 `free=pkgs,lib`。Nix 的 parser 把其他沒有宣告的變數當成錯誤，`with` 引入的名稱除外。完整的檔案宣告它用到的每個名稱，所以沒有 `parse=` 的區塊帶 `free=` 時，`npm run lint` 報錯 |
 | `stdin=@secret:<名稱>` | 互動輸入的內容，例如 `read -rs` 讀取的 token，來自 VM 內的值檔案，不經過主機 |
 | `replace="<頁面的值> <VM 中的值> ..."` | 區塊中的讀者自訂值，例如 GitLab 的網址。值成對列出，每個值都不含空格。lab 工具執行前在區塊與它的預期輸出中把每對的前者換成後者。只用於指令與 `file=` 區塊，`show=` 區塊不能含讀者自訂值 |
 | `distro=debian`，`distro=arch` | 只在這個發行版的 VM 執行。在其他發行版的 VM 中略過，原因記為 `other-distro` |

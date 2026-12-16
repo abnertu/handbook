@@ -1,12 +1,12 @@
 // Nix code blocks. A block is a whole Nix file or expression, unless the lab directive before it
 // names a wrapper: `parse=attrs` for attributes of a set, `parse=let` for bindings of a `let`.
-// `free=a,b` names the variables that the excerpt takes from the code around it.
+// `free=a,b` names the variables that the excerpt takes from the code around it. It needs `parse=`.
 // Rules: /handbook/zh-tw/contributing/writing-guide/ (src/content/docs/zh-tw/contributing/writing-guide.mdx).
 import { spawnSync } from 'node:child_process';
 
 /** @typedef {import('mdast').Code} Code */
 /** @typedef {{ type: string, value?: unknown }} Sibling */
-/** @typedef {{ mode: string, free: string[] }} NixWrapper */
+/** @typedef {{ mode: string, free: string[], parse?: boolean }} NixWrapper */
 
 /**
  * The lines before and after the block's text for each wrapper.
@@ -35,10 +35,10 @@ export function nixWrapper(previous) {
 
 	if (body === undefined) return { free: [], mode: 'expr' };
 
-	const mode = /(?:^|\s)parse=(\S+)/.exec(body)?.[1] ?? 'expr';
+	const parse = /(?:^|\s)parse=(\S+)/.exec(body)?.[1];
 	const free = /(?:^|\s)free=(\S+)/.exec(body)?.[1]?.split(',') ?? [];
 
-	return { free, mode };
+	return { free, mode: parse ?? 'expr', parse: parse !== undefined };
 }
 
 /**
@@ -51,6 +51,10 @@ function wrap(text, wrapper, withFree) {
 	const parts = WRAPPERS[wrapper.mode];
 
 	if (!parts) throw new Error(`unknown parse mode ${wrapper.mode}: use expr, attrs or let`);
+
+	// A whole file declares each name it uses. Only an excerpt takes names from the code around it.
+	if (wrapper.free.length && !wrapper.parse)
+		throw new Error('free= needs parse=: only an excerpt takes names from the code around it');
 
 	const bad = wrapper.free.find((name) => !NAME.test(name));
 
