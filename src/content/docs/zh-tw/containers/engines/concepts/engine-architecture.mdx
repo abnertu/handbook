@@ -1,6 +1,6 @@
 ---
 title: 引擎架構
-description: Docker 以 dockerd 與 containerd 兩個 daemon 管理容器，每個容器由一個 shim 看管。Podman 沒有 daemon，每個容器由一個 conmon 看管。容器的父行程決定引擎停止或重啟時容器的去留。
+description: "容器的父行程決定引擎停止或重啟時容器的去留: Docker 以 dockerd 與 containerd 兩個 daemon 管理容器並讓每個容器由一個 shim 看管，沒有 daemon 的 Podman 則讓每個容器由一個 conmon 看管。"
 sidebar:
   order: 3
 ---

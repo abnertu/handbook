@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-`npm run lint:prose` 自動檢查大部分的標點，空格與禁用語規則。數字與單位之間的空格 (`%` 以外) 與九項文筆準則由人工判定。
+`npm run lint:prose` 自動檢查大部分的標點，空格與禁用語規則，以及 `description` 只有一句。數字與單位之間的空格 (`%` 以外) 與九項文筆準則由人工判定。
 
 ## 語言與用詞
 
@@ -212,7 +212,7 @@ lab:
 
 ## Frontmatter
 
-每一頁都必須有 `title` 與 `description`。`description` 用一句話說明頁面內容，搜尋引擎與社群網站的連結預覽會使用它。欄位的定義見 [Starlight 的 frontmatter 參考](https://starlight.astro.build/reference/frontmatter/)。
+每一頁都必須有 `title` 與 `description`。`description` 用一句話說明頁面內容，搜尋引擎與社群網站的連結預覽會使用它。`description` 在結尾之前出現 `。`，`?` 或 `!` 時，`npm run lint:prose` 報錯。欄位的定義見 [Starlight 的 frontmatter 參考](https://starlight.astro.build/reference/frontmatter/)。
 
 ```yaml title="frontmatter 範例"
 ---

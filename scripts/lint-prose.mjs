@@ -192,6 +192,17 @@ function lintAttributes(line, report) {
 }
 
 /**
+ * Whether a page description is one sentence: no sentence end before its last character.
+ * Code spans are skipped.
+ * @param {string} value
+ */
+function isOneSentence(value) {
+	const text = value.replace(/(`+)(.+?)\1/g, 'x').trim();
+
+	return !/[。?!]/.test(text.slice(0, -1));
+}
+
+/**
  * Lint a Markdown or MDX document.
  * @param {string} text
  * @returns {{line: number, message: string}[]}
@@ -211,6 +222,8 @@ export function lintMarkdown(text) {
 			if (!m) continue;
 			for (const e of lintProse(stripQuotes(m[2] ?? '')))
 				out.push({ line: i + 1, message: `frontmatter ${m[1] ?? ''}: ${e}` });
+			if ((lines[i] ?? '').startsWith('description:') && !isOneSentence(stripQuotes(m[2] ?? '')))
+				out.push({ line: i + 1, message: 'frontmatter description: more than one sentence' });
 		}
 
 		i++;

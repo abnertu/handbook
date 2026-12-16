@@ -137,6 +137,17 @@ test('frontmatter values are linted', () => {
 	passes('---\nslug: 中文Runner\n---\n');
 });
 
+test('a page description holds one sentence', () => {
+	flags('---\ndescription: 甲。乙。\n---\n');
+	flags('---\ndescription: 甲。乙\n---\n');
+	flags('---\ndescription: 甲? 乙。\n---\n');
+	flags('---\ndescription: 甲! 乙。\n---\n');
+	passes('---\ndescription: 甲，乙。\n---\n');
+	passes('---\ndescription: 執行 `a?b` 與 `c。d` 的結果。\n---\n');
+	passes('---\ndescription: 為什麼要固定版本?\n---\n');
+	passes('---\nhero:\n  description: 甲。乙。\n---\n');
+});
+
 test('text inside components and asides is linted', () => {
 	flags('<Steps>\n1. 安裝Runner。\n</Steps>');
 	flags('<Aside>\n注意：這裡。\n</Aside>');

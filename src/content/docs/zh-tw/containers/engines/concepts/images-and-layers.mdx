@@ -1,6 +1,6 @@
 ---
 title: 映像檔與 layer
-description: OCI 映像檔由 index，manifest，config 與 layer 組成，彼此以內容的 sha256 指向。引擎以 overlayfs 把 layer 疊成容器的根檔案系統，容器的寫入只進入最上面的一層。
+description: 說明 OCI 映像檔的 index，manifest，config 與 layer 如何以內容的 sha256 依序指向下一個，以及引擎如何以 overlayfs 把 layer 疊成容器的根檔案系統並讓容器只寫入最上面的一層。
 sidebar:
   order: 2
 ---
@@ -16,7 +16,7 @@ sidebar:
 | config | 執行的預設值，layer 的 diff_id 與建置歷史 | `sha256:444018b9…` |
 | layer | 一層檔案系統的 tar，通常以 gzip 壓縮 | `sha256:916b0eb9…` |
 
-物件之間以 descriptor 互相指向。descriptor 有三個必要欄位: 媒體類型，digest 與大小 ([Descriptors](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/descriptor.md))。以 skopeo 讀取 registry 上的 manifest:
+每個物件以 descriptor 依序指向下一個。descriptor 有三個必要欄位: 媒體類型，digest 與大小 ([Descriptors](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/descriptor.md))。以 skopeo 讀取 registry 上的 manifest:
 
 ```sh
 skopeo inspect --raw docker://docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d
