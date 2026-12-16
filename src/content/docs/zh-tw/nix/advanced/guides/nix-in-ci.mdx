@@ -201,7 +201,7 @@ workflow 在 pull request 與推送到 `main` 時執行。最上層的 `permissi
 
 兩個 action 都固定到 40 個字元的 commit SHA，版本寫在註解中。action 的 repository 被植入後門時，固定的 commit SHA 不會跟著改變，對方要做出 SHA-1 碰撞才能替換它 ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。checkout 預設保留 token，讓後面的 step 能執行需要認證的 `git` 指令，直到 job 結束 ([README](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md#L33))。這個 job 不推送任何東西，所以以 `persist-credentials: false` 關閉。
 
-`nix flake check` 求值 flake 的每個輸出，並建置 `checks` 中的 derivation ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#description))。套件只求值不建置，`greet` 的 check 相依套件，所以套件也會被建置。`--no-update-lock-file` 不允許修改 `flake.lock` ([--no-update-lock-file](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-no-update-lock-file))。`--print-build-logs` 把完整的建置 log 印出 ([--print-build-logs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-print-build-logs))，check 失敗時，job 的 log 中就有原因。
+`nix flake check` 求值 flake 的每個輸出，並建置 `checks` 中的 derivation ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#description))。substituter 能提供輸出的 check 既不建置也不下載，見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/#輸出)。套件只求值不建置，`greet` 的 check 相依套件，所以套件也會被建置。`--no-update-lock-file` 不允許修改 `flake.lock` ([--no-update-lock-file](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-no-update-lock-file))。`--print-build-logs` 把完整的建置 log 印出 ([--print-build-logs](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html#opt-print-build-logs))，check 失敗時，job 的 log 中就有原因。
 
 在本機執行同一個指令:
 

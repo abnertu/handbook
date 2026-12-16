@@ -147,6 +147,14 @@ error: hash mismatch in fixed-output derivation '/nix/store/1m6j64rad31qx6wmhgqx
 
 ## 取捨
 
-- 固定輸出的 derivation 只以雜湊保證結果。builder 可以連網，也可以做任何事，所以審查變更時要看雜湊是否跟著網址一起改。
-- 求值只能讀取 Nix 允許的輸入。`nix eval --expr` 預設是 pure evaluation，沒有 `builtins.currentSystem`，也不能以 `import` 讀取家目錄中的 `.nix` 檔，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/)。flake 預設也是 pure evaluation ([Flakes](https://nix.dev/concepts/flakes.html#running-commands))。`builtins.getEnv` 在 pure evaluation 中不會失敗，而是傳回空字串 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))，所以讀取環境變數的運算式不報錯，只是得到 `""`。
-- sandbox 讓建置不依賴主機的檔案，但測試需要網路或特殊裝置時，要改寫測試或在建置以外執行。
+### 審查固定輸出的 derivation
+
+固定輸出的 derivation 只以雜湊保證結果。builder 可以連網，也可以做任何事，所以審查變更時要看雜湊是否跟著網址一起改。
+
+### 求值只讀取允許的輸入
+
+`nix eval --expr` 預設是 pure evaluation，沒有 `builtins.currentSystem`，也不能以 `import` 讀取家目錄中的 `.nix` 檔，見 [讀寫 Nix 語言](/handbook/zh-tw/nix/basics/guides/read-and-write-nix/)。flake 預設也是 pure evaluation ([Flakes](https://nix.dev/concepts/flakes.html#running-commands))。`builtins.getEnv` 在 pure evaluation 中不會失敗，而是傳回空字串 ([primops.cc 第 1268 到 1273 行](https://github.com/NixOS/nix/blob/0b61cd2e80319adff5ff233b1dd0149424b5440c/src/libexpr/primops.cc#L1268-L1273))，所以讀取環境變數的運算式不報錯，只是得到 `""`。
+
+### sandbox 中的測試
+
+sandbox 讓建置不依賴主機的檔案，但測試需要網路或特殊裝置時，要改寫測試或在建置以外執行。

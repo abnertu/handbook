@@ -88,27 +88,37 @@ flake 的輸入寫在 `flake.nix`，版本記在 `flake.lock`，兩者都在專�
 
 ## 代價
 
-- **只看得到 Git 追蹤的檔案。** flake 在 Git repository 中時，Nix 只讀取已加入 Git 的檔案 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types))。新的檔案沒有 `git add` 就不存在:
+### 只看得到 Git 追蹤的檔案
 
-  ```text
-  error: Path 'flake.nix' in the repository "/home/lab/obs2" is not tracked by Git.
+flake 在 Git repository 中時，Nix 只讀取已加入 Git 的檔案 ([Types](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#types))。新的檔案沒有 `git add` 就不存在:
 
-         To make it visible to Nix, run:
+```text
+error: Path 'flake.nix' in the repository "/home/lab/obs2" is not tracked by Git.
 
-         git -C "/home/lab/obs2" add -N "flake.nix"
-  ```
+       To make it visible to Nix, run:
 
-- **每次求值都讀過整個檔案樹。** Nix 2.35 起，flake 的檔案不再每次都複製進 store，但 Nix 仍讀取並計算整個檔案樹的雜湊 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。repository 很大時，每次求值都要花這段時間。nix.dev 的 [Flakes](https://nix.dev/concepts/flakes.html#running-commands) 仍寫著建置會把整個 flake 目錄複製進 store，那是 Nix 2.35 之前的行為。
+       git -C "/home/lab/obs2" add -N "flake.nix"
+```
 
-- **被 derivation 使用的檔案會複製進 store。** 上面的 flake 中，`sub` 的 `src = ./src` 只複製 `src` 目錄，`whole` 的 `src = self` 複製所有追蹤的檔案。這個 flake 的 Git repository 還追蹤了 1 MiB 的 `data.bin`:
+### 每次求值都讀過整個檔案樹
 
-  | `src` | 複製進 store 的內容 |
-  | --- | --- |
-  | `./src` | `hi.sh` |
-  | `self` | `data.bin`，`flake.lock`，`flake.nix`，`src`，共 1.0 MiB |
+Nix 2.35 起，flake 的檔案不再每次都複製進 store，但 Nix 仍讀取並計算整個檔案樹的雜湊 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。repository 很大時，每次求值都要花這段時間。nix.dev 的 [Flakes](https://nix.dev/concepts/flakes.html#running-commands) 仍寫著建置會把整個 flake 目錄複製進 store，那是 Nix 2.35 之前的行為。
 
-  store 中的檔案每個使用者都能讀取，追蹤的檔案中不能有機密，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+### 被 derivation 使用的檔案會複製進 store
 
-- **`path:` flake 整個複製。** 以 `path:.` 指定上面的 Git 目錄時，Nix 把整個目錄複製進 store，包括 `.git`，`result` 與沒有追蹤的檔案 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。目錄不是 Git repository 時，它也是 `path:` flake，同樣整個複製 ([nix flake](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#path-like-syntax))。
+上面的 flake 中，`sub` 的 `src = ./src` 只複製 `src` 目錄，`whole` 的 `src = self` 複製所有追蹤的檔案。這個 flake 的 Git repository 還追蹤了 1 MiB 的 `data.bin`:
+
+| `src` | 複製進 store 的內容 |
+| --- | --- |
+| `./src` | `hi.sh` |
+| `self` | `data.bin`，`flake.lock`，`flake.nix`，`src`，共 1.0 MiB |
+
+store 中的檔案每個使用者都能讀取，追蹤的檔案中不能有機密，見 [store 與 derivation](/handbook/zh-tw/nix/basics/concepts/store-and-derivations/)。
+
+### `path:` flake 整個複製
+
+以 `path:.` 指定上面的 Git 目錄時，Nix 把整個目錄複製進 store，包括 `.git`，`result` 與沒有追蹤的檔案 ([Nix 2.35](https://nix.dev/manual/nix/2.36/release-notes/rl-2.35.html))。目錄不是 Git repository 時，它也是 `path:` flake，同樣整個複製 ([nix flake](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake.html#path-like-syntax))。
+
+### 什麼時候不需要 flake
 
 只是臨時使用 Nixpkgs 中的程式時，不需要自己的 flake: `nix shell nixpkgs#cowsay` 從 registry 取得 Nixpkgs，見 [使用 nix 指令](/handbook/zh-tw/nix/basics/guides/use-the-cli/)。要固定版本，與別人共用，或在 CI 中重現同一個結果時，才值得寫 `flake.nix` 與維護 `flake.lock`。

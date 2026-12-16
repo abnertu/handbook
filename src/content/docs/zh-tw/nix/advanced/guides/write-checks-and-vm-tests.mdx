@@ -12,7 +12,7 @@ lab:
 實機執行: Debian 13.8 VM，Nix 2.36.1，2026-12-15
 :::
 
-flake 的 `checks` 輸出中每個 derivation 都是一個 check，`nix flake check` 建置它們，全部建置成功才通過 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))。以 `runCommand` 寫的 check 在 sandbox 中執行幾行 shell 指令，成本是一次小型的建置。NixOS VM 測試也是 check，代價卻高得多: 建置前要取得 VM 的整個 NixOS 系統與 QEMU，每次執行都在 QEMU 中啟動 NixOS ([Running Tests](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests))，而且建置的機器要有 `kvm` 這個 system feature ([System Requirements](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests-requirements))。所以程式本身的行為以 `runCommand` 測試，只有要 service，帳號或網路才能觀察的行為才寫成 VM 測試。本頁讓 VM 測試使用 KVM 的作法，是把 `/dev/kvm` 的權限改成 `0666`，主機上的每個帳號因此都能開啟它。
+flake 的 `checks` 輸出中每個 derivation 都是一個 check，`nix flake check` 建置它們，全部建置成功才通過 ([nix flake check](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake-check.html))。substituter 能提供輸出的 check 既不建置也不下載，見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/#輸出)。以 `runCommand` 寫的 check 在 sandbox 中執行幾行 shell 指令，成本是一次小型的建置。NixOS VM 測試也是 check，代價卻高得多: 建置前要取得 VM 的整個 NixOS 系統與 QEMU，每次執行都在 QEMU 中啟動 NixOS ([Running Tests](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests))，而且建置的機器要有 `kvm` 這個 system feature ([System Requirements](https://nixos.org/manual/nixos/stable/#sec-running-nixos-tests-requirements))。所以程式本身的行為以 `runCommand` 測試，只有要 service，帳號或網路才能觀察的行為才寫成 VM 測試。本頁讓 VM 測試使用 KVM 的作法，是把 `/dev/kvm` 的權限改成 `0666`，主機上的每個帳號因此都能開啟它。
 
 ## 先決條件
 

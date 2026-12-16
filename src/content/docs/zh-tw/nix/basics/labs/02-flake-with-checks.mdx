@@ -155,7 +155,7 @@ flake 的 check 是一般的 derivation，建置成功就是通過。這個練�
 
 ## 確認結果
 
-check 的輸出已在 store 中，再執行 `nix flake check` 時不會重新建置。改了 `slugify.sh` 或 check 本身，derivation 就不同，check 才會再執行，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/):
+check 的輸出已在 store 中，再執行 `nix flake check` 時不會重新建置。substituter 能提供輸出的 check 也不建置，見 [flake 輸出速查](/handbook/zh-tw/nix/basics/reference/flake-schema/#輸出)。改了 `slugify.sh` 或 check 本身，derivation 就不同，check 才會再執行，見 [求值與建置](/handbook/zh-tw/nix/basics/concepts/evaluation-and-build/):
 
 ```sh
 nix flake check 2>&1 | grep -c 'building' || true

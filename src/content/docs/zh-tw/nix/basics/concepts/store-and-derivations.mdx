@@ -73,6 +73,14 @@ Nix 預設不會自動刪除 store 中的東西: `min-free` 的預設值 0 停�
 
 ## 取捨
 
-- 空間: 每個版本都保留到垃圾回收，舊的 generation 會留住它的整個 closure。更新後不刪除舊的 generation，store 只會變大。
-- 機密: store 中的檔案任何帳號都能讀。本手冊的 VM 中，`.drv` 檔的權限是 `r--r--r--`。不要把密碼或 token 寫進 Nix 運算式或 derivation，它們會以明文出現在 store 中。
-- 可變的資料: 程式在執行時改寫的檔案，例如資料庫與 log，不能放在 store 中。Nix 管理的是程式與設定，資料放在 store 之外。
+### 空間
+
+每個版本都保留到垃圾回收，舊的 generation 會留住它的整個 closure。更新後不刪除舊的 generation，store 只會變大。
+
+### 機密
+
+store 中的檔案任何帳號都能讀。本手冊的 VM 中，`.drv` 檔的權限是 `r--r--r--`。不要把密碼或 token 寫進 Nix 運算式或 derivation，它們會以明文出現在 store 中。
+
+### 可變的資料
+
+程式在執行時改寫的檔案，例如資料庫與 log，不能放在 store 中。Nix 管理的是程式與設定，資料放在 store 之外。
