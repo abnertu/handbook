@@ -1,0 +1,238 @@
+---
+title: "練習 3: 檢查 workflow"
+description: 以 actionlint 找出一份 GitHub Actions workflow 中的打字錯誤，不存在的 job，script injection 與漏掉的 job 輸出，並逐一修正。
+sidebar:
+  label: "3. 檢查 workflow"
+  order: 3
+lab:
+  env: plain
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，2026-12-26
+:::
+
+打錯的鍵或 job 名稱不會讓 YAML 解析失敗，所以一般的 YAML 檢查找不到它們。[actionlint](https://github.com/rhysd/actionlint) 依 workflow 的語法檢查檔案，不需要推送到 GitHub。這個練習檢查一份故意寫錯的 workflow，分兩輪修正它，再補上 actionlint 不檢查的部分。
+
+## 目標
+
+完成後你能:
+
+- 安裝固定版本的 actionlint 並核對它的 SHA-256。
+- 從 actionlint 的輸出找到錯誤的行，欄與規則。
+- 說明為什麼修正一個錯誤後會出現新的錯誤。
+- 說出兩個 actionlint 不會回報的問題。
+
+## 先決條件
+
+- 一台 x86_64 的 Linux 主機，裝有 `curl`，`tar` 與 `sha256sum`。不需要 GitHub 帳號。
+- 讀過 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。
+
+## 步驟
+
+<Steps>
+  1. 建立練習的目錄:
+
+     ```sh
+     mkdir -p ~/lint-lab/.github/workflows && cd ~/lint-lab
+     ```
+
+  2. 下載 actionlint 1.7.12，核對 SHA-256 後取出執行檔:
+
+     ```sh
+     curl -fsSLO https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+     echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum --check &&
+       tar -xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint
+     ./actionlint -version
+     ```
+
+     ```text
+     actionlint_1.7.12_linux_amd64.tar.gz: OK
+     1.7.12
+     installed by downloading from release page
+     built with go1.26.1 compiler for linux/amd64
+     ```
+
+  3. 寫入有錯誤的 workflow。先自己找找看，再看下一步的輸出:
+
+     {/* lab: file=.github/workflows/validate.yml id=broken */}
+
+     ```yaml title=".github/workflows/validate.yml"
+     name: Validate
+
+     on:
+       push:
+         branch: [main]
+       pull_request:
+
+     permissions:
+       content: read
+
+     jobs:
+       test:
+         name: Test
+         runs-on: ubuntu-latest
+         steps:
+           - name: Check Out Repository
+             uses: actions/checkout@v7
+
+           - name: Read Version
+             id: version
+             run: |
+               version=$(cat VERSION)
+               echo "version=$version" >>"$GITHUB_OUTPUT"
+
+           - name: Show Title
+             run: echo "${{ github.event.pull_request.title }}"
+
+       package:
+         name: Package
+         needs: tests
+         runs-on: ubuntu-latest
+         steps:
+           - name: Show Version
+             run: echo "${{ needs.test.outputs.version }}"
+     ```
+
+  4. 檢查它。`-shellcheck=` 與 `-pyflakes=` 關閉兩個外部的檢查器，讓輸出不隨主機安裝的工具改變:
+
+     {/* lab: id=lint-broken exit=nonzero */}
+
+     ```sh
+     ./actionlint -no-color -shellcheck= -pyflakes= .github/workflows/validate.yml
+     ```
+
+     ```text
+     .github/workflows/validate.yml:5:5: unexpected key "branch" for "push" section. expected one of "branches", "branches-ignore", "paths", "paths-ignore", "tags", "tags-ignore", "types", "workflows" [syntax-check]
+       |
+     5 |     branch: [main]
+       |     ^~~~~~~
+     .github/workflows/validate.yml:9:3: unknown permission scope "content". all available permission scopes are "actions", "artifact-metadata", "attestations", "checks", "contents", "deployments", "discussions", "id-token", "issues", "models", "packages", "pages", "pull-requests", "repository-projects", "security-events", "statuses" [permissions]
+       |
+     9 |   content: read
+       |   ^~~~~~~~
+     .github/workflows/validate.yml:26:24: "github.event.pull_request.title" is potentially untrusted. avoid using it directly in inline scripts. instead, pass it through an environment variable. see https://docs.github.com/en/actions/reference/security/secure-use#good-practices-for-mitigating-script-injection-attacks for more details [expression]
+        |
+     26 |         run: echo "${{ github.event.pull_request.title }}"
+        |                        ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     .github/workflows/validate.yml:28:3: job "package" needs job "tests" which does not exist in this workflow [job-needs]
+        |
+     28 |   package:
+        |   ^~~~~~~~
+     .github/workflows/validate.yml:34:24: property "test" is not defined in object type {} [expression]
+        |
+     34 |         run: echo "${{ needs.test.outputs.version }}"
+        |                        ^~~~~~~~~~~~~~~~~~~~~~~~~~
+     ```
+
+     每個錯誤的第一行是檔案，行，欄與訊息，方括號中是規則的名稱。五個錯誤中有三個是打錯的名稱:
+
+     - `branch` 應該是 `branches`。
+     - 權限 `content` 應該是 `contents`。
+     - `needs: tests` 指向不存在的 job，應該是 `test`。
+
+  5. 修正這三個名稱，再檢查一次:
+
+     {/* lab: id=lint-names-fixed exit=nonzero */}
+
+     ```sh
+     sed -i -e 's/branch: \[main\]/branches: [main]/' -e 's/content: read/contents: read/' -e 's/needs: tests/needs: test/' .github/workflows/validate.yml
+     ./actionlint -no-color -shellcheck= -pyflakes= .github/workflows/validate.yml
+     ```
+
+     ```text
+     .github/workflows/validate.yml:26:24: "github.event.pull_request.title" is potentially untrusted. avoid using it directly in inline scripts. instead, pass it through an environment variable. see https://docs.github.com/en/actions/reference/security/secure-use#good-practices-for-mitigating-script-injection-attacks for more details [expression]
+        |
+     26 |         run: echo "${{ github.event.pull_request.title }}"
+        |                        ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     .github/workflows/validate.yml:34:24: property "version" is not defined in object type {} [expression]
+        |
+     34 |         run: echo "${{ needs.test.outputs.version }}"
+        |                        ^~~~~~~~~~~~~~~~~~~~~~~~~~
+     ```
+
+     最後一個錯誤的訊息變了。`needs` 指向不存在的 job 時，actionlint 只能指出 `needs` 中沒有 `test`。現在它找得到 `test`，才看出這個 job 沒有宣告 `version` 輸出: 步驟寫進 `GITHUB_OUTPUT` 的值，要經過 job 的 `outputs` 才能讓其他 job 讀取 ([outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs))。GitHub 對不存在的屬性求值得到空字串 ([Available contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#available-contexts))，所以沒有這個檢查時，`Show Version` 印出空白而不會失敗。
+
+     另一個錯誤是 script injection。pull request 的標題由開啟它的人決定，而運算式在 shell 執行之前就代換成文字，標題 `a"; ls $GITHUB_WORKSPACE"` 會讓 runner 執行 `ls` ([Script injections](https://docs.github.com/en/actions/concepts/security/script-injections))。
+
+  6. 寫入修正後的版本。它加上 `outputs`，並以 `env` 傳入標題與版本:
+
+     {/* lab: file=.github/workflows/validate.yml check=actionlint id=fixed */}
+
+     ```yaml title=".github/workflows/validate.yml"
+     name: Validate
+
+     on:
+       push:
+         branches: [main]
+       pull_request:
+
+     permissions:
+       contents: read
+
+     jobs:
+       test:
+         name: Test
+         runs-on: ubuntu-latest
+         timeout-minutes: 5
+         outputs:
+           version: ${{ steps.version.outputs.version }}
+         steps:
+           - name: Check Out Repository
+             uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+             with:
+               persist-credentials: false
+
+           - name: Read Version
+             id: version
+             run: |
+               version=$(cat VERSION)
+               echo "version=$version" >>"$GITHUB_OUTPUT"
+
+           - name: Show Title
+             env:
+               TITLE: ${{ github.event.pull_request.title }}
+             run: echo "$TITLE"
+
+       package:
+         name: Package
+         needs: test
+         runs-on: ubuntu-latest
+         timeout-minutes: 5
+         steps:
+           - name: Show Version
+             env:
+               VERSION: ${{ needs.test.outputs.version }}
+             run: echo "$VERSION"
+     ```
+
+     這個版本還改了三處第 4 步與第 5 步沒有回報的地方。兩個 job 原本都沒有 `timeout-minutes`，會使用預設的 360 分鐘 ([timeout-minutes](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes))。`actions/checkout@v7` 是可以移動的 tag，現在固定到 commit SHA ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。checkout 預設把 token 留給後面的步驟使用，這個 job 不推送任何東西，所以關閉 `persist-credentials` ([README](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md#L33))。三處原本都是合法的語法，所以 actionlint 通過不代表 workflow 符合專案的規則。
+</Steps>
+
+## 確認結果
+
+沒有問題時，actionlint 不印出任何內容，結束碼是 `0` ([Exit status](https://github.com/rhysd/actionlint/blob/914e7df21a07ef503a81201c76d2b11c789d3fca/docs/usage.md#exit-status)):
+
+{/* lab: id=lint-fixed */}
+
+```sh
+./actionlint -no-color -shellcheck= -pyflakes= .github/workflows/validate.yml && echo "no problems"
+```
+
+```text
+no problems
+```
+
+## 清理
+
+```sh
+cd ~ && rm -r ~/lint-lab
+```
+
+## 延伸挑戰
+
+- 安裝 [ShellCheck](https://github.com/koalaman/shellcheck)，拿掉 `-shellcheck=`，再把 `echo "$TITLE"` 的引號刪掉。actionlint 以 ShellCheck 檢查 `run` 的內容時，錯誤指向哪一行?
+- 主機沒有 ShellCheck 時，不加 `-shellcheck=` 的 actionlint 會略過這項檢查。以 `-verbose` 找出它略過了哪些規則，並想想如何讓 CI 在缺少 ShellCheck 時失敗。
+- 讓 `package` 也讀取 `needs.test.outputs.versoin`，看 actionlint 能不能找出打錯的輸出名稱。

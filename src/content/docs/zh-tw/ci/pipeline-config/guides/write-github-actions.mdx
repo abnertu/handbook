@@ -1,0 +1,477 @@
+---
+title: 撰寫 GitHub Actions workflow
+description: 從空白檔案寫出一份 GitHub Actions workflow，加上最小權限，時間上限，job 之間的相依，job 輸出，matrix 與 concurrency，並以 act 在本機執行每個版本。
+sidebar:
+  label: 撰寫 GitHub Actions
+  order: 2
+lab:
+  env: containers
+  versions: [docker]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，2026-12-26
+:::
+
+GitHub Actions 的 job 沒有設定 `timeout-minutes` 時最長可以執行 360 分鐘 ([timeout-minutes](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes))，沒有設定 `permissions` 時，`GITHUB_TOKEN` 的權限取自 enterprise，組織或 repository 的預設值 ([How permissions are calculated](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#how-permissions-are-calculated-for-a-workflow-job))。所以每份 workflow 都要寫出這兩項。拆成多個 job 的代價是，使用 GitHub-hosted runner 時每個 job 都從新的 runner 開始 ([Choosing GitHub-hosted runners](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#choosing-github-hosted-runners))，要重新取得原始碼。檢查只有一兩個指令時，留在同一個 job 就好。
+
+每個版本都以 [act](https://github.com/nektos/act) 在本機執行。act 在 Docker 容器中執行 job，不是 GitHub 的 runner。它忽略 `permissions`，`concurrency` 與 job 的 `timeout-minutes` ([Unsupported functionality](https://nektosact.com/not_supported.html))，也不判斷 `branches` 這類過濾條件，只比對事件的名稱 ([planner.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/model/planner.go#L216-L217))。本頁對這些鍵的說明依據 GitHub 的文件，沒有在執行中驗證。
+
+## 先決條件
+
+- 一台 x86_64 的 Linux 主機，裝有 Docker，`curl` 與 `git`，並能使用 `sudo`。Debian 的 `git` 以下面的指令安裝。
+- 讀過 [pipeline 的模型](/handbook/zh-tw/ci/pipeline-config/concepts/pipeline-model/)。
+- 把 workflow 放到 GitHub 時，需要一個 GitHub repository。只在本機執行時不需要。
+
+```sh
+sudo apt-get install -y -q git >/dev/null
+```
+
+## 安裝 act
+
+下載固定版本的 act，核對 SHA-256 後放進 `/usr/local/bin`。`sha256sum` 核對失敗時不會解壓縮:
+
+```sh
+mkdir -p ~/act-download && cd ~/act-download
+curl -fsSLO https://github.com/nektos/act/releases/download/v0.2.99/act_Linux_x86_64.tar.gz
+echo "244abf6b011257ae959be907d618a8243863991020190c9107e151b545e32cdd  act_Linux_x86_64.tar.gz" | sha256sum --check &&
+  sudo tar -xzf act_Linux_x86_64.tar.gz -C /usr/local/bin act
+act --version
+```
+
+```text
+act_Linux_x86_64.tar.gz: OK
+act version 0.2.99
+```
+
+:::caution
+act 預設把主機的 Docker socket 掛載到 job 的容器中 ([run_context.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/run_context.go#L133-L142))。能使用這個 socket 的程式可以取得主機的 root 權限 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))，所以只用 act 執行信任的 workflow。
+:::
+
+## 建立範例專案
+
+範例是一個 Node.js 模組，有兩個測試檔，不需要安裝套件:
+
+```sh
+mkdir -p ~/greet/test ~/greet/.github/workflows && cd ~/greet
+git init -q -b main
+git config user.name "CI Lab"
+git config user.email ci-lab@example.invalid
+```
+
+{/* lab: file=package.json */}
+
+```json title="package.json"
+{
+  "name": "greet",
+  "version": "1.2.0",
+  "type": "module",
+  "exports": "./greet.mjs",
+  "files": ["greet.mjs"]
+}
+```
+
+{/* lab: file=greet.mjs */}
+
+```js title="greet.mjs"
+export function greet(name = 'world') {
+  return `hello, ${name}`;
+}
+```
+
+{/* lab: file=test/name.test.mjs */}
+
+```js title="test/name.test.mjs"
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { greet } from '../greet.mjs';
+
+test('greets a name', () => {
+  assert.equal(greet('ci'), 'hello, ci');
+});
+```
+
+{/* lab: file=test/default.test.mjs */}
+
+```js title="test/default.test.mjs"
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { greet } from '../greet.mjs';
+
+test('greets the world by default', () => {
+  assert.equal(greet(), 'hello, world');
+});
+```
+
+`.actrc` 是 act 的設定檔，每一行是一個旗標 ([Configuration file](https://nektosact.com/usage/index.html#configuration-file)):
+
+{/* lab: file=.actrc */}
+
+```text title=".actrc"
+-P ubuntu-latest=docker.io/library/node:24-bookworm-slim
+--pull=false
+--rm
+```
+
+`-P` 指定 `runs-on: ubuntu-latest` 的 job 使用的映像檔。GitHub 的 `ubuntu-latest` 是一台 VM，預先安裝了 Node.js 等工具 ([Ubuntu 26.04 的軟體清單](https://github.com/actions/runner-images/blob/21e90020d532b119cd1785586e036ba5e1e6f539/images/ubuntu/Ubuntu2604-Readme.md))，這個映像檔只有 Node.js 與 Debian 的基本工具。`--pull=false` 讓 act 只在本機沒有映像檔時下載。`--rm` 在 job 失敗後也移除容器。
+
+commit 這些檔案。act 從 commit 取得 `github.sha` 與 `github.ref` 的值:
+
+```sh
+git add .
+git commit -qm "Add greet"
+```
+
+## 寫第一個 job
+
+workflow 檔放在 `.github/workflows/`，副檔名是 `.yml` 或 `.yaml` ([About YAML syntax for workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#about-yaml-syntax-for-workflows))。第一個版本取得原始碼並執行測試:
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint id=workflow-1 */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Tests
+        run: node --test
+```
+
+- `on` 列出觸發 workflow 的事件。`push` 限定 `main`，所以推送到其他分支時只有 `pull_request` 觸發它。兩個事件都不加限制時，推送到已有 pull request 的分支會產生兩次執行。
+- `permissions` 只列出 `contents: read`。寫了任何一項權限之後，沒有列出的權限都是 `none` ([permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions))。
+- `timeout-minutes` 讓卡住的 job 在 5 分鐘後被取消。
+- `uses` 執行一個 action，這裡固定到 40 個字元的 commit SHA，版本寫在註解中。tag 可以被移到另一個 commit，commit SHA 不會 ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。選擇 SHA 的方法與 lockfile 的取捨見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/#第三方的程式碼)。
+- checkout 預設把 token 留給後面的步驟使用 ([README](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md#L33))。這個 job 不推送任何東西，所以關閉 `persist-credentials`。
+
+`act push` 執行 `push` 事件觸發的 workflow:
+
+{/* lab: id=act-first */}
+
+```sh
+sudo act push
+```
+
+```text
+…
+[Validate/Test]   | ✔ greets the world by default (…)
+[Validate/Test]   | ✔ greets a name (…)
+…
+[Validate/Test] 🏁  Job succeeded
+```
+
+`…` 代表省略的部分，包括每次都不同的時間。act 直接讀取目前目錄中的 workflow 檔 ([planner.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/model/planner.go#L59-L121))，並以複製目前的目錄代替 `actions/checkout` ([step_action_remote.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/step_action_remote.go#L186-L193))，所以還沒 commit 的 workflow 與原始碼都會被使用。GitHub 上的 checkout 只取得 commit 過的檔案。
+
+## 讓失敗傳到 job
+
+步驟的結束碼不是 `0` 時，步驟失敗，job 也跟著失敗。以管線把輸出存成檔案時，這個關係會中斷。先弄壞程式，再把測試的輸出接到 `tee`:
+
+{/* lab: id=act-pipe */}
+
+```sh
+sed -i 's/hello, /hallo, /' greet.mjs
+sed -i 's/run: node --test$/run: node --test | tee test.log/' .github/workflows/validate.yml
+sudo act push
+```
+
+```text
+…
+[Validate/Test]   | ✖ greets the world by default (…)
+[Validate/Test]   | ✖ greets a name (…)
+…
+[Validate/Test]   ✅  Success - Main Run Tests […]
+…
+[Validate/Test] 🏁  Job succeeded
+```
+
+測試失敗，job 卻成功。沒有指定 `shell` 時，Linux 的 runner 以 `bash -e` 執行 `run`，管線的結束碼是最後一個指令 `tee` 的結束碼。指定 `shell: bash` 時，runner 改用 `bash --noprofile --norc -eo pipefail` ([defaults.run.shell](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#defaultsrunshell))，管線中任何一個指令失敗，步驟就失敗。在最上層的 `defaults` 對每個 `run` 指定它:
+
+{/* lab: id=act-pipefail exit=nonzero */}
+
+```sh
+sed -i 's/^jobs:$/defaults:\n  run:\n    shell: bash\n\njobs:/' .github/workflows/validate.yml
+sudo act push
+```
+
+```text
+…
+[Validate/Test]   | ✖ greets the world by default (…)
+[Validate/Test]   | ✖ greets a name (…)
+…
+[Validate/Test]   ❌  Failure - Main Run Tests […]
+…
+[Validate/Test] 🏁  Job failed
+Error: Job 'Test' failed
+```
+
+把程式改回來:
+
+```sh
+git restore greet.mjs
+```
+
+## 加上相依的 job
+
+job 預設平行執行 ([jobs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobs))。`needs` 讓 `package` 等 `test` 成功後才開始，`if` 讓它只在 `push` 事件執行:
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint id=workflow-2 */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Tests
+        run: node --test
+
+  package:
+    name: Package
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Package
+        run: npm pack
+```
+
+{/* lab: id=act-needs */}
+
+```sh
+sudo act push
+```
+
+```text
+…
+[Validate/Test]   | ✔ greets the world by default (…)
+[Validate/Test]   | ✔ greets a name (…)
+…
+[Validate/Test] 🏁  Job succeeded
+…
+[Validate/Package]   | greet-1.2.0.tgz
+…
+[Validate/Package] 🏁  Job succeeded
+```
+
+`package` 有自己的 checkout，因為它不在 `test` 的 runner 上執行。`npm pack` 產生的檔案在 job 結束後就消失，保存它要用 artifact，本頁不處理。
+
+以 `pull_request` 事件執行時，`if` 的結果是 `false`，輸出中只有 `Test`:
+
+{/* lab: id=act-pull-request */}
+
+```sh
+sudo act pull_request
+```
+
+```text
+…
+[Validate/Test]   | ✔ greets the world by default (…)
+[Validate/Test]   | ✔ greets a name (…)
+…
+[Validate/Test] 🏁  Job succeeded
+```
+
+{/* lab: hook=act id=pull-request-skips-package workflow=/home/lab/greet/.github/workflows/validate.yml event=pull_request absent="Package" files="package.json=/home/lab/greet/package.json|greet.mjs=/home/lab/greet/greet.mjs|test/name.test.mjs=/home/lab/greet/test/name.test.mjs|test/default.test.mjs=/home/lab/greet/test/default.test.mjs" */}
+
+GitHub 把 `if` 不成立的 job 標示為 skipped，它不會擋下合併，見 [什麼值得檢查](/handbook/zh-tw/ci/pipeline-config/concepts/what-to-check/#略過卻顯示成功)。被 `needs` 的 job 失敗或被略過時，相依它的 job 也被略過，除非它的 `if` 使用 `always()` 這類狀態函式 ([needs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds))。
+
+## 以 job 輸出產生 matrix
+
+`matrix` 以同一份 job 定義產生多個 job。把測試檔的名稱寫死在 `matrix` 時，新增的測試檔若沒有一起加進清單就不會執行。下面的版本先以一個 job 列出測試檔，再讓 `matrix` 使用它的輸出，並加上 `concurrency`:
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint id=workflow-3 */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  list_tests:
+    name: List Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      files: ${{ steps.list.outputs.files }}
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List Test Files
+        id: list
+        run: |
+          files=$(node -p 'JSON.stringify(fs.readdirSync("test"))')
+          echo "files=$files" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: Test ${{ matrix.file }}
+    needs: list_tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.list_tests.outputs.files) }}
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Test File
+        env:
+          FILE: ${{ matrix.file }}
+        run: node --test "test/$FILE"
+
+  package:
+    name: Package
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Package
+        run: npm pack
+```
+
+{/* lab: id=act-matrix */}
+
+```sh
+sudo act push
+```
+
+```text
+…
+[Validate/List Tests]   | files=["default.test.mjs","name.test.mjs"]
+…
+[Validate/Package                ] 🏁  Job succeeded
+```
+
+省略的部分中有 `Test default.test.mjs-1` 與 `Test name.test.mjs-2` 兩個 job，它們同時執行，所以兩者的輸出交錯。
+
+值經過三層才到 `matrix`。步驟把 `files=<JSON>` 寫進 `GITHUB_OUTPUT` 指向的檔案 ([Setting an output parameter](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#setting-an-output-parameter))，job 的 `outputs` 以步驟的 `id` 取出它，`test` 再以 `needs.list_tests.outputs.files` 讀取。輸出是字串，`fromJSON` 把它轉成陣列 ([fromJSON](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#fromjson))。`files` 先存進變數再印出，因為 `echo "files=$(...)"` 的結束碼是 `echo` 的，`node` 失敗時步驟仍然成功。只有指派變數時，結束碼才是 `$(...)` 中指令的結束碼 ([Simple Command Expansion](https://www.gnu.org/software/bash/manual/html_node/Simple-Command-Expansion.html))。
+
+`FILE` 以 `env` 傳入，而不是把 `${{ matrix.file }}` 寫在 `run` 中。運算式在 shell 執行之前就代換成文字，值中的引號或 `$(...)` 會被當成指令 ([Script injections](https://docs.github.com/en/actions/concepts/security/script-injections))。
+
+`fail-fast` 預設是 `true`，matrix 中一個 job 失敗時，GitHub 取消其餘的 job ([fail-fast](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategyfail-fast))。設為 `false` 時，一次執行就能看到所有失敗的測試檔，代價是已知會失敗的執行仍然用完全部 job 的時間。弄壞預設值，只讓其中一個測試檔失敗:
+
+{/* lab: id=act-matrix-failure exit=nonzero */}
+
+```sh
+sed -i "s/name = 'world'/name = 'nobody'/" greet.mjs
+sudo act push
+```
+
+```text
+…
+[Validate/Test default.test.mjs-1]   | ✖ greets the world by default (…)
+…
+[Validate/Test default.test.mjs-1]   ❌  Failure - Main Run Test File […]
+…
+Error: Job 'Test ${{ matrix.file }}' failed
+```
+
+{/* lab: hook=act id=failure-skips-package workflow=/home/lab/greet/.github/workflows/validate.yml event=push status=failed absent="Package" files="package.json=/home/lab/greet/package.json|greet.mjs=/home/lab/greet/greet.mjs|test/name.test.mjs=/home/lab/greet/test/name.test.mjs|test/default.test.mjs=/home/lab/greet/test/default.test.mjs" */}
+
+`Test name.test.mjs-2` 仍然執行到結束，它的 `Main Run Test File` 步驟顯示 `Success`。判斷 matrix 的結果時看步驟，不要看 act 最後印出的 `Job succeeded` 或 `Job failed`: act 只為整個 matrix 保留一個結果，所以成功的 job 也可能印出 `Job failed` ([job_executor.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/job_executor.go#L157-L183))。`package` 沒有執行，因為 `needs: test` 要求 matrix 的每個 job 都成功。
+
+```sh
+git restore greet.mjs
+```
+
+## 取消過時的執行
+
+同一個 pull request 連續推送兩次時，第一次的結果已經沒有用處。`concurrency` 讓同一個 `group` 同時只有一次執行，`cancel-in-progress` 為 `true` 時取消正在執行的那一次 ([concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency))。
+
+上面的設定只取消 pull request 的執行。`push` 的 `group` 使用 `github.run_id`，每次執行都不同，所以每次推送到 `main` 都有自己的結果。只把 `cancel-in-progress` 設為 `false` 不夠: 同一個 `group` 預設只保留一個等待中的執行，新的執行會取消等待中的那一個。[Nacre 的 validate.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml#L13-L17) 使用同樣的寫法，它也以一個 job 列出檢查，再以 matrix 分散執行。
+
+部署的取捨相反: 中途取消一次部署，可能留下只更新了一部分的結果。[本站的 deploy-pages.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/deploy-pages.yml#L9-L14) 使用固定的 `group` 與 `cancel-in-progress: false`，正在執行的部署會跑完，等待中的部署則由較新的取代。它的最上層同樣只有 `contents: read`，只有部署的 job 取得寫入 Pages 的權限。
+
+## 放到 GitHub
+
+commit workflow，推送到 GitHub 的 `main`，再開啟 repository 的 Actions 頁籤查看執行結果:
+
+```sh
+git add .
+git commit -qm "Add the Validate workflow"
+git status --short
+```
+
+`git status --short` 沒有輸出，表示所有檔案都已 commit。第一次在 GitHub 上執行時，核對 act 沒有驗證的部分: 推送到其他分支不會觸發 `push`，開啟 pull request 會觸發 `pull_request`，連續推送兩次時前一次執行被取消。
+
+## 清理
+
+`act-toolcache` 是 act 建立的 Docker volume。以 `sudo` 執行的 act 也在 `/root` 留下快取與設定的目錄:
+
+```sh
+cd ~ && rm -rf ~/greet ~/act-download
+sudo docker volume rm --force act-toolcache
+sudo docker image rm docker.io/library/node:24-bookworm-slim
+sudo rm /usr/local/bin/act
+sudo rm -rf /root/.cache/act /root/.cache/actcache /root/.config/act
+```

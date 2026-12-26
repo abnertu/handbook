@@ -1,0 +1,180 @@
+---
+title: GitHub Actions 語法速查
+description: GitHub Actions workflow 常用的觸發事件，頂層鍵，job 與步驟的鍵，context，運算式函式，環境檔案與預設值。
+sidebar:
+  label: GitHub Actions 語法
+  order: 2
+---
+
+workflow 是 `.github/workflows/` 中的一個 YAML 檔，最上層以 `on` 指定觸發的事件，以 `jobs` 定義工作。完整的語法見 [Workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)，從頭寫一份 workflow 見 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。
+
+## 頂層的鍵
+
+| 鍵 | 作用 | 省略時 |
+| --- | --- | --- |
+| [`name`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#name) | Actions 頁籤顯示的名稱 | 檔案的路徑 |
+| [`run-name`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#run-name) | 單次執行的名稱，可以使用 `github` 與 `inputs` context | 依事件而定，例如 `push` 的 commit 訊息 |
+| [`on`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#on) | 觸發的事件與過濾條件 | 必要 |
+| [`permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions) | `GITHUB_TOKEN` 的權限 | enterprise，組織或 repository 的預設值 |
+| [`env`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#env) | 所有步驟的環境變數，job 與步驟的同名變數優先 | 無 |
+| [`defaults.run`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#defaultsrun) | 所有 `run` 步驟的 `shell` 與 `working-directory` | 見下方的 shell 一節 |
+| [`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency) | 同一個 `group` 同時只有一次執行 | 執行之間不互相等待 |
+| [`jobs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobs) | job 的定義，預設平行執行 | 必要 |
+
+## 觸發事件
+
+| 事件 | 觸發的時機 | `github.ref` |
+| --- | --- | --- |
+| [`push`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push) | 推送 commit 或 tag | 被推送的分支或 tag |
+| [`pull_request`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) | 預設是 pull request 開啟，重新開啟或來源分支更新 | `refs/pull/<編號>/merge` |
+| [`schedule`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) | cron 時間，預設是 UTC，最短間隔 5 分鐘 | 預設分支 |
+| [`workflow_dispatch`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) | 手動執行，可以有 `inputs` | 執行時選擇的分支或 tag |
+| [`workflow_call`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_call) | 被另一個 workflow 呼叫 | 呼叫者的值 |
+
+`schedule` 與 `workflow_dispatch` 只在 workflow 檔已經存在於預設分支時觸發。GitHub 負載高時，`schedule` 可能延遲，排隊中的 job 也可能被丟棄。公開 repository 60 天沒有活動時，排程的 workflow 會自動停用。
+
+### 過濾條件
+
+| 過濾條件 | 適用的事件 | 行為 |
+| --- | --- | --- |
+| [`branches`，`branches-ignore`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpull_requestpull_request_targetbranchesbranches-ignore) | `push`，`pull_request` | `push` 比對被推送的分支，`pull_request` 比對目標分支 |
+| [`tags`，`tags-ignore`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore) | `push` | 比對被推送的 tag |
+| [`paths`，`paths-ignore`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore) | `push`，`pull_request` | 比對變更的檔案，推送 tag 時不判斷 |
+| [`types`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onevent_nametypes) | 有多種活動的事件，例如 `pull_request` | 限定活動的種類 |
+
+- `push` 只寫 `branches` 時，推送 tag 不觸發。只寫 `tags` 時，推送分支不觸發。兩者都不寫時，兩種推送都觸發。
+- 同一個事件不能同時使用一個過濾條件與它的 `-ignore` 版本。要同時包含與排除時，在 `branches`，`tags` 或 `paths` 中以 `!` 開頭的樣式排除，順序在後的樣式優先。
+- `branches` 與 `paths` 都寫時，兩者都符合才觸發。
+
+樣式的字元見 [Filter pattern cheat sheet](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet)。`*` 不比對 `/`，`**` 比對任何字元。以 `*`，`[` 或 `!` 開頭的樣式要加引號，因為它們在 YAML 中有特殊意義。
+
+## `permissions`
+
+多數項目的值是 `read`，`write` 或 `none`，`write` 包含 `read`。少數項目只支援其中兩個，例如 `id-token` 沒有 `read`，`vulnerability-alerts` 沒有 `write`。寫了任何一項之後，沒有列出的項目都是 `none`。job 的 `permissions` 取代最上層的設定。`permissions: {}` 關閉所有權限。
+
+| 項目 | `write` 允許的動作，例如 |
+| --- | --- |
+| `contents` | 建立 release |
+| `pull-requests` | 在 pull request 加上標籤 |
+| `issues` | 在 issue 留言 |
+| `packages` | 上傳與發布套件 |
+| `actions` | 取消 workflow 的執行 |
+| `pages` | 要求建置 GitHub Pages |
+| `id-token` | 取得 OIDC token，沒有 `read` 這個值 |
+
+完整的項目見 [permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions)。來自 fork 的 `pull_request` 執行時，寫入權限會降為唯讀，除非 repository 開啟了把寫入 token 傳給 pull request 的設定 ([How permissions are calculated](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#how-permissions-are-calculated-for-a-workflow-job))。
+
+## job 的鍵
+
+下表的鍵在 `jobs.<job_id>` 之下。`<job_id>` 以字母或 `_` 開頭，只含英數字，`-` 與 `_`。
+
+| 鍵 | 作用 | 省略時 |
+| --- | --- | --- |
+| [`runs-on`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) | runner 的標籤或群組 | 必要，呼叫 reusable workflow 的 job 除外 |
+| [`needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds) | 必須先成功的 job | 不等待其他 job |
+| [`if`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idif) | 執行的條件，在展開 matrix 之前判斷 | `success()` |
+| [`timeout-minutes`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes) | 執行時間的上限 | 360 |
+| [`permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idpermissions) | 這個 job 的 `GITHUB_TOKEN` 權限 | 最上層的設定 |
+| [`outputs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs) | 給相依的 job 讀取的字串，每個 job 最多 1 MB | 無 |
+| [`strategy.matrix`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrix) | 以變數的組合產生多個 job，每次執行最多 256 個 | 一個 job |
+| [`strategy.fail-fast`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategyfail-fast) | matrix 中一個 job 失敗時取消其餘的 job | `true` |
+| [`strategy.max-parallel`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymax-parallel) | matrix 同時執行的 job 數 | 依可用的 runner 盡量平行 |
+| [`continue-on-error`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontinue-on-error) | job 失敗時 workflow 仍然通過 | job 失敗時 workflow 失敗 |
+| [`environment`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idenvironment) | job 使用的部署環境 | 無 |
+| [`container`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontainer) | 執行步驟的容器映像檔 | 直接在 runner 上執行 |
+| [`services`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idservices) | 與 job 一起啟動的容器，例如資料庫 | 無 |
+| [`uses`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses) | 呼叫 reusable workflow | 執行 `steps` |
+
+## 步驟的鍵
+
+| 鍵 | 作用 |
+| --- | --- |
+| [`uses`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses) | 執行一個 action: `<owner>/<repo>@<ref>`，同一個 repository 的 `./<路徑>` (要先 checkout)，或 `docker://<映像檔>` |
+| [`with`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepswith) | action 的輸入 |
+| [`run`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsrun) | 以 shell 執行的指令，每個 `run` 是新的行程 |
+| [`shell`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell) | 執行 `run` 的 shell |
+| [`working-directory`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsworking-directory) | `run` 的工作目錄 |
+| [`env`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsenv) | 這個步驟的環境變數 |
+| [`id`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsid) | 在 `steps` context 中引用這個步驟的名稱 |
+| [`if`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsif) | 執行的條件 |
+| [`continue-on-error`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepscontinue-on-error) | 步驟失敗時 job 仍然通過 |
+| [`timeout-minutes`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepstimeout-minutes) | 步驟執行時間的上限，必須是正整數 |
+
+### shell
+
+| 設定 | Linux 上實際執行的指令 | 管線中間的指令失敗時 |
+| --- | --- | --- |
+| 沒有指定 | `bash -e {0}`，找不到 bash 時是 `sh -e {0}` | 步驟繼續 |
+| `shell: bash` | `bash --noprofile --norc -eo pipefail {0}` | 步驟失敗 |
+| `shell: sh` | `sh -e {0}` | 步驟繼續 |
+
+`{0}` 是含有 `run` 內容的暫存檔。指令取自 [defaults.run.shell](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#defaultsrunshell)，管線的結束碼見 [Bash 的 Pipelines](https://www.gnu.org/software/bash/manual/html_node/Pipelines.html)。設定了 `container` 的 job 預設使用 `sh` ([container](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontainer))。
+
+## context
+
+context 以 `${{ <context>.<屬性> }}` 讀取，不存在的屬性得到空字串 ([Contexts reference](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts))。
+
+| context | 內容 | 例子 |
+| --- | --- | --- |
+| [`github`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context) | 觸發的事件與這次執行 | `github.event_name`，`github.ref`，`github.sha`，`github.run_id` |
+| [`needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context) | 直接相依的 job 的輸出與結果 | `needs.build.outputs.version`，`needs.build.result` |
+| [`steps`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context) | 同一個 job 中有 `id` 而且已執行的步驟 | `steps.list.outputs.files`，`steps.list.outcome` |
+| [`matrix`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#matrix-context) | 這個 job 的 matrix 變數 | `matrix.file` |
+| [`runner`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#runner-context) | 執行 job 的 runner | `runner.os`，`runner.arch`，`runner.temp` |
+| [`env`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#env-context) | workflow 設定的環境變數 | `env.SERVER` |
+| [`vars`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context) | repository，組織或環境設定的變數 | `vars.REGION` |
+| [`secrets`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#secrets-context) | secret 的值，log 中會遮蔽 | `secrets.GITHUB_TOKEN` |
+| [`inputs`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#inputs-context) | `workflow_dispatch` 或 `workflow_call` 的輸入 | `inputs.version` |
+
+每個鍵能使用的 context 不同，見 [Context availability](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability)。例如 `jobs.<job_id>.if` 只能使用 `github`，`needs`，`vars` 與 `inputs`，不能使用 `secrets` 與 `env`。
+
+pull request 的標題與分支名稱這類由外部決定的值，不要直接寫在 `run` 中，改以 `env` 傳入 ([Script injections](https://docs.github.com/en/actions/concepts/security/script-injections))。
+
+## 運算式的函式
+
+| 函式 | 結果 |
+| --- | --- |
+| [`contains(search, item)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#contains) | 字串含有子字串，或陣列含有元素，不分大小寫 |
+| [`startsWith(s, value)`，`endsWith(s, value)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#startswith) | 比對開頭或結尾，不分大小寫 |
+| [`format(s, v0, …)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#format) | 以值取代 `{0}`，`{1}` |
+| [`join(array, sep)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#join) | 串接陣列，預設以 `,` 分隔 |
+| [`toJSON(value)`，`fromJSON(value)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#fromjson) | 轉成 JSON 字串，或把 JSON 字串轉成值，例如 matrix 的陣列 |
+| [`hashFiles(path, …)`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#hashfiles) | 符合的檔案的 SHA-256，沒有符合的檔案時是空字串 |
+
+運算式中的字串使用單引號。`==` 比較字串時不分大小寫 ([Operators](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators))。`if` 可以省略 `${{ }}`，但以 `!` 開頭的條件要保留它或加上引號，因為 `!` 在 YAML 中有特殊意義。
+
+### 狀態函式
+
+`if` 沒有使用狀態函式時，等於加上 `success()` 的條件 ([Status check functions](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions))。
+
+| 函式 | 在步驟的 `if` 中為 `true` 的情況 |
+| --- | --- |
+| `success()` | 先前的步驟都成功 |
+| `failure()` | 先前任何一個步驟失敗。在 job 的 `if` 中，則是任何一個上游的 job 失敗 |
+| `cancelled()` | workflow 被取消 |
+| `always()` | 一律為 `true`，包括被取消時 |
+
+取消 workflow 時，使用 `always()` 的步驟仍然執行。只想在成功與失敗時都執行，官方建議用 `!cancelled()` ([always](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#always))。
+
+## 環境檔案
+
+步驟把內容附加到下列變數指向的檔案，將值傳給後面的步驟 ([Environment files](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#environment-files))。
+
+| 變數 | 寫入的內容 | 作用 |
+| --- | --- | --- |
+| `GITHUB_OUTPUT` | `<名稱>=<值>` | 步驟的輸出，以 `steps.<id>.outputs.<名稱>` 讀取 |
+| `GITHUB_ENV` | `<名稱>=<值>` | 後面步驟的環境變數，寫入的步驟自己看不到新值 |
+| `GITHUB_PATH` | 一個目錄 | 加到後面步驟的 `PATH` 開頭 |
+| `GITHUB_STEP_SUMMARY` | Markdown | 顯示在執行的摘要頁，每個步驟最多 1 MiB |
+
+多行的值以分隔符包住: 第一行是 `<名稱><<<分隔符>`，接著是內容，最後一行是分隔符。內容中不能有一行與分隔符相同，否則值會提早結束，後面的內容可以再設定其他變數。內容由外部決定時，例如 pull request 的說明，不要使用這個格式，改寫入檔案 ([Multiline strings](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#multiline-strings))。`echo "::error::<訊息>"` 在 log 印出錯誤並建立 annotation，它不會讓步驟失敗，要另外以非 `0` 的結束碼結束。
+
+## concurrency
+
+| 鍵 | 值 | 行為 |
+| --- | --- | --- |
+| `group` | 字串或運算式，不分大小寫 | 同一個 repository 中同名的執行不同時進行 |
+| `cancel-in-progress` | `true`，`false` 或運算式 | `true` 取消正在執行的那一次，再開始新的 |
+| `queue` | `single` 或 `max` | `single` 是預設值，只保留一個等待中的執行，新的取代舊的。`max` 最多保留 100 個，不能與 `cancel-in-progress: true` 一起使用。actionlint 1.7.12 還不認得這個欄位，會回報錯誤 |
+
+`concurrency` 也可以寫在 job 中，限制單一 job。來源: [concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency)。
