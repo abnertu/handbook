@@ -118,6 +118,8 @@ const UNLINTED = {
 	'.gitattributes': 'a list of Git attributes',
 	'.gitignore': 'a list of ignored paths',
 	'.nvmrc': 'a Node.js version',
+	LICENSE: 'a standard license text',
+	'LICENSE-CONTENT': 'a standard license text',
 	'.prettierignore': 'a list of ignored paths',
 	'package-lock.json': 'written by npm',
 };

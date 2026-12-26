@@ -8,6 +8,10 @@
 # Written by npm.
 package-lock.json
 
+# Standard license texts, kept as published.
+LICENSE
+LICENSE-CONTENT
+
 # Line lists with no language formatter.
 .editorconfig
 .gitattributes
