@@ -1,0 +1,80 @@
+---
+title: job 之間的狀態
+description: 說明 job 為什麼從乾淨的環境開始，cache，artifact 與變數各自保留什麼，以及 cache 的 key 設計不當時會發生什麼。
+sidebar:
+  order: 2
+---
+
+一個 job 寫入的檔案，下一個 job 預設看不到。GitHub-hosted runner 為每個 job 準備新的執行環境 ([Choosing GitHub-hosted runners](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job#choosing-github-hosted-runners))。GitLab 的 Docker executor 讓每個 job 在各自的容器中執行 ([Docker executor](https://docs.gitlab.com/runner/executors/docker/))。要留下的檔案必須在設定中宣告。
+
+## 從乾淨的環境開始
+
+在乾淨的環境中，前一個 job 安裝的工具或改過的檔案不會影響下一個 job，所以重新執行單獨一個 job 時，不必先重現之前的順序。代價是每個 job 都要重新取得原始碼與相依，cache 就是用來減少這個代價。
+
+乾淨的程度依 runner 而不同。GitLab 的 Git strategy 是 `fetch` 時，runner 沿用上一次的工作目錄，再以 `git clean` 清除 job 留下的變更，預設的參數是 `-ffdx` ([Git strategy](https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy)，[Git clean flags](https://docs.gitlab.com/ci/runners/configure_runners/#git-clean-flags))。這只清理工作目錄。Shell executor 直接在主機上執行 job，job 之間的隔離有限 ([The Shell executor](https://docs.gitlab.com/runner/executors/shell/))，寫在工作目錄以外的檔案可能留給下一個 job。GitHub 的 self-hosted runner 也不要求每個 job 都有乾淨的環境 ([Self-hosted runners](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners))。job 在這種 runner 上成功，換到容器中卻失敗時，先找它用到但沒有宣告的檔案。
+
+## 三種保留狀態的方式
+
+| 方式 | 保留什麼 | 誰會讀到 | 不存在時 |
+| --- | --- | --- | --- |
+| cache | 可以重新取得的檔案，例如下載的相依 | 之後使用相同 key 的 job，包括其他 pipeline | job 重新取得，結果相同 |
+| artifact | job 的產出，例如執行檔與測試報告 | 同一個 pipeline 後面的 job，以及下載它的人 | 過期或被刪除時，需要它的 GitLab job 失敗。從來沒有產生時，job 仍然執行 |
+| 變數 | 一個短的值，例如算出來的版本號 | 後面的 job | 需要它的 job 要自己檢查值是否存在 |
+
+判斷時問一個問題: 這些檔案不見了，pipeline 的結果會不會改變? 不會改變就用 cache，會改變就用 artifact。GitHub 的文件也以同一條界線區分兩者: 沒有 cache 時，job 應該都能重新下載或產生這些檔案 ([Artifacts versus dependency caching](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts#artifacts-versus-dependency-caching))。
+
+傳遞變數時，GitLab 使用 [dotenv 報告](https://docs.gitlab.com/ci/variables/dotenv_variables/#pass-variables-to-later-jobs)，GitHub Actions 使用 [job 的 `outputs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs)。
+
+## cache 可以消失
+
+兩個平台都不保證 cache 存在。GitLab 的文件說明 cache 是最佳化，不保證每次都有效 ([Availability of the cache](https://docs.gitlab.com/ci/caching/#availability-of-the-cache))。它預設存在 runner 的主機上，job 換到另一台主機就找不到。GitHub 移除超過 7 天沒有存取的 cache，repository 的 cache 總量超過上限 (預設 10 GB) 時，從最久沒有存取的開始刪除 ([Usage limits and eviction policy](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#usage-limits-and-eviction-policy))。
+
+所以用到 cache 的 job 要在沒有 cache 時也能成功。常見的錯誤是一個 job 安裝相依並寫入 cache，下一個 job 不安裝，直接使用還原的目錄。cache 存在時一切正常，換了 runner 或清除 cache 之後，第二個 job 才失敗，而那時的 commit 與失敗無關。修正的方式是讓每個 job 都執行安裝，cache 命中時安裝自然只需要沿用檔案。
+
+確認的方法是清除 cache 後執行一次 pipeline。GitLab 在 **Build** > **Pipelines** 提供 **Clear runner caches**，它改變 cache 的名稱，不刪除舊的檔案 ([Clear the cache manually](https://docs.gitlab.com/ci/caching/#clear-the-cache-manually))。
+
+## artifact 是 pipeline 的產出
+
+artifact 屬於產生它的 job，由平台保存，不受 job 換到哪台主機影響。後面的 job 讀到的是同一個 pipeline 的產出，不是某一次較早執行的結果，所以測試與發布可以使用同一份建置結果，不必重新建置。以 artifact 傳遞檔案的完整步驟見 [練習 1](/handbook/zh-tw/ci/pipeline-config/labs/01-first-gitlab-pipeline/)。
+
+artifact 有期限。GitLab 預設 30 天後過期 ([Artifacts](https://docs.gitlab.com/ci/caching/#artifacts))，但每個 ref 最新的 pipeline 與最近一條成功的 pipeline 的 artifact 預設會保留 ([Keep artifacts from most recent successful jobs](https://docs.gitlab.com/ci/jobs/job_artifacts/#keep-artifacts-from-most-recent-successful-jobs))。GitHub 預設保留 90 天 ([Removing workflow artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/remove-workflow-artifacts))。GitLab 的 job 需要的 artifact 過期或被刪除時，job 會失敗。前面的 job 沒有產生任何 artifact，或是沒有執行的手動 job 時，後面的 job 仍然執行，也沒有錯誤 ([dependencies](https://docs.gitlab.com/ci/yaml/#dependencies))。缺少產出與缺少 cache 不同，它是錯誤，所以使用產出的 job 要自己檢查檔案是否存在，例如以 `test -s` 檢查。
+
+期限也說明 artifact 不適合當成發布的位置。GitLab 建議把有版本的發布檔案放在 package registry ([Choose job artifacts or a package registry](https://docs.gitlab.com/ci/jobs/job_artifacts/#choose-job-artifacts-or-a-package-registry))。
+
+## key 決定 cache 是否正確
+
+key 是 cache 的內容與輸入之間唯一的連結。平台只比對 key，不檢查 cache 的內容是否符合目前的 commit。
+
+### 漏掉輸入
+
+key 是固定的字串，或沒有包含 lockfile 時，lockfile 改了，key 仍然相同，job 還原的是舊的相依。工具會自己比對版本時，這只是多下載一些檔案。工具看到目錄存在就直接使用時，job 會以舊的相依通過測試。
+
+兩個平台的後果不同。GitHub 的 cache 建立後不能改內容 ([Dependency caching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching))，所以漏掉輸入的 key 會一直還原第一次儲存的內容，直到它被移除。GitLab 的 cache 可以覆寫，最後一個儲存的 job 決定下一個 job 讀到什麼，結果因此取決於 job 執行的順序。
+
+作業系統，處理器架構與工具的版本也是輸入。cache 中有編譯過的檔案時，在另一個架構上可能無法執行 ([Archive and extraction workflow](https://docs.gitlab.com/ci/caching/#archive-and-extraction-workflow))，所以 key 要包含它們。
+
+### 包含不相關的輸入
+
+key 含有 commit SHA 或 pipeline 的編號時，只有同一個 commit 或同一條 pipeline 的 job 能命中。之後的 commit 都從沒有 cache 開始，付出儲存的時間，卻沒有省下下載。key 只應該在 cache 的內容需要改變時改變，lockfile 的雜湊就是這樣的值。
+
+相依無法由 lockfile 描述時，可以刻意使用每次不同的 key，再以前綴還原最近的一份。GitHub 的 `restore-keys` 提供前綴比對 ([Cache key matching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#cache-key-matching))。還原的內容與目前的輸入不完全相符，所以只用於會自己補上差異的工具。GitLab 的 [`cache:fallback_keys`](https://docs.gitlab.com/ci/yaml/#cachefallback_keys) 也提供備用的 key，但比對的是完整的 key，不是前綴。
+
+### 不同內容使用相同的 key
+
+GitLab 的兩個 job 使用相同的 key 但 `paths` 不同時，會互相覆寫對方的 cache ([Cache mismatch example 1](https://docs.gitlab.com/ci/caching/#cache-mismatch-example-1))。沒有寫 `cache:key` 的 job 都使用 `default` 這個 key ([cache:key](https://docs.gitlab.com/ci/yaml/#cachekey))，所以兩個沒有設定 key 的 job 就會互相覆寫。內容不同的 cache 要使用不同的 key。
+
+## 誰可以寫入
+
+cache 的內容沒有簽章，還原它的 job 可能執行其中的檔案 ([Best practices for using caches securely](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#best-practices-for-using-caches-securely))。任何能寫入 cache 的 job，都能影響之後讀取它的 job。平台因此限制分支之間的共用: GitLab 預設讓 protected 與未受保護的分支使用不同的 cache，但 Maintainer 或 Owner 啟動的 pipeline 在任何分支上都使用 protected 的那一份 ([Cache key names](https://docs.gitlab.com/ci/caching/#cache-key-names))。所以 Maintainer 還沒有合併的分支也能寫入預設分支會讀取的 cache。GitHub 的分支能讀取預設分支的 cache，預設分支不能讀取其他分支的 cache ([Restrictions for accessing a cache](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache))。
+
+只讓預設分支的 pipeline 寫入，cache 的內容就來自預設分支上的程式碼。代價是改變 lockfile 的分支在合併之前都不會命中。這個限制寫在設定檔中，能修改設定檔的分支也能改掉它，所以它不能取代平台對分支的隔離。
+
+密碼與 token 不要放進 cache 的路徑。在 GitHub，能對 repository 開 pull request 的人就能讀取預設分支的 cache ([Best practices for using caches securely](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#best-practices-for-using-caches-securely))。
+
+## 什麼時候不要用
+
+- 重新取得相依的時間比還原與儲存更短時，不要用 cache。壓縮，解壓縮與傳輸 cache 都要時間。
+- 發布用的建置不要還原由未審查的程式碼寫入的 cache。少了 cache 只是比較久，用到被改過的 cache 會把問題帶進發布的檔案。
+- 後面的 job 沒有使用，也沒有人會下載的檔案，不要存成 artifact。GitLab 的 job 預設下載前面 stage 的全部 artifact ([artifacts](https://docs.gitlab.com/ci/yaml/#artifacts))，多餘的檔案讓每個後面的 job 都多一段下載時間。
+
+設定的步驟，以及證明 cache 命中的方法，見 [使用 cache 與 artifact](/handbook/zh-tw/ci/pipeline-config/guides/cache-and-artifacts/)。

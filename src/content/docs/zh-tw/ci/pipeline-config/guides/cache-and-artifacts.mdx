@@ -1,0 +1,422 @@
+---
+title: 使用 cache 與 artifact
+description: 以 lockfile 產生 cache 的 key，把還原與儲存分開，只在預設分支寫入 cache，並設定 artifact 的保留期限。
+sidebar:
+  label: Cache 與 artifact
+  order: 3
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行，取代 2 個讀者自訂值
+:::
+
+job 每次重新下載相依套件，pipeline 的時間就花在取得沒有改變的檔案。cache 保留這些檔案，代價是每個 job 多了還原與儲存的時間，而且設定錯誤時 job 會用到過時的檔案。job 不靠 cache 也要能得到相同的結果，做不到時先修正 job，不要加 cache。
+
+cache 與 artifact 的差別與選擇方式見 [job 之間的狀態](/handbook/zh-tw/ci/pipeline-config/concepts/state-between-jobs/)。
+
+## 先決條件
+
+- 一個 GitLab 專案，你在其中有 Maintainer 角色，預設分支是 `main`，而且是 protected 分支。
+- 一個使用 Docker executor 的 runner，會執行沒有 tag 的 job。cache 存在 runner 的主機上，所以本指南只用一個 runner。多個 runner 共用 cache 的設定見 [快取與 artifacts](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
+- 第 5 步需要 `curl`，3.11 以上的 `python3`，以及一個 scope 是 `read_api` 的 token。優先使用這個專案的 [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/)，角色選 Reporter。GitLab.com 的 project access token 需要 Premium 或 Ultimate，Free 方案改用 [personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/)，把到期日設成幾天後。它能讀取你可以存取的所有專案。
+
+{/* lab: hook=ready-runner */}
+
+## 1. 準備 lockfile 與安裝腳本
+
+建立工作目錄:
+
+```sh
+mkdir -p ~/cache-demo/.github/workflows
+cd ~/cache-demo
+```
+
+lockfile 的每一行是一個相依的名稱，版本與 SHA-256:
+
+{/* lab: file=/home/lab/cache-demo/deps.lock */}
+
+```text title="deps.lock"
+alpha 1.4.0 095bd64bc107aa9970aa6a7e3d1819501c859fa405a5c99fae9a17dce17d080b
+beta 2.1.0 1f588bab7babec7c24851641d1bfed44983cf1729f2ad2fda12b45f826b62f38
+```
+
+下列腳本代替套件管理工具，讓範例不依賴外部的套件來源。它以 `printf` 產生檔案，真正的工具在這裡下載:
+
+{/* lab: file=/home/lab/cache-demo/fetch-deps.sh */}
+
+```sh title="fetch-deps.sh"
+#!/bin/sh
+# Stands in for a package manager: makes .deps match deps.lock.
+set -eu
+mkdir -p .deps
+rm -rf .deps.new
+mkdir .deps.new
+
+while read -r name version sum; do
+  file="$name-$version"
+
+  if [ -f ".deps/$file" ] && echo "$sum  .deps/$file" | sha256sum -c >/dev/null 2>&1; then
+    echo "reuse $name $version"
+    mv ".deps/$file" .deps.new/
+    continue
+  fi
+
+  echo "fetch $name $version"
+  printf '%s %s\n' "$name" "$version" >".deps.new/$file"
+  echo "$sum  .deps.new/$file" | sha256sum -c >/dev/null
+done <deps.lock
+
+rm -rf .deps
+mv .deps.new .deps
+```
+
+腳本每次都執行，不論 cache 有沒有命中。已經存在的檔案要符合 lockfile 的 SHA-256 才會移到新的目錄，lockfile 沒有列出的檔案會被丟棄。所以 cache 是空的，不完整，內容錯誤或多出檔案時，結果都相同，只差在印出 `fetch` 或 `reuse`。
+
+## 2. 以 lockfile 產生 key，並證明命中
+
+{/* lab: file=/home/lab/cache-demo/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+default:
+  image: docker.io/library/alpine:3.22
+
+test:
+  timeout: 10 minutes
+  cache:
+    key:
+      files:
+        - deps.lock
+    paths:
+      - .deps/
+  script:
+    - sh fetch-deps.sh
+    - test -s .deps/alpha-1.4.0
+```
+
+[`cache:key:files`](https://docs.gitlab.com/ci/yaml/#cachekeyfiles) 由 `deps.lock` 的內容算出 key。內容相同的 lockfile 在不同的分支與 pipeline 得到相同的 key。
+
+把三個檔案 commit 並推送到 `main`。第一個 pipeline 沒有 cache 可用。
+
+{/* lab: hook=pipeline ci=/home/lab/cache-demo/.gitlab-ci.yml files="deps.lock=/home/lab/cache-demo/deps.lock|fetch-deps.sh=/home/lab/cache-demo/fetch-deps.sh" jobs="test:success" trace="Checking cache for 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected...|Failed to extract cache|fetch alpha 1.4.0|fetch beta 2.1.0|Created cache" id=first-miss */}
+
+`test` 的 log 依序有下列幾行，其他的行沒有列出:
+
+```text
+Checking cache for 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected...
+Failed to extract cache
+fetch alpha 1.4.0
+fetch beta 2.1.0
+Created cache
+```
+
+`Failed to extract cache` 在這裡代表還沒有這個 key 的 cache，job 仍然成功。中間的 40 個字元由 `deps.lock` 的內容算出，前後的 `0_deps-` 與 `-protected` 由 GitLab 加上，第 4 步說明後者的影響。
+
+不改任何檔案，在 **Build** > **Pipelines** 選擇 **New pipeline**，對 `main` 再執行一次 pipeline，log 中有:
+
+{/* lab: hook=pipeline last=yes again=yes jobs="test:success" trace="Checking cache for 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected...|Successfully extracted cache|reuse alpha 1.4.0|reuse beta 2.1.0" id=second-hit */}
+
+```text
+Checking cache for 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected...
+Successfully extracted cache
+reuse alpha 1.4.0
+reuse beta 2.1.0
+```
+
+key 相同，runner 還原了 cache，腳本沒有再取得任何檔案。判斷命中要看這兩件事: runner 印出 `Successfully extracted cache`，而且安裝步驟真的沿用了檔案。只有前者時，可能是 `paths` 與工具實際使用的目錄不同，cache 還原了卻沒有用到。
+
+## 3. 分開還原與儲存，只在預設分支寫入
+
+上一步的 job 使用預設的 `pull-push`: 開始時還原，結束時儲存。每個分支的每個 job 都能寫入 cache，寫入的時間也算在每個 job 上。[`cache:policy`](https://docs.gitlab.com/ci/yaml/#cachepolicy) 把兩者分開: `pull` 只還原，`push` 只儲存。
+
+把 `.gitlab-ci.yml` 換成下列內容。只有 `save-deps` 寫入 cache，而 `rules` 讓它只在預設分支出現:
+
+{/* lab: file=/home/lab/cache-demo/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+stages:
+  - prepare
+  - test
+  - build
+
+default:
+  image: docker.io/library/alpine:3.22
+
+.deps:
+  timeout: 10 minutes
+  cache:
+    key:
+      files:
+        - deps.lock
+    paths:
+      - .deps/
+    policy: pull
+
+save-deps:
+  extends: .deps
+  stage: prepare
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  cache:
+    policy: push
+  script:
+    - sh fetch-deps.sh
+
+test:
+  extends: .deps
+  stage: test
+  script:
+    - sh fetch-deps.sh
+    - test -s .deps/alpha-1.4.0
+
+build:
+  extends: .deps
+  stage: build
+  script:
+    - sh fetch-deps.sh
+    - mkdir -p dist
+    - cat .deps/* >dist/app.txt
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+```
+
+`save-deps` 的 `cache` 只寫 `policy`，`key`，`paths` 與 `timeout` 由 [`extends`](https://docs.gitlab.com/ci/yaml/#extends) 從 `.deps` 合併進來，所以寫入與讀取的 key 不會不一致。`policy: push` 讓這個 job 從空的 `.deps/` 開始，寫入的 cache 只含目前 lockfile 的檔案。代價是預設分支的每個 pipeline 都重新取得一次相依。
+
+把變更推送到新的分支 `split-cache`。
+
+{/* lab: hook=pipeline ci=/home/lab/cache-demo/.gitlab-ci.yml branch=split-cache jobs="test:success|build:success" absent="save-deps" id=branch-jobs */}
+
+{/* lab: hook=pipeline last=yes branch=split-cache job=test trace="Successfully extracted cache|reuse alpha 1.4.0|reuse beta 2.1.0|Not uploading cache 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected due to policy" id=branch-pull */}
+
+分支的 pipeline 只有 `test` 與 `build`，沒有 `save-deps`。`test` 還原了 `main` 在第 2 步寫入的 cache，結束時不寫回:
+
+```text
+Successfully extracted cache
+reuse alpha 1.4.0
+reuse beta 2.1.0
+Not uploading cache 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected due to policy
+```
+
+把 `split-cache` 合併到 `main`。這次三個 job 都執行。
+
+{/* lab: hook=pipeline ci=/home/lab/cache-demo/.gitlab-ci.yml jobs="save-deps:success|test:success|build:success" id=main-jobs */}
+
+{/* lab: hook=pipeline last=yes job=save-deps trace="Not downloading cache 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected due to policy|fetch alpha 1.4.0|fetch beta 2.1.0|Created cache" id=main-push */}
+
+{/* lab: hook=pipeline last=yes job=test trace="Successfully extracted cache|reuse alpha 1.4.0|reuse beta 2.1.0" id=main-pull */}
+
+`save-deps` 不還原，重新取得兩個相依後寫入:
+
+```text
+Not downloading cache 0_deps-97cc7a7e55bc952eb7b622d4138743494980ccaa-protected due to policy
+fetch alpha 1.4.0
+fetch beta 2.1.0
+Created cache
+```
+
+`test` 與 `build` 在後面的 stage，各自還原這份 cache。兩者放在不同的 stage 是刻意的: Docker executor 的本機 cache 放在 volume 中，而 volume 只在同一個專案的同一個併發編號之間保留 ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage))。同時執行的 job 使用不同的編號，其中一個可能找不到 `save-deps` 寫入的 cache。需要平行執行時，依 [官方文件](https://docs.gitlab.com/ci/caching/#concurrent-runners-missing-local-cache) 使用分散式 cache 或共用的主機目錄。
+
+## 4. 改變 lockfile
+
+把 `beta` 升級到 2.2.0:
+
+{/* lab: file=/home/lab/cache-demo/deps.lock */}
+
+```text title="deps.lock"
+alpha 1.4.0 095bd64bc107aa9970aa6a7e3d1819501c859fa405a5c99fae9a17dce17d080b
+beta 2.2.0 71a07fe9172860076a2374e0c29f4e1564de2f12edad27ae6c475442e074c8da
+```
+
+推送到新的分支 `update-beta`，再對這個分支執行第二次 pipeline。
+
+{/* lab: hook=pipeline ci=/home/lab/cache-demo/.gitlab-ci.yml files="deps.lock=/home/lab/cache-demo/deps.lock" branch=update-beta jobs="test:success|build:success" absent="save-deps" id=new-key-jobs */}
+
+{/* lab: hook=pipeline last=yes branch=update-beta job=test trace="Checking cache for 0_deps-fb8142dd1cc1e1645c88f614b2d7faf67f9f3cec-protected...|Failed to extract cache|fetch alpha 1.4.0|fetch beta 2.2.0" id=new-key-miss */}
+
+{/* lab: hook=pipeline last=yes again=yes branch=update-beta job=test trace="Checking cache for 0_deps-fb8142dd1cc1e1645c88f614b2d7faf67f9f3cec-protected...|Failed to extract cache|fetch alpha 1.4.0|fetch beta 2.2.0" id=new-key-miss-again */}
+
+兩次的 `test` 都印出下列幾行:
+
+```text
+Checking cache for 0_deps-fb8142dd1cc1e1645c88f614b2d7faf67f9f3cec-protected...
+Failed to extract cache
+fetch alpha 1.4.0
+fetch beta 2.2.0
+```
+
+lockfile 改了，key 就改了，舊的 cache 不會被誤用。沒有改變的 `alpha` 也要重新取得，因為整個 key 都沒有命中。第二次仍然沒有命中，證明分支沒有寫入 cache。這是只在預設分支寫入的代價: 改變 lockfile 的分支在合併之前每次都重新取得。
+
+合併到 `main` 之後，`save-deps` 寫入新的 key，後面的 job 命中。`test` 的 log 有:
+
+{/* lab: hook=pipeline ci=/home/lab/cache-demo/.gitlab-ci.yml files="deps.lock=/home/lab/cache-demo/deps.lock" jobs="save-deps:success|test:success|build:success" id=merged-jobs */}
+
+{/* lab: hook=pipeline last=yes job=test trace="Checking cache for 0_deps-fb8142dd1cc1e1645c88f614b2d7faf67f9f3cec-protected...|Successfully extracted cache|reuse alpha 1.4.0|reuse beta 2.2.0" id=merged-hit */}
+
+```text
+Checking cache for 0_deps-fb8142dd1cc1e1645c88f614b2d7faf67f9f3cec-protected...
+Successfully extracted cache
+reuse alpha 1.4.0
+reuse beta 2.2.0
+```
+
+:::caution[Developer 的分支讀不到預設分支的 cache]
+GitLab 預設把 cache 分成兩份。protected 分支與 tag 的 pipeline，以及 Maintainer 或 Owner 啟動的 pipeline，使用 `-protected` 後綴。其他 pipeline 使用 `-non_protected` ([Cache key names](https://docs.gitlab.com/ci/caching/#cache-key-names))。本指南的分支都由 Maintainer 推送，所以命中。Developer 推送到未受保護的分支時，key 的後綴不同，而上面的設定從不寫入 `-non_protected`，所以每次都不會命中。
+:::
+
+有 Developer 推送分支時，從下列兩種作法選一種:
+
+- 讓未受保護的分支寫入自己的 cache，也就是在分支的 job 使用 `pull-push`。`cache:policy` 接受變數，所以能以 `rules:variables` 依分支設定不同的值，寫法見 [Use a variable to control a job's cache policy](https://docs.gitlab.com/ci/caching/examples/#use-a-variable-to-control-a-jobs-cache-policy)。Developer 寫入的 cache 帶 `-non_protected` 後綴，預設分支的 pipeline 讀不到。Maintainer 的分支仍然會寫入 `-protected` 的 cache。這種作法保留了 GitLab 的隔離，優先選它。
+- 關閉 **Use separate caches for protected branches**，讓所有分支共用一份 cache。能推送分支的人也能修改 `.gitlab-ci.yml`，把 `policy` 改成 `push`，寫入預設分支會讀取的 cache。官方文件只建議在高度信任所有 Developer 時關閉 ([Use the same cache for all branches](https://docs.gitlab.com/ci/caching/#use-the-same-cache-for-all-branches))。
+
+## 5. 設定 artifact 的保留期限
+
+第 3 步的 `build` 以 `artifacts:paths` 把 `dist/` 存成 artifact，並以 `expire_in: 1 week` 保留一週。沒有寫 [`expire_in`](https://docs.gitlab.com/ci/yaml/#artifactsexpire_in) 時使用 instance 的設定，預設是 [30 天](https://docs.gitlab.com/ci/caching/#artifacts)。期限從 artifact 上傳時開始計算。期限要比 pipeline 中最後一個使用它的 job 晚，包括等待手動執行的 job，否則那個 job 會因為 artifact 過期而失敗。
+
+以 API 確認 GitLab 記錄的期限。`GITLAB_URL` 是 GitLab 的網址，`PROJECT` 是專案路徑，其中的 `/` 寫成 `%2F`:
+
+{/* lab: replace="https://gitlab.example.com http://gitlab.example.com example%2Fcache-demo root%2Flab" */}
+
+```sh
+GITLAB_URL=https://gitlab.example.com
+PROJECT=example%2Fcache-demo
+```
+
+{/* lab: hook=api-token */}
+
+單獨執行下列指令並輸入 token，輸入的內容不會顯示:
+
+{/* lab: stdin=@secret:api-token */}
+
+```sh
+read -rs GITLAB_TOKEN
+```
+
+token 從標準輸入交給 `curl`，不會出現在指令參數中:
+
+{/* lab: id=expiry */}
+
+```sh
+printf 'PRIVATE-TOKEN: %s\n' "$GITLAB_TOKEN" |
+  curl --fail --silent --show-error --header @- \
+    --output jobs.json "$GITLAB_URL/api/v4/projects/$PROJECT/jobs"
+unset GITLAB_TOKEN
+python3 - <<'PY'
+import json
+from datetime import datetime
+
+job = next(job for job in json.load(open("jobs.json")) if job["name"] == "build")
+finished, expires = (datetime.fromisoformat(job[key]) for key in ("finished_at", "artifacts_expire_at"))
+print("days until expiry:", round((expires - finished).total_seconds() / 86400))
+PY
+```
+
+```text
+days until expiry: 7
+```
+
+確認後在 GitLab 撤銷這個 token。
+
+到期不一定代表刪除。GitLab 預設保留每個分支與 tag 最新一條 pipeline 的 artifact，不受 `expire_in` 影響。最新的 pipeline 沒有成功時，也保留最近一條成功的 ([Keep artifacts from most recent successful jobs](https://docs.gitlab.com/ci/jobs/job_artifacts/#keep-artifacts-from-most-recent-successful-jobs))。這個設定在 **Settings** > **CI/CD** > **Artifacts**。分支很多而 artifact 很大時，它會占用大量空間。
+
+要長期提供下載的版本不要依賴 `expire_in: never`，改放到 [package registry](https://docs.gitlab.com/ci/jobs/job_artifacts/#choose-job-artifacts-or-a-package-registry)。
+
+## 6. 在 GitHub Actions 寫出相同的流程
+
+`actions/cache` 在步驟執行時還原，沒有命中時在 job 成功結束後自動儲存 ([Cache hits and misses](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#cache-hits-and-misses))。[`actions/cache/restore`](https://github.com/actions/cache/blob/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/restore/README.md) 與 [`actions/cache/save`](https://github.com/actions/cache/blob/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/save/README.md) 把兩者拆成兩個步驟，儲存的步驟就能加上條件。下列 workflow 以 actionlint 檢查，並以 [act](https://github.com/nektos/act) 0.2.99 在本機執行過 `push` 事件，除了上傳 artifact 的步驟，其他步驟都通過。這個版本的 act 不支援 workflow 中的 `upload-artifact` 版本。這個 workflow 沒有在 GitHub 上執行:
+
+{/* lab: file=/home/lab/cache-demo/.github/workflows/build.yml check=actionlint */}
+
+```yaml title=".github/workflows/build.yml"
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Dependencies
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: deps-${{ runner.os }}-${{ hashFiles('deps.lock') }}
+
+      - name: Fetch Missing Dependencies
+        run: sh fetch-deps.sh
+
+      - name: Save Dependencies
+        if: github.ref == 'refs/heads/main' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          cat .deps/* >dist/app.txt
+
+      - name: Upload the Build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+```
+
+{/* lab: hook=act id=act-build workflow=/home/lab/cache-demo/.github/workflows/build.yml event=push status=failed failed-step="Upload the Build" files="deps.lock=/home/lab/cache-demo/deps.lock|fetch-deps.sh=/home/lab/cache-demo/fetch-deps.sh" trace="fetch alpha 1.4.0|fetch beta 2.2.0" */}
+
+| 項目 | GitLab | GitHub Actions |
+| --- | --- | --- |
+| 由 lockfile 產生 key | `cache:key:files` | [`hashFiles()`](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#hashfiles) |
+| 只還原 | `policy: pull` | `actions/cache/restore` |
+| 只儲存 | `policy: push` | `actions/cache/save` |
+| 只在預設分支寫入 | `save-deps` 的 `rules` | 儲存步驟的 `if` |
+| artifact 期限 | `expire_in: 1 week` | `retention-days: 7` |
+
+有兩處不能逐行對應:
+
+- GitHub 的 cache 建立後不能改內容，只能以新的 key 建立新的 cache ([Dependency caching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching))。所以儲存步驟先檢查 `cache-hit`，已經有這個 key 時就略過。這個 workflow 不需要另一個 job 專門寫入。
+- 分支與 pull request 都能還原預設分支的 cache，不受推送者的角色影響。pull request 自己建立的 cache 則只有同一個 pull request 重新執行時能還原 ([Restrictions for accessing a cache](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache))，所以在 pull request 中寫入的 cache 對其他分支沒有用處，卻一樣占用 repository 的 cache 空間。
+
+`if-no-files-found` 的預設值是 `warn`: 沒有找到檔案時只印出警告，步驟仍然成功 ([upload-artifact](https://github.com/actions/upload-artifact/blob/cf430e030ddbb5b0abf93d22962f4752f3646cd9/README.md))。設為 `error` 之後，建置沒有產生檔案時 job 會失敗。
+
+### 沒有 lockfile 時
+
+Nacre 的 [`test-deployment-lifecycle.yml`](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 在容器中安裝 Arch Linux 的套件，並以 cache 保存下載的套件檔。它的 key 是 `container-packages-${{ github.run_id }}`，每次新的執行都不同，所以不會完全命中。`restore-keys: container-packages-` 以前綴找到最近一次的 cache，已經下載過的套件就不必再下載。
+
+這種 key 每次都寫入一份新的 cache，所以它只在 `main` 的 push 與排程執行時儲存，並在儲存後刪除較舊的項目。它適合會自己檢查檔案並補上缺少部分的工具。工具不檢查就使用目錄中的檔案時，前綴比對會帶來過時的內容。
+
+## cache 讓建置變慢的情況
+
+cache 省下的是取得相依的時間，付出的是還原與儲存的時間。runner 在 script 之前解壓縮 `cache.zip`，在 script 之後把 `paths` 壓縮成 `cache.zip` ([Archive and extraction workflow](https://docs.gitlab.com/ci/caching/#archive-and-extraction-workflow))，使用分散式 cache 時還要經過網路下載與上傳。下列情況中，付出的可能比省下的多:
+
+- 相依從同一個網路內的套件來源取得，下載的距離與還原分散式 cache 相同。cache 沒有省下傳輸，還多了壓縮與解壓縮。
+- `paths` 收進 job 用不到的檔案，例如其他版本的相依或建置的中間結果。每次還原與儲存都要處理全部的檔案。
+- key 幾乎每次都不同，例如含有 commit SHA。每個 commit 的第一個 job 都查詢失敗，重新取得，再壓縮一份之後的 commit 不會讀取的 cache。
+- 很多 job 以預設的 `pull-push` 使用同一個 key。每個 job 結束時都處理一次儲存，內容卻相同。第 3 步的 `pull` 去掉這段時間。
+
+本指南的每個相依不到 20 bytes，比較時間沒有意義，所以沒有測量。在自己的專案中比較時，在一個分支把 job 的 cache 設為 [`cache: []`](https://docs.gitlab.com/ci/caching/#disable-cache-for-specific-jobs)，與命中時的同一個 job 比較整個 job 的時間。只比較安裝指令的時間會漏掉還原與儲存。
+
+## 下一步
+
+- 閱讀 [job 之間的狀態](/handbook/zh-tw/ci/pipeline-config/concepts/state-between-jobs/)，了解 key 設計不當的後果。
+- 閱讀 [快取與 artifacts](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)，了解 runner 把 cache 存在哪裡，以及如何清理。
