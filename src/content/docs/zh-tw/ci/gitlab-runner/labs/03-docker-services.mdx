@@ -1,91 +1,221 @@
 ---
 title: "練習 3: Docker executor 與 services"
-description: 用 Docker executor 執行需要資料庫的測試，觀察 helper，build 與 service 容器，並啟用每個 job 獨立的網路。
+description: 讓 job 連線到 PostgreSQL service，找出 runner 為一個 job 建立的容器，再比較預設網路與每個 job 專屬的網路。
 sidebar:
   label: "3. Docker 與 services"
   order: 3
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
+  requires:
+    - ci/gitlab-runner/labs/01-register-runner
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
 :::
+
+一個使用 service 的 job 不只有一個容器: build 容器執行 `script`，每個 service 各有一個容器，helper 容器處理原始碼，cache 與 artifact。在預設的網路中，build 容器能以名稱找到 service，service 卻不能以名稱找到 build 容器。這個練習在 job 執行時從主機觀察這些容器，再啟用 `FF_NETWORK_PER_BUILD`，讓兩邊都能解析對方的名稱。
 
 ## 目標
 
 完成後你能:
 
 - 讓 job 使用 PostgreSQL service，並以別名連線。
-- 在 runner 主機上找出一個 job 建立的所有容器。
-- 啟用 `FF_NETWORK_PER_BUILD`，並說明它解決的問題。
+- 在 runner 主機上找出一個 job 的 build 與 service 容器。
+- 為每個 job 建立獨立的網路，並說明它與預設網路的差別。
 
 ## 先決條件
 
-- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/)，`lab-docker` runner 仍在執行。
+- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/)，還沒有執行它的清理。`lab-docker` runner 仍在執行，練習專案在 `~/runner-lab`。
+- 主機能從 Docker Hub 拉取映像檔。
 
 ## 步驟
 
 <Steps>
-  1. 把練習專案的 `.gitlab-ci.yml` 改成下列內容並推送:
+  1. 進入練習專案的目錄。之後的預期輸出中的 `…` 代表省略的文字:
+
+     ```sh
+     cd ~/runner-lab
+     ```
+
+  2. 把 `.gitlab-ci.yml` 換成下列內容。`alias: db` 是 job 連線時使用的主機名稱，`sleep 90` 留下觀察容器的時間:
+
+     {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
 
      ```yaml title=".gitlab-ci.yml"
      db-test:
        tags: [lab, docker]
-       image: postgres:17
+       timeout: 10 minutes
+       image: postgres:17-alpine
        services:
-         - name: postgres:17
+         - name: postgres:17-alpine
            alias: db
        variables:
          POSTGRES_PASSWORD: example
          PGPASSWORD: example
        script:
-         - until pg_isready -h db -U postgres; do sleep 1; done
-         - psql -h db -U postgres -c "SELECT version();"
-         - sleep 60
+         - timeout 60 sh -c 'until pg_isready -h db -U postgres; do sleep 1; done'
+         - psql -h db -U postgres -At -c "SELECT 'connected to PostgreSQL ' || current_setting('server_version_num')::int / 10000"
+         - sleep 90
      ```
 
-  2. job 執行時，在 runner 主機上列出容器。`sleep 60` 讓你有時間觀察:
+     資料庫只在這個 job 中存在，所以密碼直接寫在檔案中。真正的密碼不能這樣寫。
+
+  3. commit 到 `main` 並推送，等 `db-test` 的狀態變成 running。
+
+     {/* lab: hook=pipeline id=default-network ci=/home/lab/runner-lab/.gitlab-ci.yml until=running job=db-test */}
+
+  4. 在 runner 主機上等待 build 容器出現，再列出 runner 建立的容器。runner 為它們加上 `com.gitlab.gitlab-runner` 開頭的 label，所以不會列出主機上其他的容器:
+
+     {/* lab: id=containers */}
 
      ```sh
-     docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+     LABEL=com.gitlab.gitlab-runner
+     wait_for_build() {
+       until [ -n "$(docker ps --quiet --filter "label=$LABEL.type=build")" ]; do
+         sleep 1
+       done
+     }
+     wait_for_build
+     docker ps --filter "label=$LABEL.managed=true" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
      ```
 
-  3. 在 `/srv/gitlab-runner/config/config.toml` 的 `lab-docker` 區段加入功能旗標，runner 會自動重新載入設定:
+     ```text
+     NAMES                 IMAGE      STATUS
+     runner-…-build        postgres   Up …
+     runner-…-postgres-0   postgres   Up …
+     ```
 
-     ```toml title="config.toml"
-     [[runners]]
-       name = "lab-docker"
+     結尾是 `-build` 的是 build 容器，結尾是 `-postgres-0` 的是第一個 service。helper 容器在 `script` 前後的階段才執行，所以這時不在執行中的容器之列。
 
+  5. 查看 build 容器怎麼找到 `db`，再從 service 容器反過來解析 `build`。後面的指令失敗，沒有輸出:
+
+     {/* lab: id=default-names exit=nonzero */}
+
+     ```sh
+     docker inspect --format '{{json .HostConfig.ExtraHosts}}' "$(docker ps --quiet --filter "label=$LABEL.type=build")"
+     docker exec "$(docker ps --quiet --filter "label=$LABEL.type=service")" getent hosts build
+     ```
+
+     ```text
+     ["…:172.17.0.3","postgres:172.17.0.3","db:172.17.0.3"]
+     ```
+
+     主機上有其他容器時，位址會不同。runner 把 service 的名稱與位址寫進 build 容器的 `/etc/hosts`，模擬已經棄用的 Docker container links。這是單向的，service 容器沒有 build 容器的名稱 ([Configure a network with container links](https://docs.gitlab.com/runner/executors/docker/#configure-a-network-with-container-links))。
+
+  6. 等 `db-test` 成功。log 中有 job 從 `db` 讀到的版本。
+
+     {/* lab: hook=pipeline id=default-done last=yes jobs="db-test:success" trace="connected to PostgreSQL 17" */}
+
+     ```text
+     connected to PostgreSQL 17
+     ```
+
+  7. 在 `config.toml` 啟用 `FF_NETWORK_PER_BUILD`。`sed` 把新的區段插在 `[runners.cache]` 之前，再印出它附近的設定:
+
+     {/* lab: id=enable-flag */}
+
+     ```sh
+     RUNNER_CONFIG=/srv/gitlab-runner/config/config.toml
+     sudo sed -i '0,/^  \[runners.cache\]/s//  [runners.feature_flags]\n    FF_NETWORK_PER_BUILD = true\n  [runners.cache]/' "$RUNNER_CONFIG"
+     sudo sed -n '/executor = /,/runners.cache/p' "$RUNNER_CONFIG"
+     docker exec gitlab-runner gitlab-runner verify
+     sleep 5
+     ```
+
+     ```text
+       executor = "docker"
        [runners.feature_flags]
          FF_NETWORK_PER_BUILD = true
+       [runners.cache]
+     …
+     Verifying runner... is valid …
      ```
 
-  4. 重新執行 pipeline，在 job 執行時列出網路:
+     :::caution[區段要放在 runner 的一般設定之後]
+     在 TOML 中，區段標題之後的鍵都屬於那個區段。把 `[runners.feature_flags]` 放在 `url` 或 `token` 之前，設定就無法載入。執行中的 runner 仍然沿用舊的設定，job 照常執行，錯誤只出現在 runner 的記錄 (`docker logs gitlab-runner`)，見 [監控與疑難排解](/handbook/zh-tw/ci/gitlab-runner/guides/monitoring-troubleshooting/#修改-configtoml-之後沒有生效)。`verify` 會重新讀取設定並直接顯示錯誤，所以每次修改後都執行它。
+     :::
+
+     runner 每 3 秒檢查一次設定檔，有變更就重新載入，不必重新啟動。`sleep 5` 等它載入，下一個 job 才會使用新的設定 ([Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/))。
+
+  8. 在 **Build** > **Pipelines** 選擇 **New pipeline**，對 `main` 再執行一次，等 `db-test` 的狀態變成 running。
+
+     {/* lab: hook=pipeline id=job-network last=yes again=yes until=running job=db-test */}
+
+  9. 列出 runner 建立的網路，再從 service 容器解析 `build`:
+
+     {/* lab: id=job-names */}
 
      ```sh
-     docker network ls
+     wait_for_build
+     docker network ls --filter "label=$LABEL.managed=true" --format '{{.Name}} {{.Driver}}'
+     docker exec "$(docker ps --quiet --filter "label=$LABEL.type=service")" getent hosts build
      ```
+
+     ```text
+     runner-… bridge
+     172.18.0.3        build  build
+     ```
+
+     這個 job 有自己的 bridge 網路，service 容器也能解析 `build`。名稱解析由 Docker 為自訂網路提供的 DNS 負責，見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/#容器名稱的-dns)。
 </Steps>
 
 ## 確認結果
 
-- job 成功，輸出包含 `PostgreSQL 17`。
-- 步驟 2 的列表中有名稱以 `runner-` 開頭的容器，至少包含 build 容器與 `postgres` service 容器。
-- 步驟 4 的列表中有一個 job 專屬的網路，job 結束後再執行一次 `docker network ls`，這個網路已經被刪除。
+等第二次的 `db-test` 成功，log 同樣有 `connected to PostgreSQL 17`。
+
+{/* lab: hook=pipeline id=job-network-done last=yes jobs="db-test:success" trace="connected to PostgreSQL 17" */}
+
+job 結束後，runner 移除它的容器與網路 ([How the runner creates a network for each job](https://docs.gitlab.com/runner/executors/docker/#how-the-runner-creates-a-network-for-each-job))。等容器消失後，兩個數量都是 `0`:
+
+{/* lab: id=removed */}
+
+```sh
+while [ -n "$(docker ps --all --quiet --filter "label=$LABEL.managed=true")" ]; do
+  sleep 1
+done
+sleep 5
+docker ps --all --quiet --filter "label=$LABEL.managed=true" | wc -l
+docker network ls --quiet --filter "label=$LABEL.managed=true" | wc -l
+```
+
+```text
+0
+0
+```
+
+| | 預設網路 | `FF_NETWORK_PER_BUILD` |
+| --- | --- | --- |
+| 網路 | 所有 job 共用 Docker 的 `bridge` | 每個 job 一個，job 結束後移除 |
+| build 容器找 service | `/etc/hosts` 中的別名 | Docker 的 DNS |
+| service 找 build 容器 | 不能以名稱解析 | 以別名 `build` 解析 |
+
+GitLab 建議使用每個 job 專屬的網路 ([Network configurations](https://docs.gitlab.com/runner/executors/docker/#network-configurations))。瀏覽器測試是需要它的例子: 瀏覽器在 service 容器中執行，要連回 build 容器啟動的網站。代價是每個同時執行的 job 多占用一個子網路，而且不能與主機上其他的網路衝突。Docker 分配的範圍以 `dockerd` 的 `default-address-pool` 設定 ([Create a network for each job](https://docs.gitlab.com/runner/executors/docker/#create-a-network-for-each-job))。
 
 ## 清理
 
-job 結束後 runner 會自動刪除容器與網路。刪除練習拉下來的映像檔:
+移除 feature flag，讓 runner 回到練習 1 完成時的設定:
+
+{/* lab: id=cleanup-config */}
 
 ```sh
-docker image rm postgres:17
+sudo sed -i '/^  \[runners\.feature_flags\]/,/FF_NETWORK_PER_BUILD/d' "$RUNNER_CONFIG"
+docker exec gitlab-runner gitlab-runner verify
 ```
 
-參考: [Docker executor](https://docs.gitlab.com/runner/executors/docker/)，[Services](https://docs.gitlab.com/ci/services/)。
+刪除這個練習拉取的映像檔:
+
+{/* lab: id=cleanup-image */}
+
+```sh
+docker image rm postgres:17-alpine
+```
 
 ## 延伸挑戰
 
-- 把 service 的 `alias` 移除，找出 job 要用什麼主機名稱才能連到資料庫。
-- 加入第二個 service，例如 `redis:7`，讓 job 同時連線兩個 service。
-- 讀 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/) 的網路章節，說明不啟用 `FF_NETWORK_PER_BUILD` 時 service 之間能否互相連線。
+- 移除 service 的 `alias`，依 [Accessing the services](https://docs.gitlab.com/ci/services/#accessing-the-services) 的規則找出 job 要用什麼主機名稱連線。
+- 加入第二個 service，例如 `redis:7-alpine`。在兩種網路中，分別從 `redis` 的容器解析 `db`，說明結果為什麼不同。
+- 把 service 改成不會開啟任何 port 的映像檔，觀察 log 中 health check 的警告，再對照 [Service health check workflow](https://docs.gitlab.com/ci/services/#service-health-check-workflow)。

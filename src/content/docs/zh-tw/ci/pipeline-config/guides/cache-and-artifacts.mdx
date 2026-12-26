@@ -20,7 +20,7 @@ cache 與 artifact 的差別與選擇方式見 [job 之間的狀態](/handbook/z
 ## 先決條件
 
 - 一個 GitLab 專案，你在其中有 Maintainer 角色，預設分支是 `main`，而且是 protected 分支。
-- 一個使用 Docker executor 的 runner，會執行沒有 tag 的 job。cache 存在 runner 的主機上，所以本指南只用一個 runner。多個 runner 共用 cache 的設定見 [快取與 artifacts](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
+- 一個使用 Docker executor 的 runner，會執行沒有 tag 的 job。cache 存在 runner 的主機上，所以本指南只用一個 runner。多個 runner 共用 cache 的設定見 [runner 的 cache 儲存與共用](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
 - 第 5 步需要 `curl`，3.11 以上的 `python3`，以及一個 scope 是 `read_api` 的 token。優先使用這個專案的 [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/)，角色選 Reporter。GitLab.com 的 project access token 需要 Premium 或 Ultimate，Free 方案改用 [personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/)，把到期日設成幾天後。它能讀取你可以存取的所有專案。
 
 {/* lab: hook=ready-runner */}
@@ -218,7 +218,7 @@ fetch beta 2.1.0
 Created cache
 ```
 
-`test` 與 `build` 在後面的 stage，各自還原這份 cache。兩者放在不同的 stage 是刻意的: Docker executor 的本機 cache 放在 volume 中，而 volume 只在同一個專案的同一個併發編號之間保留 ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage))。同時執行的 job 使用不同的編號，其中一個可能找不到 `save-deps` 寫入的 cache。需要平行執行時，依 [官方文件](https://docs.gitlab.com/ci/caching/#concurrent-runners-missing-local-cache) 使用分散式 cache 或共用的主機目錄。
+`test` 與 `build` 在後面的 stage，各自還原這份 cache。兩者放在不同的 stage 是刻意的: Docker executor 的本機 cache 放在 volume 中，而 volume 只在同一個專案的同一個同時執行的編號之間保留 ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage))。同時執行的 job 使用不同的編號，其中一個可能找不到 `save-deps` 寫入的 cache。需要平行執行時，依 [官方文件](https://docs.gitlab.com/ci/caching/#concurrent-runners-missing-local-cache) 使用分散式 cache 或共用的主機目錄。
 
 ## 4. 改變 lockfile
 
@@ -419,4 +419,4 @@ cache 省下的是取得相依的時間，付出的是還原與儲存的時間�
 ## 下一步
 
 - 閱讀 [job 之間的狀態](/handbook/zh-tw/ci/pipeline-config/concepts/state-between-jobs/)，了解 key 設計不當的後果。
-- 閱讀 [快取與 artifacts](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)，了解 runner 把 cache 存在哪裡，以及如何清理。
+- 閱讀 [runner 的 cache 儲存與共用](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)，了解 runner 把 cache 存在哪裡，以及如何清理。

@@ -1,91 +1,367 @@
 ---
-title: 快取與 artifacts
-description: cache 與 artifacts 的差異，runner 把快取存在哪裡，以及多台 runner 如何以 S3 共用分散式快取。
+title: runner 的 cache 儲存與共用
+description: 執行同一個 pipeline 兩次確認 cache 命中，找出 Docker executor 把 cache 存在哪個 volume，清理它，再改用 S3 相容的儲存讓多個 runner 共用。
 sidebar:
-  label: 快取與 artifacts
+  label: Cache 儲存與共用
   order: 3
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
+  requires:
+    - ci/gitlab-runner/labs/01-register-runner
 ---
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
 :::
 
-cache 與 artifacts 都會把檔案保存到 job 之外，但用途與存放位置完全不同。混用兩者是 pipeline 變慢或結果不一致的常見原因。
+runner 預設把 cache 存在自己的主機上 ([Where the caches are stored](https://docs.gitlab.com/ci/caching/#where-the-caches-are-stored))，所以 job 換到另一台主機就讀不到。本指南先確認本機的 cache 命中，找出它占用的空間並清理，再把它移到多個 runner 都能讀取的 S3 相容儲存。
 
-## cache 與 artifacts 的差異
+本機 cache 的代價是主機的磁碟空間，GitLab 沒有自動清出空間的機制 ([Cache mismatch](https://docs.gitlab.com/ci/caching/#cache-mismatch))。共用 cache 的代價是多維護一個儲存服務，而且使用 cache 的 job 要經由網路下載與上傳壓縮檔。只有一台 runner 主機，job 也不同時執行時，本機 cache 就夠用，不需要第 4 步。
 
-| 項目 | cache | artifacts |
-| --- | --- | --- |
-| 用途 | 加速後續 job，例如相依套件 | 在 stage 之間傳遞建置結果，或提供下載 |
-| 存放位置 | runner 所在的主機，或分散式快取 | GitLab |
-| 可靠性 | 盡力而為，可能不存在 | 保證存在直到過期 |
-| 預設保存時間 | 無期限，依 runner 端清理 | 30 天，可用 `expire_in` 調整 |
-| 跨專案共用 | 不共用 | 可透過 API 或 `needs:project` 取得 |
+cache 的 key，`policy` 與 lockfile 的寫法見 [使用 cache 與 artifact](/handbook/zh-tw/ci/pipeline-config/guides/cache-and-artifacts/)，兩者的差別見 [job 之間的狀態](/handbook/zh-tw/ci/pipeline-config/concepts/state-between-jobs/)。artifact 由 runner 上傳到 GitLab ([Job artifacts](https://docs.gitlab.com/ci/jobs/job_artifacts/))，不使用下列任何一種 cache 儲存。
 
-判斷原則: 檔案不存在時 job 仍然可以正確執行，只是比較慢，就使用 cache。下一個 job 必須拿到這些檔案才能執行，就使用 artifacts。
+## 先決條件
 
-## runner 把快取存在哪裡
+- 一個 Docker executor 的 runner，tags 是 `lab,docker`，manager 在名為 `gitlab-runner` 的容器中執行，設定在主機的 `/srv/gitlab-runner/config/config.toml`。[練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/) 建立的就是這樣的 runner。第 4 步假設設定中只有這一個 `[[runners]]`。
+- 這台主機的 `sudo` 權限，能直接執行 `docker` 的帳號，以及 `curl` 與 `git`。
+- 一個 GitLab 專案，你在其中有 Maintainer 角色，預設分支是 `main`，而且是 protected 分支。
+- 沒有其他人的 job 使用這個 runner。第 3 步會刪除這台主機上所有 runner 的 cache。
 
-| executor | 本機快取位置 |
-| --- | --- |
-| shell | `/home/gitlab-runner/cache/<namespace>/<project>/<cache-key>/cache.zip` |
-| docker | Docker volume，例如 `/var/lib/docker/volumes/<volume-id>/_data/<namespace>/<project>/<cache-key>/cache.zip` |
-| kubernetes | 沒有持久的本機快取，需要分散式快取 |
+## 1. 執行兩次，確認 cache 命中
 
-Docker executor 預設為每個 runner 建立快取 volume，名稱包含 runner ID 的雜湊值。同一台主機上的不同 runner 設定不會共用快取 volume。
+以 `git clone <專案的網址> ~/cache-demo` 取得專案。`mkdir -p` 對已經存在的目錄沒有作用:
 
-快取以 `cache:key` 區分，GitLab 預設會再加上 `-protected` 或 `-non_protected` 後綴。pipeline 符合下列任一條件時使用 `-protected` 快取，其他 pipeline 使用 `-non_protected`:
+```sh
+mkdir -p ~/cache-demo
+```
 
-- 在受保護的分支或 tag 上執行，而且觸發者有權限合併到該分支或建立該 tag。
-- 由 Maintainer 或 Owner 觸發，即使在未受保護的分支上。
+建立下列 `.gitlab-ci.yml`。沒有 cache 時，job 產生一個 20 MiB 的檔案。內容是隨機的，壓縮後不會變小，之後容易從大小認出它:
 
-這可以避免未受信任的 job 汙染受保護的快取。要注意 Maintainer 在功能分支上觸發的 pipeline 也會寫入 `-protected` 快取。請參考 [Caching in GitLab CI/CD](https://docs.gitlab.com/ci/caching/)。
+{/* lab: file=/home/lab/cache-demo/.gitlab-ci.yml */}
 
 ```yaml title=".gitlab-ci.yml"
-test:
-  image: node:24
+cache-demo:
+  tags: [lab, docker]
+  timeout: 10 minutes
   cache:
-    key:
-      files:
-        - package-lock.json
+    key: cache-demo
     paths:
-      - .npm/
-    fallback_keys:
-      - npm-$CI_DEFAULT_BRANCH
+      - data/
   script:
-    - npm ci --cache .npm --prefer-offline
-    - npm test
+    - |
+      if [ -f data/blob ]; then
+        echo "cache hit"
+      else
+        echo "cache miss"
+        mkdir -p data
+        head -c 20971520 /dev/urandom >data/blob
+      fi
 ```
 
-`fallback_keys` 最多 5 個，找不到 `cache:key` 時依序嘗試。快取關鍵字的完整說明請參考 [Caching in GitLab CI/CD](https://docs.gitlab.com/ci/caching/)。
+commit 到 `main` 並推送。第一次沒有 cache，job 結束時建立它。
 
-## 分散式快取
+{/* lab: hook=pipeline id=first-miss ci=/home/lab/cache-demo/.gitlab-ci.yml jobs="cache-demo:success" trace="Checking cache for cache-demo-protected...|Failed to extract cache|cache miss|Created cache" */}
 
-多台主機執行同一個專案的 job 時，本機快取只對執行過的那台主機有效。自動擴展的 runner 每次可能在新機器上執行，本機快取幾乎沒有作用。分散式快取把 `cache.zip` 上傳到物件儲存，所有 runner 都從同一個位置讀取。
+job 的 log 有下列幾行，其他的行沒有列出:
 
-```toml title="config.toml"
-[[runners]]
-  [runners.cache]
-    Type = "s3"
-    Path = "gitlab-runner"
-    Shared = true
-
-    [runners.cache.s3]
-      ServerAddress = "s3.amazonaws.com"
-      BucketName = "example-runner-cache"
-      BucketLocation = "ap-northeast-1"
-      AuthenticationType = "iam"
+```text
+Checking cache for cache-demo-protected...
+Failed to extract cache
+cache miss
+Created cache
 ```
 
-- `Type` 可以是 `s3`，`gcs` 或 `azure`。MinIO 等 S3 相容儲存也使用 `s3`。
-- `Shared = true` 讓多個 runner 共用同一份快取。預設為 `false`，每個 runner 使用自己的快取路徑。
-- `AuthenticationType = "iam"` 使用主機或 Pod 的 IAM 角色，不需要把 `AccessKey` 與 `SecretKey` 寫進 `config.toml`。
-- 為儲存桶設定生命週期規則，例如 14 天後刪除，避免快取無限成長。
+在 **Build** > **Pipelines** 選擇 **New pipeline**，對 `main` 再執行一次。
 
-完整欄位請參考 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/) 中的 `[runners.cache]` 章節。
+{/* lab: hook=pipeline id=second-hit last=yes again=yes jobs="cache-demo:success" trace="Checking cache for cache-demo-protected...|Successfully extracted cache|cache hit" */}
+
+第二次命中:
+
+```text
+Checking cache for cache-demo-protected...
+Successfully extracted cache
+cache hit
+```
+
+`Successfully extracted cache` 由 runner 印出，`cache hit` 由 job 印出。兩行都有，才代表檔案真的回到 job 的工作目錄。
+
+## 2. 找出 cache 存在哪裡
+
+job 的 cache 壓縮成一個 `cache.zip`。executor 決定它的位置:
+
+| executor | `cache.zip` 的預設位置 |
+| --- | --- |
+| shell | `gitlab-runner` 帳號家目錄下的 `cache/<user>/<project>/<cache-key>/` ([Where the caches are stored](https://docs.gitlab.com/ci/caching/#where-the-caches-are-stored)) |
+| docker | 掛載在容器 `/cache` 的 Docker volume ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage)) |
+| kubernetes | 掛載在 Pod `/cache` 的 volume，沒有檔案時從分散式 cache 下載 ([Using the cache with the Kubernetes executor](https://docs.gitlab.com/runner/executors/kubernetes/#using-the-cache-with-the-kubernetes-executor)) |
+
+runner 為它建立的 Docker 物件加上 `com.gitlab.gitlab-runner` 開頭的 label。以 label 列出 volume 與它掛載的路徑。預期輸出中的 `…` 代表省略的文字:
+
+{/* lab: id=volumes */}
+
+```sh
+LABEL=com.gitlab.gitlab-runner
+docker volume ls --filter "label=$LABEL.type=cache" --format "{{.Name}} {{.Label \"$LABEL.destination\"}}"
+```
+
+```text
+runner-…-cache-3c3f060a0374fc8bc39395164f415a70-protected /cache
+runner-…-cache-c33bcaa1fd2c77edfc3893b41966cea8-protected /builds
+```
+
+volume 的名稱是 `runner-<雜湊>-cache-<雜湊>`，ref 是 protected，或 cache 的 key 以 `-protected` 結尾時，名稱的結尾是 `-protected` ([volume.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/docker/volume.go))。第一個雜湊來自 runner 的 token 與 system ID，專案 ID 與同時執行的編號，第二個來自容器中的路徑 ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage))。所以一個 runner 有很多個 cache volume，而下列 job 讀不到彼此的本機 cache:
+
+- 不同 runner 的 job，即使兩個 runner 在同一台主機上。
+- 不同專案的 job，即使由同一個 runner 執行。
+- 同一個專案中同時執行的 job，因為編號不同。[練習 5](/handbook/zh-tw/ci/gitlab-runner/labs/05-cache-concurrency/) 會重現這個情況。
+- 名稱結尾有 `-protected` 與沒有它的 job，例如 `main` 與有 Developer 角色的人推送的功能分支。
+
+在暫時的容器中以唯讀方式掛載 `/cache` 的 volume，列出其中的 `cache.zip`:
+
+{/* lab: id=archive */}
+
+```sh
+list_archives() {
+  for volume in $(docker volume ls --quiet --filter "label=$LABEL.type=cache" --filter "label=$LABEL.destination=/cache"); do
+    docker run --rm --volume "$volume:/cache:ro" alpine:3.22 find /cache -name cache.zip -exec ls -lh {} +
+  done
+}
+list_archives
+```
+
+```text
+… 20.0M … /cache/…/cache-demo-protected/cache.zip
+```
+
+路徑依序是 namespace，專案與 cache 的 key。檔案約 20 MiB，就是 job 產生的那個檔案。
+
+## 3. 清理本機的 cache
+
+在 **Build** > **Pipelines** 選擇 **Clear runner caches**，再執行一次 pipeline。
+
+{/* lab: hook=project-action do=clear-caches */}
+
+{/* lab: hook=pipeline id=after-clear last=yes again=yes jobs="cache-demo:success" trace="Checking cache for cache-demo-1-protected...|Failed to extract cache|cache miss|Created cache" */}
+
+job 沒有命中，而且 key 多了一個編號:
+
+```text
+Checking cache for cache-demo-1-protected...
+Failed to extract cache
+cache miss
+Created cache
+```
+
+這個按鈕只把編號加一，不刪除舊的檔案 ([Clear the cache manually](https://docs.gitlab.com/ci/caching/#clear-the-cache-manually))。之前按過它的專案，編號會更大。主機上現在有兩份:
+
+{/* lab: id=two-archives */}
+
+```sh
+list_archives
+```
+
+```text
+… 20.0M … /cache/…/cache-demo-1-protected/cache.zip
+… 20.0M … /cache/…/cache-demo-protected/cache.zip
+```
+
+所以 **Clear runner caches** 用來丟棄錯誤的 cache，不能用來釋放空間。要釋放空間，在 runner 主機上刪除 volume。`docker volume prune` 不刪除容器還在使用的 volume，所以先等待 runner 移除 job 的容器:
+
+{/* lab: id=prune */}
+
+```sh
+wait_for_jobs() {
+  while [ -n "$(docker ps --all --quiet --filter "label=$LABEL.managed=true")" ]; do
+    sleep 1
+  done
+}
+wait_for_jobs
+docker volume prune --all --force --filter "label=$LABEL.type=cache"
+```
+
+```text
+Deleted Volumes:
+…
+Total reclaimed space: …
+```
+
+:::caution[label 會選到這台主機上的所有 runner]
+這個指令刪除所有 runner 沒有在使用的 cache volume，不只是這個專案的。之後每個專案的第一個 job 都不會命中。
+:::
+
+`--all` 讓 `docker volume prune` 也刪除有名稱的 volume，需要 Docker Engine 23.0 以上，之前的版本不支援它 ([clear-docker-cache](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/packaging/root/usr/share/gitlab-runner/clear-docker-cache))。
+
+長期使用的主機要定期清理。runner 的套件包含 `/usr/share/gitlab-runner/clear-docker-cache`，它清理帶有 runner label 的停止容器，映像檔與 volume，以及主機上所有沒有在使用的 Docker 網路。官方文件建議以 cron 每週執行一次 ([Clear the Docker cache](https://docs.gitlab.com/runner/executors/docker/#clear-the-docker-cache))。shell executor 的 cache 是一般的檔案，不在這個腳本的範圍內，要自己刪除上表的目錄。
+
+## 4. 以 S3 相容儲存共用 cache
+
+共用的方式有兩種。所有 job 都在同一台主機時，可以把一個主機目錄掛載到每個 job 的 `/cache`，例如 `volumes = ["/mnt/gitlab-runner/cache:/cache"]` ([Concurrent runners missing local cache](https://docs.gitlab.com/ci/caching/#concurrent-runners-missing-local-cache))。這樣的目錄不再依專案或 protected 狀態分開，任何 job 都能從 `/cache` 讀寫其他專案的 cache，所以只用在互相信任的專案。
+
+有多台主機時使用分散式 cache。runner 支援 S3，Google Cloud Storage 與 Azure Blob Storage ([Use a distributed cache](https://docs.gitlab.com/runner/configuration/speed_up_job_execution/#use-a-distributed-cache))。下列步驟在同一台主機上以 [VersityGW](https://github.com/versity/versitygw) 代替 S3，示範 runner 這一側的設定。正式環境使用雲端的 bucket，或以 HTTPS 提供的 S3 相容服務。
+
+### 啟動儲存服務
+
+產生一組 access key，啟動服務並建立 bucket `runner-cache`。`docker run --env` 只寫變數名稱，`curl` 從標準輸入讀取 key，所以 secret key 不會出現在指令參數中:
+
+{/* lab: id=start-s3 */}
+
+```sh
+export ROOT_ACCESS_KEY=cache-demo
+ROOT_SECRET_KEY=$(head -c 30 /dev/urandom | base64 | tr -d '/+')
+export ROOT_SECRET_KEY
+
+docker run -d --name cache-s3 \
+  --env ROOT_ACCESS_KEY --env ROOT_SECRET_KEY \
+  -p 172.17.0.1:7070:7070 \
+  -v cache-s3-data:/data \
+  versity/versitygw:v1.12.0 posix /data
+
+s3_request() {
+  printf 'user = "%s:%s"\n' "$ROOT_ACCESS_KEY" "$ROOT_SECRET_KEY" |
+    curl --config - --fail --silent --show-error \
+      --retry 10 --retry-connrefused --aws-sigv4 "aws:amz:us-east-1:s3" "$@"
+}
+s3_request --request PUT "http://172.17.0.1:7070/runner-cache"
+```
+
+`172.17.0.1` 是 Docker 預設網路的 gateway。job 容器連得到它，而這個 port 不在主機對外的位址上監聽。同一個網段的主機自己加上路由時仍然可能連到它 ([Direct routing](https://docs.docker.com/engine/network/port-publishing/#direct-routing))，所以只在可以拋棄的主機上這樣做。`docker network inspect bridge` 顯示其他位址時，把本指南中的 `172.17.0.1` 都換成那個位址。
+
+### 設定 runner
+
+建立要加入 `config.toml` 的區段，先不寫 key:
+
+```sh
+mkdir -p ~/cache-s3
+```
+
+{/* lab: file=/home/lab/cache-s3/cache.toml */}
+
+```toml title="cache.toml"
+[runners.cache]
+  Type = "s3"
+  Path = "shared"
+  Shared = true
+  MaxUploadedArchiveSize = 104857600
+
+  [runners.cache.s3]
+    ServerAddress = "172.17.0.1:7070"
+    BucketName = "runner-cache"
+    BucketLocation = "us-east-1"
+    Insecure = true
+```
+
+- `Shared = true` 讓所有使用同一個 bucket 與 `Path` 的 runner 讀寫同一份 cache。預設是 `false`，物件的路徑含有 runner 的 token 前綴，每個 runner 各自一份 ([Distributed runners caching](https://docs.gitlab.com/runner/configuration/autoscale/#distributed-runners-caching))。
+- `MaxUploadedArchiveSize` 是上傳的大小上限，單位是 byte，這裡是 100 MiB。惡意的 job 能繞過它，所以儲存端也要設定上限 ([The runners.cache section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnerscache-section))。
+- `Insecure = true` 使用 HTTP。只有像這裡一樣不離開主機的連線才能這樣設定。
+
+註冊時產生的設定已經有一個 `[runners.cache]`，TOML 不允許重複的區段。備份設定，刪除原本的區段，再把新的區段與 key 加到檔案結尾:
+
+{/* lab: id=configure */}
+
+```sh
+RUNNER_CONFIG=/srv/gitlab-runner/config/config.toml
+sudo cp "$RUNNER_CONFIG" "$RUNNER_CONFIG.before-s3"
+sudo sed -i '/^  \[runners\.cache\]/,/^  \[runners\.docker\]/{/^  \[runners\.docker\]/!d}' "$RUNNER_CONFIG"
+{
+  cat ~/cache-s3/cache.toml
+  printf '    AccessKey = "%s"\n    SecretKey = "%s"\n' "$ROOT_ACCESS_KEY" "$ROOT_SECRET_KEY"
+} | sudo tee -a "$RUNNER_CONFIG" >/dev/null
+docker exec gitlab-runner gitlab-runner verify
+```
+
+```text
+Verifying runner... is valid …
+```
+
+檔案結尾的區段屬於最後一個 `[[runners]]`。有多個 runner 時，在編輯器中把區段放到正確的 runner 之下。runner 每 3 秒檢查一次設定檔並重新載入，不必重新啟動 ([Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/))。設定無法解析時，執行中的 runner 沿用舊的設定，所以每次修改後都執行 `verify`。
+
+S3 的 key 與 runner 的 token 一樣，以明文存在 `config.toml` 與備份中。runner 的主機在 AWS 上時，省略 `AccessKey` 與 `SecretKey`，改用主機的 IAM instance profile ([AWS SDK default credential chain](https://docs.gitlab.com/runner/configuration/advanced-configuration/#aws-sdk-default-credential-chain))。這時要擋下 job 對雲端 metadata 端點的存取，否則 job 能取得相同的身分，見 [網路隔離](/handbook/zh-tw/ci/gitlab-runner/guides/security/#網路隔離)。這個身分的權限也只開放 cache 的 bucket。使用 key 時，runner manager 以它簽署網址，job 只拿到簽署過的網址 ([The runners.cache section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnerscache-section))。
+
+### 寫入共用的 cache
+
+再執行一次 pipeline。bucket 是空的，所以這次沒有命中，job 結束時上傳 cache。
+
+{/* lab: hook=pipeline id=s3-miss last=yes again=yes jobs="cache-demo:success" trace="Failed to extract cache|cache miss|Created cache" */}
+
+列出 bucket 中的物件:
+
+{/* lab: id=objects */}
+
+```sh
+s3_request "http://172.17.0.1:7070/runner-cache?list-type=2" | grep -oE 'shared/[^<]+'
+```
+
+```text
+shared/project/…/cache-demo-1-protected
+```
+
+物件的路徑由 `Path`，專案 ID 與 cache 的 key 組成。不同專案的路徑不同，所以 `Shared` 讓 runner 之間共用 cache，不會讓專案之間共用。
+
+## 確認結果
+
+刪除本機的 cache volume，模擬 job 換到一台全新的主機:
+
+{/* lab: id=drop-local */}
+
+```sh
+wait_for_jobs
+docker volume prune --all --force --filter "label=$LABEL.type=cache"
+docker volume ls --quiet --filter "label=$LABEL.type=cache" | wc -l
+```
+
+```text
+Deleted Volumes:
+…
+Total reclaimed space: …
+0
+```
+
+最後一行是 `0`，主機上沒有 cache 了。再執行一次 pipeline。
+
+{/* lab: hook=pipeline id=s3-hit last=yes again=yes jobs="cache-demo:success" trace="Successfully extracted cache|cache hit" */}
+
+job 仍然命中，這份 cache 只可能來自 bucket:
+
+```text
+Successfully extracted cache
+cache hit
+```
+
+## 限制
+
+- 傳輸 cache 的逾時預設是 10 分鐘，以 CI/CD 變數 `CACHE_REQUEST_TIMEOUT` 調整 ([Cache request timeout](https://docs.gitlab.com/runner/configuration/speed_up_job_execution/#cache-request-timeout))。
+- 上傳到 AWS S3 的單一 cache 不能超過 5 GB，設定 `RoleARN` 改用 multipart 上傳才能超過 ([Speed up cache and artifact transfers](https://docs.gitlab.com/runner/configuration/speed_up_job_execution/#speed-up-cache-and-artifact-transfers))。
+- **Clear runner caches** 也不刪除 bucket 中的舊物件。在儲存端設定到期規則，例如 S3 的 [lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)。
+- `[runners.docker]` 的 `disable_cache = true` 只停用自動建立的 cache volume，不停用分散式 cache ([The runners.docker section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersdocker-section))。
 
 ## 清理
 
-- Docker executor 的快取 volume 與舊映像檔會持續占用磁碟。官方提供 `clear-docker-cache` 腳本，可以用 cron 定期執行。
-- shell executor 的快取與建置目錄在 `gitlab-runner` 使用者的家目錄下，需要自行清理。
-- 磁碟空間不足會讓 job 以 system failure 失敗，監控 runner 主機的磁碟使用率。
+還原 runner 的設定。runner 只在檔案的修改時間變新時重新載入 ([multi.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/commands/multi.go))，所以用 `cp` 寫回內容。`mv` 會保留備份較舊的時間:
+
+{/* lab: id=cleanup-config */}
+
+```sh
+sudo cp "$RUNNER_CONFIG.before-s3" "$RUNNER_CONFIG"
+sudo rm "$RUNNER_CONFIG.before-s3"
+docker exec gitlab-runner gitlab-runner verify
+```
+
+先從專案的 `.gitlab-ci.yml` 移除 `cache-demo` 這個 job，檔案中沒有其他 job 時刪除整個檔案，再 commit 並推送。接著刪除儲存服務，它的資料與映像檔，本機的 cache，以及本機的檔案:
+
+{/* lab: id=cleanup-s3 */}
+
+```sh
+docker rm -f cache-s3
+docker volume rm cache-s3-data
+docker image rm versity/versitygw:v1.12.0
+wait_for_jobs
+docker volume prune --all --force --filter "label=$LABEL.type=cache"
+unset ROOT_ACCESS_KEY ROOT_SECRET_KEY
+cd ~ && rm -rf ~/cache-s3 ~/cache-demo
+```
+
+## 下一步
+
+- 在 [練習 5](/handbook/zh-tw/ci/gitlab-runner/labs/05-cache-concurrency/) 觀察同時執行的 job 為什麼讀不到彼此的本機 cache。
+- 有多台 runner 主機時，閱讀 [併發與擴展](/handbook/zh-tw/ci/gitlab-runner/guides/scaling/)。
