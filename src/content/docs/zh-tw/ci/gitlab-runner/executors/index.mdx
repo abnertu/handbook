@@ -6,11 +6,11 @@ sidebar:
   order: 1
 ---
 
-executor 決定 job 在什麼環境中執行。選錯 executor 的代價很高: 隔離不足會造成安全問題，擴展能力不足會讓 job 大量排隊。
+executor 決定 job 在什麼環境中執行，也決定 job 能碰到什麼。`shell` executor 的 job 以 runner 帳號的權限執行，能讀取同一台主機上其他專案的程式碼 ([Security](https://docs.gitlab.com/runner/security/#usage-of-shell-executor))。`docker` executor 把 job 放進容器，但一台主機的容量固定，job 多於主機能承受的數量時要排隊。會自動擴展的 executor 依 job 數增減機器，不受一台主機的容量限制，代價是要維護雲端機器群組或 Kubernetes 叢集。`concurrent` 對所有 executor 都有效，改用自動擴展時也要提高它。
 
 ## executor 的狀態
 
-GitLab 目前持續開發的 executor 只有四個: Docker，Docker Autoscaler，Instance 與 Kubernetes。其他 executor 進入維護模式，只接受重大安全修正，不再新增功能。
+GitLab 目前持續開發的 executor 只有四個: Docker，Docker Autoscaler，Instance 與 Kubernetes。其他 executor 處於維護模式，只接受重大安全修正，不再新增功能 ([Executors](https://docs.gitlab.com/runner/executors/#executors-in-maintenance-mode))。
 
 | executor | 狀態 | 執行環境 |
 | --- | --- | --- |
@@ -20,51 +20,42 @@ GitLab 目前持續開發的 executor 只有四個: Docker，Docker Autoscaler�
 | `kubernetes` | 持續開發 | Kubernetes Pod |
 | `shell` | 維護模式 | runner 主機本身 |
 | `ssh` | 維護模式 | 透過 SSH 連線的遠端主機 |
-| `virtualbox`，`parallels` | 維護模式 | 每個 job 複製一台 VM |
-| `custom` | 維護模式 | 自行撰寫的腳本 |
-| `docker+machine` | 已棄用，預計 20.0 移除 | Docker Machine 建立的 VM 上的容器 |
-
-狀態的官方說明請參考 [Executors](https://docs.gitlab.com/runner/executors/)。
+| `virtualbox`，`parallels` | 維護模式 | 從基礎 VM 複製的 VM，每個並行位置一台，每個 job 之前還原快照。Apple Silicon 上的 Parallels 改為重新複製 |
+| `custom` | 維護模式 | 自行撰寫的程式決定 |
+| `docker+machine` | 17.5 棄用，預計 20.0 移除 | Docker Machine 建立的 VM 上的容器 |
 
 ## 比較
 
-| 項目 | shell | docker | docker-autoscaler | instance | kubernetes |
+| 項目 | `shell` | `docker` | `docker-autoscaler` | `instance` | `kubernetes` |
 | --- | --- | --- | --- | --- | --- |
-| 每個 job 的乾淨環境 | 否 | 是 | 是 | 可設定 | 是 |
-| job 之間的隔離 | 無 | 容器 | 容器或 VM | VM | Pod |
-| 自動擴展 | 否 | 否 | 是 | 是 | 是 |
-| job 可以指定 `image` | 否 | 是 | 是 | 只在 nesting 時選擇 VM 映像 | 是 |
+| 每個 job 的乾淨環境 | 否 | 是 | 是 | 依設定 | 是 |
+| job 之間的隔離 | 無 | 容器 | 容器，每台機器只執行一個 job 時是 VM | 每台機器只執行一個 job 時是 VM | Pod |
+| job 預設能存取執行機器的檔案系統 | 是 | 否 | 否 | 是 | 否 |
+| 自動擴展 | 否 | 否 | 是 | 是 | 由叢集提供 |
+| job 可以指定 `image` | 否 | 是 | 是 | 只在 nesting 時選擇 VM 的映像檔 | 是 |
 | `services` | 否 | 是 | 是 | 否 | 是 |
-| 需要 Docker 或容器執行環境 | 否 | 是 | VM 上需要 | 否 | 叢集提供 |
-| 存取主機硬體或作業系統 | 完整 | 有限 | 有限 | 完整 | 有限 |
-| 設定難度 | 低 | 低 | 中 | 中 | 中到高 |
+| 互動式 web terminal | 是 | 是 | 否 | 否 | 是 |
+| 要先準備 | 主機上的 Git 與 job 的工具 | Docker Engine 或 Podman | 雲端帳號，機器群組，含 Docker Engine 的映像檔 | 雲端帳號，機器群組，含 Git 與 `gitlab-runner` 的映像檔 | Kubernetes 叢集 |
+
+"否" 表示預設不開放。privileged 模式，掛載主機目錄或容器逃脫仍然能讓 job 碰到主機。各 executor 支援的功能見官方的 [相容性表](https://docs.gitlab.com/runner/executors/#compatibility-chart)。
 
 ## 選擇流程
 
 1. 需要自動擴展嗎?
-   - 已經有 Kubernetes 叢集: 使用 **Kubernetes executor**。
-   - 在 AWS，Google Cloud 或 Azure 上，job 需要容器: 使用 **Docker Autoscaler**。
-   - 在雲端上，job 需要完整的作業系統，例如 macOS 建置: 使用 **Instance executor**。
-2. 不需要自動擴展，job 在容器中執行: 使用 **Docker executor**，也可以搭配 [rootless Podman](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)。
-3. job 必須直接使用主機，例如操作實體裝置或特定軟體授權: 使用 **shell executor**，並把 runner 限制在可信任的專案。
+   - 已經有 Kubernetes 叢集: 使用 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。
+   - 在 AWS，Google Cloud 或 Azure 上，job 在容器中執行: 使用 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
+   - 在雲端上，job 需要完整的作業系統，例如 macOS 建置: 使用 [Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
+2. 不需要自動擴展，job 在容器中執行: 使用 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)，也可以搭配 [rootless Podman](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)。
+3. job 必須直接使用主機，例如操作無法交給容器的裝置，使用綁定主機的軟體授權，或在自己的 Windows 或 macOS 主機上執行原生建置: 使用 [shell executor](/handbook/zh-tw/ci/gitlab-runner/executors/shell/)，並把 runner 限制在可信任的專案。
+
+目標環境不在這三類時，見 [其他 executor](/handbook/zh-tw/ci/gitlab-runner/executors/others/)。
 
 :::tip[從 Docker Machine 遷移]
-Docker Machine executor 在 GitLab 17.5 棄用，預計在 GitLab 20.0 (2027 年 5 月) 移除。使用它自動擴展的環境應遷移到 Docker Autoscaler，請參考 [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
+Docker Machine executor 預計在 GitLab 20.0 (2027 年 5 月) 移除 ([Docker Machine](https://docs.gitlab.com/runner/executors/docker_machine/))。設定的對應見 [Docker Machine executor](/handbook/zh-tw/ci/gitlab-runner/executors/others/#docker-machine-executor)。
 :::
 
 ## 一台主機上組合多個 executor
 
-同一個 `config.toml` 可以有多個 `[[runners]]`，每個使用不同的 executor 與 tags。常見組合:
+同一個 `config.toml` 可以有多個 `[[runners]]`，每個使用不同的 executor。例如一個 `docker` runner 啟用 **Run untagged**，執行一般 job，另一個 `shell` runner 加上 `shell` tag，只執行需要主機資源的 job。沒有 tag 的 job 都進入容器，只有明確指定 tag 的 job 直接在主機上執行。
 
-- 一個 `docker` runner 執行一般 job，啟用 Run untagged。
-- 一個 `shell` runner 加上 `shell` tag，只執行需要主機資源的 job。
-
-這樣大部分 job 在容器中隔離執行，只有明確指定 tag 的 job 會直接在主機上執行。
-
-## 各 executor 詳細說明
-
-- [Shell executor](/handbook/zh-tw/ci/gitlab-runner/executors/shell/)
-- [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)
-- [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)
-- [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)
-- [其他 executor](/handbook/zh-tw/ci/gitlab-runner/executors/others/)
+這個組合不會讓 shell runner 變得安全: 兩個 runner 在同一台主機上，shell runner 的 job 仍然能影響這台主機。執行不可信任的程式碼時，不要在同一台主機上放 shell runner。tag 的比對規則見 [runner 類型，tags 與存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/)。

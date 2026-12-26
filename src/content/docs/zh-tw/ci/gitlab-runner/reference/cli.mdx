@@ -6,62 +6,93 @@ sidebar:
   order: 2
 ---
 
-以 root 執行指令時讀寫 `/etc/gitlab-runner/config.toml`，以一般使用者執行時讀寫 `~/.gitlab-runner/config.toml`。用 `--config` 可以指定其他設定檔。完整說明請參考 [GitLab Runner commands](https://docs.gitlab.com/runner/commands/)。
+以 root 執行指令時讀寫 `/etc/gitlab-runner/config.toml`，以一般使用者執行時讀寫 `~/.gitlab-runner/config.toml`。忘記 `sudo` 時，指令因此操作另一份設定檔，看不到系統服務的 runner。`--config` 指定其他設定檔。
+
+本頁依 GitLab Runner 19.5.3 整理。每個指令的完整參數見 `gitlab-runner <command> --help` 與 [GitLab Runner commands](https://docs.gitlab.com/runner/commands/)。
 
 ## 註冊與管理 runner 設定
 
 | 指令 | 說明 |
 | --- | --- |
 | `gitlab-runner register` | 以 runner authentication token 新增一個 `[[runners]]` 設定 |
-| `gitlab-runner unregister --name <name>` | 移除指定的 runner 設定，`--all-runners` 移除全部 |
-| `gitlab-runner list` | 列出設定檔中的所有 runner |
-| `gitlab-runner verify` | 確認每個 runner 能用目前的 token 連到 GitLab，`--delete` 會移除無效的設定 |
-| `gitlab-runner reset-token` | 向 GitLab 重設 runner authentication token 並更新設定檔 |
+| `gitlab-runner list` | 列出設定檔中的所有 runner。輸出包含 token，不要貼到 issue 或 job log |
+| `gitlab-runner lint` | 檢查設定檔的 TOML 語法，欄位型別與不認得的欄位，不連線到 GitLab。有錯誤時以非零狀態結束 |
+| `gitlab-runner verify` | 確認每個 runner 能用目前的 token 連到 GitLab。`--name` 只檢查一個 runner |
+| `gitlab-runner verify --delete` | 從設定檔移除 GitLab 不接受的 runner。無法復原，先備份設定檔 |
+| `gitlab-runner unregister --name <name>` | 移除指定的 runner。名稱重複時只移除第一個，`--all-runners` 移除全部 |
+| `gitlab-runner reset-token --name <name>` | 向 GitLab 重設 runner authentication token 並更新設定檔 |
 
-`register` 常用參數:
+對在網頁介面或 API 建立的 runner，`unregister` 只刪除這台主機的 runner manager 與本機設定。runner 仍然留在 GitLab，要在網頁介面或以 API 刪除 ([gitlab-runner unregister](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister))。
 
-| 參數 | 說明 |
-| --- | --- |
-| `--non-interactive` | 不詢問，所有值由參數提供 |
-| `--url` | GitLab 網址 |
-| `--token` | `glrt-` 開頭的 runner authentication token |
-| `--executor` | executor 名稱，例如 `docker` |
-| `--description` | 寫入 `config.toml` 的 `name` |
-| `--docker-image` | Docker executor 的預設映像檔 |
-| `--docker-privileged` | 啟用 privileged 模式 |
-| `--docker-volumes` | 額外掛載的 volume，可以重複指定 |
-| `--template-config` | 以 TOML 範本提供其他設定，只支援一個 `[[runners]]` 區段 |
+### `register` 的參數
+
+| 參數 | 環境變數 | 說明 |
+| --- | --- | --- |
+| `--non-interactive` | `REGISTER_NON_INTERACTIVE` | 不詢問，所有值由參數或環境變數提供 |
+| `--url` | `CI_SERVER_URL` | GitLab 網址 |
+| `--token` | `CI_SERVER_TOKEN` | `glrt-` 開頭的 runner authentication token |
+| `--executor` | `RUNNER_EXECUTOR` | executor 名稱，例如 `docker` |
+| `--description` | `RUNNER_NAME` | 寫入 `config.toml` 的 `name` |
+| `--docker-image` | `DOCKER_IMAGE` | Docker executor 的預設映像檔 |
+| `--docker-privileged` | `DOCKER_PRIVILEGED` | 啟用 privileged 模式，這會移除容器的隔離 |
+| `--docker-volumes` | `DOCKER_VOLUMES` | 額外掛載的 volume，可以重複指定 |
+| `--template-config` | `TEMPLATE_CONFIG_FILE` | 以 TOML 範本提供其他設定，範本必須剛好有一個 `[[runners]]` |
+
+以 `CI_SERVER_TOKEN` 提供 token，不要用 `--token`: 同一台主機的其他使用者能從行程清單讀到指令的參數，shell 也會把它寫入歷史記錄。註冊的步驟見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+
+`--tag-list`，`--run-untagged`，`--locked=false`，`--access-level`，`--maximum-timeout`，`--paused` 與 `--maintenance-note` 不能與 `glrt-` token 一起使用，`register` 會以 `FATAL` 結束。只寫 `--locked` 沒有作用，也沒有警告，因為它的預設值就是 `true`。這些屬性在 GitLab 建立 runner 時設定 ([Changes to the register command](https://docs.gitlab.com/ci/runners/new_creation_workflow/#changes-to-the-gitlab-runner-register-command-syntax))。
 
 ## 服務管理
 
 | 指令 | 說明 |
 | --- | --- |
-| `gitlab-runner install` | 把 runner 安裝為系統服務，套件安裝已自動完成 |
+| `gitlab-runner install` | 把 runner 安裝為系統服務。Linux 套件安裝時已經執行 |
 | `gitlab-runner uninstall` | 移除系統服務 |
 | `gitlab-runner start` | 啟動服務 |
-| `gitlab-runner stop` | 停止服務 |
-| `gitlab-runner restart` | 重新啟動服務 |
-| `gitlab-runner status` | 顯示服務狀態 |
-| `gitlab-runner run` | 在前景執行 runner manager，服務實際執行的就是這個指令 |
+| `gitlab-runner stop` | 停止服務。預設中止正在執行的 job |
+| `gitlab-runner restart` | 停止後再啟動服務 |
+| `gitlab-runner status` | 顯示服務狀態，服務沒有執行時以非零狀態結束 |
 
-## 除錯
+這些指令以 root 執行。`--service` 選擇服務名稱，用於一台主機上有多個服務的情況。以 root 執行 `install` 時，要用 `--user` 或 `--init-user` 指定執行 job 的帳號。
+
+## 執行與除錯
 
 | 指令 | 說明 |
 | --- | --- |
-| `gitlab-runner --debug run` | 以除錯記錄在前景執行 |
+| `gitlab-runner run` | 在前景執行 runner manager，系統服務執行的就是這個指令 |
+| `gitlab-runner run-single` | 只執行一個 runner，設定來自參數或環境變數，或以 `--runner` 選擇設定檔中的 runner。`--max-builds` 限制 job 數，`--wait-timeout` 限制等待新 job 的秒數 |
+| `gitlab-runner --debug run` | 以除錯記錄在前景執行。`--debug` 是全域參數，寫在指令之前 |
 | `gitlab-runner --version` | 顯示版本，架構與建置資訊 |
-| `gitlab-runner fleeting install` | 安裝 `config.toml` 中指定的 fleeting plugin |
+
+## fleeting plugin
+
+| 指令 | 說明 |
+| --- | --- |
+| `gitlab-runner fleeting install` | 安裝設定檔中 `plugin` 指定的 plugin，`--upgrade` 更新到符合版本條件的最新版 |
+| `gitlab-runner fleeting list` | 列出設定檔使用的 plugin 與版本 |
+| `gitlab-runner fleeting login` | 登入私有的 OCI registry，以 `--password-stdin` 從標準輸入讀取密碼 |
+
+plugin 的用途見 [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
 
 ## 訊號
 
 | 訊號 | 對 `gitlab-runner run` 的作用 |
 | --- | --- |
 | `SIGQUIT` | 停止接收新 job，等待正在執行的 job 結束後退出 |
-| `SIGTERM`，`SIGINT` | 立即中止正在執行的 job 並退出 |
+| `SIGTERM`，`SIGINT` | 中止正在執行的 job 並退出，再送一次時立即退出 |
 | `SIGHUP` | 重新載入設定檔 |
 
-升級或維護主機前，先在 GitLab 中暫停 runner，或送出 `SIGQUIT` 讓 job 正常結束。
+`gitlab-runner stop` 與套件升級預設送出 `SIGTERM`，正在執行的 job 會失敗。要讓 systemd 等 job 結束，建立下列 drop-in，再執行 `sudo systemctl daemon-reload` ([Overriding systemd](https://docs.gitlab.com/runner/configuration/init/#overriding-systemd)):
+
+```text title="/etc/systemd/system/gitlab-runner.service.d/kill.conf"
+[Service]
+KillMode=mixed
+TimeoutStopSec=7200
+KillSignal=SIGQUIT
+```
+
+systemd 最多等待 `TimeoutStopSec` 的秒數，之後以 `SIGKILL` 結束剩下的行程。不要用 `kill` 直接對系統服務的行程送 `SIGQUIT` 來停止它: 服務設定了 `Restart=always`，行程退出後 systemd 會再啟動一個。
 
 :::note[gitlab-runner exec]
-舊版的 `gitlab-runner exec` 可以在本機執行單一 job，目前的指令列表已經不包含這個指令。要在本機測試 pipeline，請推送到測試分支，或使用專用的測試專案。
+`gitlab-runner exec` 在 GitLab Runner 17.0 移除 ([CHANGELOG](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/CHANGELOG.md))。要測試 pipeline，推送到測試分支，或使用專用的測試專案。
 :::

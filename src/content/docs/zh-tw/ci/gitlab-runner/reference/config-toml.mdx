@@ -6,13 +6,21 @@ sidebar:
   order: 1
 ---
 
-`config.toml` 是 runner manager 唯一的設定檔。以 root 執行時位於 `/etc/gitlab-runner/config.toml`，以一般使用者執行時位於 `~/.gitlab-runner/config.toml`，容器中位於 `/etc/gitlab-runner/config.toml`。修改後 runner 會自動重新載入，全域的 `listen_address` 與 `[session_server]` 區段除外，修改這兩者後要執行 `gitlab-runner restart`。
+runner manager 從 `config.toml` 讀取設定。以 root 執行時位於 `/etc/gitlab-runner/config.toml`，官方容器映像檔也使用這個路徑，以一般使用者執行時位於 `~/.gitlab-runner/config.toml`。檔案包含 token，只讓執行 runner manager 的帳號讀取。
 
-本頁列出最常用的欄位。完整欄位與最新預設值以 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/) 為準。
+runner 每 3 秒檢查一次檔案，有變更時自動重新載入。本頁的設定中，下列幾項要重新啟動 runner 才生效:
+
+- 全域的 `listen_address`。
+- `[session_server]`。
+- `[runners.autoscaler]`，其中的 `[[runners.autoscaler.policy]]` 除外。
+
+新的檔案無法載入時，執行中的 runner 繼續使用舊的設定，下次重新啟動時才失敗。修改後執行 `gitlab-runner lint` 檢查檔案，再以 `gitlab-runner verify` 確認 token ([gitlab-runner 指令參考](/handbook/zh-tw/ci/gitlab-runner/reference/cli/))。
+
+本頁依 GitLab Runner 19.5.3 列出常用的欄位。完整的欄位見 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/)。
 
 ## 檔案結構
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 # 全域設定
 concurrent = 4
 check_interval = 3
@@ -21,18 +29,19 @@ shutdown_timeout = 30
 
 [session_server]
   listen_address = "[::]:8093"
+  advertise_address = "runner.example.com:8093"
   session_timeout = 1800
 
 # 每個 [[runners]] 是 GitLab 中的一個 runner
 [[runners]]
   name = "docker-runner"
-  url = "https://gitlab.com/"
+  url = "https://gitlab.example.com"
   token = "glrt-REDACTED"
   executor = "docker"
   limit = 4
 
   [runners.docker]
-    image = "alpine:latest"
+    image = "alpine:3.22"
     privileged = false
     volumes = ["/cache"]
 
@@ -43,70 +52,87 @@ shutdown_timeout = 30
     [runners.cache.s3]
       ServerAddress = "s3.amazonaws.com"
       BucketName = "example-runner-cache"
+      BucketLocation = "eu-central-1"
 ```
+
+TOML 把表格標題之後的鍵都算進那個表格，縮排沒有作用。`[[runners]]` 的 `url`，`token` 與 `limit` 等鍵要寫在 `[runners.docker]` 這類子表格之前。
 
 ## 全域設定
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
-| `concurrent` | 必填 | 所有 runner 設定合計同時執行的 job 上限，不能為 `0` |
+| `concurrent` | `1` | 所有 `[[runners]]` 合計同時執行的 job 上限。設為 `0` 時 runner 無法啟動 |
 | `check_interval` | `3` | 向 GitLab 請求新 job 的間隔秒數，小於等於 `0` 時使用預設值 |
 | `log_level` | `info` | `debug`，`info`，`warn`，`error`，`fatal` 或 `panic` |
 | `log_format` | `runner` | `runner`，`text` 或 `json`，集中收集記錄時使用 `json` |
-| `shutdown_timeout` | `30` | 強制關閉前等待正在執行的 job 的秒數 |
+| `shutdown_timeout` | `30` | 強制關閉的期限，單位秒。runner 收到 `SIGTERM` 後中止 job 並清理，超過期限時直接退出。它不會等待 job 完成 |
 | `listen_address` | 未啟用 | Prometheus 指標端點，格式為 `<host>:<port>`，修改後需要重新啟動 |
-| `connection_max_age` | `15m` | 與 GitLab 的 TLS 連線保持時間 |
+| `connection_max_age` | `15m` | 與 GitLab 的 TLS keepalive 連線在多久後重新建立 |
 
 ## `[session_server]`
 
-讓使用者從 GitLab UI 開啟 job 的互動式 web terminal。`listen_address` 是 runner 監聽的位址，`advertise_address` 是 GitLab 用來連線的位址，未設定時使用 `listen_address`。`session_timeout` 預設 `1800` 秒。修改這個區段後需要重新啟動 runner。
+讓使用者從 GitLab 的網頁介面開啟 job 的互動式 web terminal。`listen_address` 是 runner 監聽的位址，`advertise_address` 是 GitLab 用來連線的位址，未設定時使用 `listen_address`。`listen_address` 是 `[::]` 或 `0.0.0.0` 這類代表所有介面的位址時，必須設定 `advertise_address`，否則 GitLab 得到的位址無法連線 ([server.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/session/server.go))。`session_timeout` 預設 `1800` 秒。修改這個區段後需要重新啟動 runner。
 
 ## `[[runners]]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
-| `name` | | 說明用的名稱，不影響運作 |
-| `url` | | GitLab 網址 |
-| `token` | | runner authentication token，註冊時寫入，不是 registration token |
+| `name` | | 說明用的名稱，只存在這份設定檔 |
+| `url` | | GitLab 網址，可以引用環境變數 |
+| `token` | | runner authentication token，註冊時寫入，可以引用環境變數 |
 | `executor` | | `shell`，`docker`，`docker-windows`，`docker-autoscaler`，`instance`，`kubernetes`，`ssh`，`virtualbox`，`parallels`，`custom` 或 `docker+machine` |
 | `limit` | `0` | 這個 runner 同時執行的 job 上限，`0` 代表不限制 |
 | `request_concurrency` | `1` | 同時向 GitLab 發出的取 job 請求數 |
 | `output_limit` | `4096` | job log 的大小上限，單位 KB |
 | `builds_dir` | 依 executor | 建置目錄。Docker 與 Kubernetes 為容器內的 `/builds`，shell 為 `$PWD/builds` |
-| `cache_dir` | 依 executor | 本機快取目錄。Docker executor 必須同時列在 `volumes` 中 |
+| `cache_dir` | 依 executor | 本機 cache 目錄。Docker executor 的路徑必須同時列在 `volumes` 中 |
 | `environment` | | 加入或覆寫 job 的環境變數，例如 `["LC_ALL=en_US.UTF-8"]` |
 | `shell` | 依平台 | 產生腳本使用的 shell，例如 `bash`，`sh` 或 `pwsh` |
-| `pre_build_script` | | 在每個 job 的腳本之前執行 |
-| `post_build_script` | | 在每個 job 的腳本之後執行 |
-| `clone_url` | | 覆寫 clone 原始碼使用的網址，GitLab 對外網址與內部網址不同時使用 |
+| `pre_build_script` | | 在 job 的 `before_script` 之前執行，兩者使用同一個 shell |
+| `post_build_script` | | 在 job 的 `script` 之後，`after_script` 之前執行。前面的指令失敗時不執行 |
+| `clone_url` | | 覆寫 clone 原始碼使用的網址，只在 runner 無法連到 GitLab 的對外網址時設定 |
 
 ## `[runners.docker]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
 | `image` | | job 沒有指定 `image` 時使用的映像檔 |
-| `privileged` | `false` | 以 privileged 模式執行 build 與 service 容器 |
+| `privileged` | `false` | 以 privileged 模式執行 build 與 service 容器，這會移除容器的隔離 |
 | `pull_policy` | `always` | `always`，`if-not-present` 或 `never`，可以用陣列指定多個 |
 | `allowed_images` | 全部允許 | job 可以使用的映像檔，支援萬用字元 |
+| `allowed_services` | 全部允許 | job 可以使用的 service 映像檔，支援萬用字元 |
 | `allowed_pull_policies` | 只允許 `pull_policy` | job 可以在 `.gitlab-ci.yml` 中指定的拉取政策 |
 | `volumes` | | 額外掛載的 volume，語法與 `docker run -v` 相同 |
-| `disable_cache` | `false` | 停用自動建立的本機快取 volume，不影響分散式快取 |
-| `cpus`，`memory` | | 限制每個 build 容器的 CPU 與記憶體 |
+| `network_mode` | `bridge` | 容器使用的 Docker 網路，不能與 `FF_NETWORK_PER_BUILD` 同時使用 |
+| `security_opt` | | 安全選項，例如 seccomp 與 AppArmor profile，對所有 job 生效 |
+| `disable_cache` | `false` | 停用自動建立的本機 cache volume，不影響分散式 cache |
+| `cpus`，`memory` | | 限制 build 容器的 CPU 與記憶體。service 容器使用 `service_cpus` 與 `service_memory` |
 | `shm_size` | | `/dev/shm` 的大小，單位 byte |
-| `host` | 本機 Docker | Docker daemon 位址，例如使用 Podman 的 `unix:///run/user/1000/podman/podman.sock` |
+| `host` | `DOCKER_HOST` 或 `unix:///var/run/docker.sock` | Docker daemon 位址。使用 rootless Podman 時是 `unix:///run/user/<uid>/podman/podman.sock` |
 | `tls_verify` | `false` | 連線到 Docker daemon 時是否驗證 TLS |
 
-job 中的 `services` 也可以在 runner 端用 `[[runners.docker.services]]` 指定，欄位包含 `name`，`alias`，`entrypoint`，`command` 與 `environment`。
+`[[runners.docker.services]]` 為這個 runner 的每個 job 加上 service，常用欄位是 `name`，`alias`，`entrypoint`，`command` 與 `environment`。volume，網路與建置映像檔的權限見 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)。
 
 ## `[runners.cache]`
 
 | 欄位 | 預設 | 說明 |
 | --- | --- | --- |
 | `Type` | | `s3`，`gcs` 或 `azure` |
-| `Path` | | 快取網址的前綴路徑 |
-| `Shared` | `false` | 多個 runner 共用同一份快取 |
+| `Path` | | cache 物件路徑的前綴 |
+| `Shared` | `false` | 讓不同的 runner 共用 cache。為 `false` 時，路徑包含 runner 的 token 片段，各 runner 分開 |
 
-`[runners.cache.s3]` 常用欄位: `ServerAddress`，`BucketName`，`BucketLocation`，`AuthenticationType` (`iam` 或 `access-key`)，`AccessKey`，`SecretKey`，`Insecure`，`PathStyle`。`[runners.cache.gcs]` 與 `[runners.cache.azure]` 的欄位請參考官方文件。
+`[runners.cache.s3]` 的常用欄位:
+
+| 欄位 | 說明 |
+| --- | --- |
+| `ServerAddress` | S3 相容服務的 `host:port` |
+| `BucketName`，`BucketLocation` | bucket 的名稱與區域 |
+| `AuthenticationType` | `iam` 或 `access-key`。未設定時，`ServerAddress`，`AccessKey` 與 `SecretKey` 都有值就使用 `access-key`，否則使用 `iam` |
+| `AccessKey`，`SecretKey` | 靜態憑證。使用 `iam` 時不需要 |
+| `Insecure` | 設為 `true` 時以 HTTP 連線 |
+| `PathStyle` | 設為 `true` 時把 bucket 名稱放在路徑，而不是主機名稱。未設定時由 runner 依 `ServerAddress` 判斷 |
+
+`[runners.cache.gcs]` 與 `[runners.cache.azure]` 的欄位見 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnerscache-section)。設定的步驟見 [runner 的 cache 儲存與共用](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
 
 ## `[runners.kubernetes]`
 
@@ -117,9 +143,11 @@ job 中的 `services` 也可以在 runner 端用 `[[runners.docker.services]]` �
 | `cpu_request`，`cpu_limit` | build 容器的 CPU request 與 limit |
 | `memory_request`，`memory_limit` | build 容器的記憶體 request 與 limit |
 | `service_account` | job Pod 使用的 service account |
-| `privileged` | 以 privileged 模式執行容器 |
+| `privileged` | 以 privileged 模式執行 Pod 的所有容器，容器會接觸節點的 kernel |
 | `poll_timeout` | 等待 Pod 就緒的秒數，預設 `180` |
-| `pod_labels` | 加到每個 job Pod 的 labels |
+| `pod_labels` | 加到每個 job Pod 的 label |
+
+權限與資源的說明見 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。
 
 ## `[runners.autoscaler]`
 
@@ -129,20 +157,29 @@ Docker Autoscaler 與 Instance executor 使用的區段。
 | --- | --- |
 | `plugin` | fleeting plugin，例如 `aws`，`googlecloud` 或 `azure` |
 | `capacity_per_instance` | 每台機器同時執行的 job 數 |
-| `max_use_count` | 每台機器執行幾個 job 後就刪除，`1` 代表每個 job 都用新機器 |
-| `max_instances` | 機器數量上限 |
+| `max_use_count` | 每台機器執行幾個 job 後就刪除。`1` 代表每個 job 都用新機器，`0` 代表不限次數 |
+| `max_instances` | 機器數量上限，預設 `0` 代表不限制 |
 | `[runners.autoscaler.plugin_config]` | plugin 專用設定，例如 AWS Auto Scaling group 的 `name` |
 | `[runners.autoscaler.connector_config]` | 連線到機器的設定，例如 `username` 與 `use_external_addr` |
-| `[[runners.autoscaler.policy]]` | 閒置機器的政策，例如 `idle_count` 與 `idle_time` |
+| `[[runners.autoscaler.policy]]` | 閒置容量的政策。`idle_count` 是能立即執行的 job 數，`idle_time` 是閒置機器至少保留的時間 |
+
+容量的設計見 [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
 
 ## `[runners.feature_flags]`
 
-功能旗標可以在這裡設定，也可以用 `environment` 或 CI/CD 變數設定。優先順序為 `[runners.feature_flags]`，CI/CD 變數，`environment`，最後是預設值。
+同一個 feature flag 在多處設定時，runner 使用下列順序中的第一個值 ([build_settings.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/common/build_settings.go)):
 
-```toml title="config.toml"
+1. `[runners.feature_flags]`。
+2. CI/CD 變數。
+3. `[[runners]]` 的 `environment`。
+4. feature flag 的預設值。
+
+寫在 `[runners.feature_flags]` 的值因此不能由 job 覆寫。
+
+```toml title="config.toml (節錄)"
 [[runners]]
   [runners.feature_flags]
     FF_NETWORK_PER_BUILD = true
 ```
 
-所有旗標請參考 [Feature flags](https://docs.gitlab.com/runner/configuration/feature-flags/)。
+所有 feature flag 見 [Available feature flags](https://docs.gitlab.com/runner/configuration/feature-flags/#available-feature-flags)。

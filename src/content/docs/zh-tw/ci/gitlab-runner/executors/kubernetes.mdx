@@ -6,77 +6,109 @@ sidebar:
   order: 5
 ---
 
-Kubernetes executor 為每個 job 建立一個 Pod，job 結束後刪除。擴展能力由叢集提供: 叢集有空間，job 就能立即執行，搭配 cluster autoscaler 可以自動增加節點。
+Kubernetes executor 透過 Kubernetes API 為每個 job 建立一個 Pod。job 的容量來自叢集: 節點有足夠的資源時 Pod 才能排程，否則 job 等待到 `poll_timeout` 後失敗。代價是每個 job 都要先等待 Pod 排程，節點沒有映像檔時還要拉取，而且要有人維護叢集。
+
+下列情況不要使用 Kubernetes executor:
+
+- 沒有現成的叢集。只為了 CI 建立叢集時，還要維護控制平面，節點與網路。一台主機足夠時使用 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)。
+- job 需要 privileged 模式，而叢集同時執行其他服務。privileged 容器會接觸節點的 kernel ([Prevent host kernel exposure](https://docs.gitlab.com/runner/executors/kubernetes/#prevent-host-kernel-exposure))。改用每台機器只執行一個 job 的 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
 
 ## job Pod 的組成
 
 | 容器 | 用途 |
 | --- | --- |
 | `build` | 執行 job 的腳本，使用 job 的 `image` |
-| `helper` | clone 原始碼，處理快取與 artifacts |
-| `svc-0`，`svc-1` 或 service 別名 | job 的 `services`，可以用 DNS 名稱或 `localhost` 連線 |
+| `helper` | clone 原始碼，處理 cache 與 artifact |
+| service 的別名，或 `svc-0`，`svc-1` | job 的 `services` |
 
-同一個 Pod 中的容器共用網路與 `localhost` 位址。目前版本的 service 可以用 DNS 名稱連線，舊版 runner 只能用 `localhost` 加上連接埠。GitLab Runner 17.9 起，符合 DNS label 規則的別名會成為 service 容器名稱，其他 service 命名為 `svc-N`。同一個 Pod 中的 service 不能使用相同的連接埠。
+GitLab Runner 17.9 起，符合 DNS label 規則且沒有重複的別名成為 service 容器的名稱，其他 service 命名為 `svc-N` ([How the runner creates Kubernetes pods](https://docs.gitlab.com/runner/executors/kubernetes/#how-the-runner-creates-kubernetes-pods))。
 
-runner 預設使用 `attach` 而不是 `exec` 執行腳本，因此 runner 的 service account 需要 `pods/attach` 權限。舊的 `exec` 方式可以用 `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` 啟用，但不建議。
+同一個 Pod 的容器共用網路。job 能以 DNS 名稱或 `localhost` 連到 service，而兩個使用相同 port 的 service 不能放在同一個 job。這一點與 Docker executor 不同: 那裡每個 service 有自己的位址。
+
+runner 預設以 `attach` 執行腳本，不使用 `exec`，避免網路不穩時 job 提早被標示為成功 ([Job execution](https://docs.gitlab.com/runner/executors/kubernetes/#job-execution))。`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` 能換回 `exec`，GitLab 計畫移除這個舊方式。
 
 ## 以 Helm 安裝
 
-runner manager 本身也在叢集中以 Deployment 執行，透過 Kubernetes API 建立 job Pod。
-
-```sh
-helm repo add gitlab https://charts.gitlab.io
-helm repo update
-kubectl create namespace gitlab-runner
-```
+官方的 Helm chart 把 runner manager 部署為叢集中的 Deployment，並預設使用 Kubernetes executor。`config` 是 runner 的設定範本，內容與 `config.toml` 相同。這個範例沒有設定 `rbac.rules`，正式環境要依 [權限與安全](#權限與安全) 縮小權限:
 
 ```yaml title="values.yaml"
-gitlabUrl: https://gitlab.com/
-runnerToken: glrt-REDACTED
+gitlabUrl: https://gitlab.example.com
 rbac:
+  create: true
+serviceAccount:
   create: true
 concurrent: 10
 runners:
+  secret: gitlab-runner-token
   config: |
     [[runners]]
       [runners.kubernetes]
         namespace = "{{.Release.Namespace}}"
-        image = "alpine:latest"
+        image = "alpine:3.22"
         cpu_request = "500m"
         memory_request = "512Mi"
         cpu_limit = "2"
         memory_limit = "2Gi"
 ```
 
-```sh
-helm install --namespace gitlab-runner gitlab-runner -f values.yaml gitlab/gitlab-runner
-```
+`runners.secret` 是一個 Kubernetes Secret 的名稱，chart 從它的 `runner-token` 欄位讀取 token。Secret 還要有空的 `runner-registration-token` 欄位，因為 chart 掛載這兩個欄位。chart 也接受 `runnerToken`，但 token 會以明文留在 `values.yaml`，跟著檔案進入版本控制。
 
-正式環境不要把 token 寫在 `values.yaml` 中，改用 Kubernetes Secret 並在 values 中引用。安裝細節請參考 [GitLab Runner Helm chart](https://docs.gitlab.com/runner/install/kubernetes/)。
+建立 Secret 與安裝的步驟見 [練習 7](/handbook/zh-tw/ci/gitlab-runner/labs/07-kubernetes-executor/) 與 [GitLab Runner Helm chart](https://docs.gitlab.com/runner/install/kubernetes/)。
 
 ## 資源設定
 
-- 為 build 容器設定 `cpu_request` 與 `memory_request`，讓排程器能正確放置 Pod，避免節點超賣。
-- helper 與 service 容器有各自的設定，例如 `helper_cpu_request` 與 `service_memory_limit`。
-- 允許 job 覆寫資源時，用 `cpu_limit_overwrite_max_allowed` 等設定限制上限。
-- 用 `node_selector` 與 tolerations 把 job Pod 放到專用的節點池，避免影響其他工作負載。
+Kubernetes 依 request 排程 Pod，依 limit 限制用量。只設定 limit 時，Kubernetes 以它作為 request。兩者都沒有設定時，排程器不知道 job 需要多少資源，會把過多的 Pod 放在同一個節點 ([Kubernetes 文件](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/))。
+
+`cpu_*` 與 `memory_*` 只設定 build 容器。helper 與 service 容器有各自的設定，例如 `helper_cpu_request` 與 `service_memory_limit`。設定 `cpu_limit_overwrite_max_allowed` 這類上限後，job 才能以變數覆寫資源，留空時停用覆寫 ([CPU requests and limits](https://docs.gitlab.com/runner/executors/kubernetes/#cpu-requests-and-limits))。
+
+`node_selector` 把 job Pod 限制在符合標籤的節點，讓 job 不與其他服務搶資源。節點另外加上 taint，並以 `node_tolerations` 讓 job Pod 容許它，其他服務就不會排到這些節點。
+
+叢集要等 cluster autoscaler 增加節點時，job 會跟著等待。runner 18.10 起可以用 `[runners.kubernetes.autoscaler]` 維持低優先權的 pause Pod，先占住容量，job 出現時由 job Pod 取代 ([Pause pods](https://docs.gitlab.com/runner/executors/kubernetes/#pre-warm-cluster-capacity-with-pause-pods))。代價是閒置的節點也要付費。
 
 ## 權限與安全
 
-- runner 的 service account 只需要在 job namespace 中建立，讀取，attach 與刪除 Pod，以及管理 Secret 的權限。
-- job Pod 使用 `service_account` 指定的帳號。不要給它叢集層級的權限。
-- 避免 `privileged = true` 與 `hostPath` 掛載 Docker socket。這兩者會讓 job 取得節點的控制權。
-- 建置容器映像檔時優先使用 BuildKit rootless 或 Buildah，不要使用 Docker-in-Docker。
+runner 的 service account 需要在 job 的 namespace 中有下列權限。`rbac.create: true` 讓 chart 建立 Role，但沒有設定 `rbac.rules` 時，這個 Role 的權限比下表大得多: runner 能讀寫 namespace 中的所有 Secret，也能在其中的每個 Pod 執行指令。所以把下表寫進 `rbac.rules`，並讓 runner 使用自己的 namespace ([Limit the permissions the chart grants](https://docs.gitlab.com/runner/install/kubernetes_helm_chart_configuration/#limit-the-permissions-the-chart-grants))。
 
-## 快取
+| 資源 | 動作 | 需要的時機 |
+| --- | --- | --- |
+| `pods` | `create`，`delete`，`get`，`list`，`watch` | 一律需要。缺少 `list` 或 `watch` 時，runner 記錄警告並改用舊的追蹤方式 |
+| `pods/attach` | `create`，`delete`，`get`，`patch` | 預設的 `attach` 執行方式 |
+| `pods/exec` | `create`，`delete`，`get`，`patch` | 一律需要 |
+| `pods/log` | `get`，`list` | job 設定 `CI_DEBUG_SERVICES`，或啟用 `FF_KUBERNETES_HONOR_ENTRYPOINT`，`FF_WAIT_FOR_POD_TO_BE_REACHABLE` |
+| `secrets` | `create`，`delete`，`get`，`update` | 一律需要 |
+| `services` | `create`，`get` | 一律需要 |
+| `serviceaccounts` | `get` | 一律需要 |
+| `events` | `list` | job 失敗後讀取 Pod 的警告事件，由預設啟用的 `print_pod_warning_events` 使用 |
 
-Kubernetes executor 沒有持久的本機快取，每個 Pod 都是全新的環境。需要快取時設定 [分散式快取](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)，例如叢集內的 MinIO 或雲端物件儲存。
+其他功能需要額外的權限，完整的 Role 見 [Configure runner API permissions](https://docs.gitlab.com/runner/executors/kubernetes/#configure-runner-api-permissions)。
+
+job Pod 使用 `service_account` 指定的帳號，它與 runner 自己的帳號是兩件事。job 的腳本能使用這個帳號的權限，所以不要給它叢集層級的權限。job 不呼叫 Kubernetes API 時，設定 `automount_service_account_token = false`。
+
+不要以 `privileged = true` 或掛載節點的 Docker socket 來建置映像檔。前者讓容器接觸節點的 kernel，後者讓 job 碰到節點上的其他容器。改用 rootless BuildKit，並只為 build 容器把 seccomp 與 AppArmor profile 設為 `Unconfined`。AppArmor 的設定需要 Kubernetes 1.30 以上 ([Set seccomp and AppArmor profiles](https://docs.gitlab.com/runner/executors/kubernetes/#set-seccomp-and-apparmor-profiles)):
+
+```toml title="config.toml (節錄)"
+[runners.kubernetes]
+  [runners.kubernetes.build_container_security_context]
+    [runners.kubernetes.build_container_security_context.seccomp_profile]
+      type = "Unconfined"
+
+    [runners.kubernetes.build_container_security_context.app_armor_profile]
+      type = "Unconfined"
+```
+
+這個設定對 runner 的所有 job 生效，所以為建置使用專用的 runner。job 還需要 `BUILDKITD_FLAGS`，見 [不使用 privileged 建置映像檔](/handbook/zh-tw/ci/gitlab-runner/guides/security/#不使用-privileged-建置映像檔)。
+
+## cache
+
+runner 把 cache 的壓縮檔放在 Pod 的 `/cache`。沒有為這個路徑掛載 volume 時，它隨 Pod 一起消失，下一個 job 讀不到。設定 [分散式 cache](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/) 讓 job 從物件儲存下載，或以 `[[runners.kubernetes.volumes.pvc]]` 掛載持久的 volume。後者依 volume 的 access mode，可能把 job 限制在同一個節點 ([Custom volume mount](https://docs.gitlab.com/runner/executors/kubernetes/#custom-volume-mount))。
 
 ## 常見問題
 
-- **Pod 一直 pending**: 叢集資源不足或 `node_selector` 沒有符合的節點。用 `kubectl describe pod` 查看事件。
-- **等待 Pod 逾時**: 拉取大型映像檔時超過 `poll_timeout` (預設 180 秒)。調大這個值或預先在節點上快取映像檔。
-- **service 連不上**: 確認 runner 版本支援 DNS 名稱，舊版改用 `localhost` 加上連接埠。兩個 service 使用相同連接埠時，其中一個會無法啟動。
-- **權限錯誤**: 確認 runner 的 Role 包含 `pods/attach` 與 `pods/exec`。
+| 現象 | 原因 | 處理 |
+| --- | --- | --- |
+| Pod 停在 `Pending` | 節點的資源不足，或沒有節點符合 `node_selector` | 以 `kubectl describe pod` 讀取事件 |
+| `timed out waiting for pod to start` | Pod 在 `poll_timeout` (預設 180 秒) 內沒有就緒，例如叢集無法排程或映像檔很大 | 調大 `poll_timeout`，或預先在節點上拉取映像檔 |
+| service 無法啟動 | 同一個 job 的兩個 service 使用相同的 port | 改變其中一個 service 監聽的 port |
+| 建立 Pod 或執行腳本時權限不足 | Role 缺少上表的權限 | 對照上表，在 `rbac.rules` 補上缺少的項目 |
 
-詳細說明請參考 [Kubernetes executor](https://docs.gitlab.com/runner/executors/kubernetes/)。
+其他錯誤訊息見 [Troubleshooting the Kubernetes executor](https://docs.gitlab.com/runner/executors/kubernetes/troubleshooting/)。

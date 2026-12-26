@@ -6,20 +6,27 @@ sidebar:
   order: 2
 ---
 
-Shell executor 直接在 runner 主機上執行 job 的腳本，沒有任何容器或 VM 隔離。它最簡單，也最危險。
+Shell executor 直接在 runner 主機上執行 job 的腳本，沒有任何容器或 VM 隔離。job 以 runner 執行帳號的權限執行，能讀取同一台主機上其他專案的程式碼 ([Security for self-managed runners](https://docs.gitlab.com/runner/security/#usage-of-shell-executor))，所以只用來執行可信任的程式碼。
+
+job 能在容器中執行，或 runner 服務互不信任的專案時，不要使用 shell executor，改用 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)。它處於維護模式，只接受重大安全修正。
 
 ## 運作方式
 
-- 以 Linux 套件安裝時，job 以 `gitlab-runner` 使用者的身分執行。
-- job 使用主機上已經安裝的工具，`.gitlab-ci.yml` 中的 `image` 與 `services` 不會生效。
-- 原始碼 clone 到 `builds_dir`，預設為 `gitlab-runner` 家目錄下的 `builds/`。
-- 本機快取存放在 `/home/gitlab-runner/cache/` 下。
-- 在 Linux 上預設使用 `bash`，在 Windows 上使用 `pwsh`。
+以 Linux 套件安裝時，套件建立 `gitlab-runner` 帳號，所有 job 都以這個帳號執行 ([Run scripts as an unprivileged user](https://docs.gitlab.com/runner/executors/shell/#run-scripts-as-an-unprivileged-user))。job 使用主機上已經安裝的工具，主機至少要有 Git。`.gitlab-ci.yml` 中的 `image` 與 `services` 不會生效。
 
-```toml title="config.toml"
+| 內容 | 套件安裝的預設路徑 | 改變路徑的設定 |
+| --- | --- | --- |
+| 原始碼 | `/home/gitlab-runner/builds/<short-token>/<concurrent-id>/<namespace>/<project>` | `builds_dir` |
+| cache | `/home/gitlab-runner/cache/<namespace>/<project>` | `cache_dir` |
+
+`<short-token>` 是 runner token 去掉 `glrt-` 這類前綴之後的前 9 個字元 ([shorten_token.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/helpers/shorten_token.go))，`<concurrent-id>` 是同一專案同時執行的 job 的編號。
+
+在 Linux 上預設使用 `bash`，在 Windows 上使用 `pwsh`。runner 以 login shell 執行腳本 ([Shell profile loading](https://docs.gitlab.com/runner/shells/#shell-profile-loading))，在 Debian 上讀取 `~/.profile`，不讀取 `~/.bashrc`。job 需要的 `PATH` 因此要寫在 `~/.profile`。`~/.bash_logout` 中清除畫面的指令會讓 job 在 `Prepare environment` 階段失敗。
+
+```toml title="config.toml (節錄)"
 [[runners]]
   name = "shell-runner"
-  url = "https://gitlab.com/"
+  url = "https://gitlab.example.com"
   token = "glrt-REDACTED"
   executor = "shell"
   shell = "bash"
@@ -27,26 +34,26 @@ Shell executor 直接在 runner 主機上執行 job 的腳本，沒有任何容�
 
 ## 適用情境
 
-- job 需要使用主機的硬體，例如 USB 裝置，GPU 或嵌入式開發板。
 - job 需要主機上的特定軟體或授權，而且無法放進容器。
+- job 使用無法交給容器的裝置。Docker executor 能以 `devices` 開放 USB 裝置，以 `gpus` 開放 GPU，先確認這兩個設定是否足夠。
 - 在 Windows 或 macOS 主機上執行原生建置，而且只有可信任的專案會使用。
-- 學習 runner 的運作，因為它最容易觀察。
+- 學習 runner 的運作: 原始碼，cache 與行程都直接在主機上看得到。
 
 ## 限制
 
-- job 之間沒有隔離。前一個 job 留下的檔案，程序或環境設定可能影響下一個 job。
-- 所有 job 共用主機的工具版本，不同專案需要不同版本時難以管理。
-- job 可以讀取 `gitlab-runner` 使用者能讀的所有檔案，包括其他專案的原始碼與快取。
-- 無法自動擴展。
+- 前一個 job 留下的檔案，行程或環境設定會影響下一個 job。例如一個 job 寫入 `/tmp` 或 `~/.profile` 的內容，下一個 job 讀得到。runner 只在 job 取消或逾時的時候結束 job 的行程，腳本正常結束時，輸出已經導向別處的背景行程繼續執行 ([shell.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/shell/shell.go))。
+- 所有 job 共用主機的工具版本，不同專案不能各自指定版本。
+- job 可以讀取 `gitlab-runner` 帳號能讀的所有檔案，包括其他專案的原始碼與 cache。
+- 同時執行的 job 數受限於一台主機，不能自動擴展。
 
 ## 安全建議
 
-- 只讓可信任的專案使用 shell runner，設定為 project runner 並 **Lock to current projects**。
-- 用 tags 讓 job 明確選擇 shell runner，不要啟用 Run untagged。
-- 不要讓 `gitlab-runner` 使用者擁有 sudo 權限，也不要加入 `docker` 群組，除非確實需要。
-- 啟用 `FF_ENABLE_JOB_CLEANUP`，讓 runner 在 job 結束後清理建置目錄。
+- 建立 project runner，並選取 **Lock to current projects**，讓其他專案不能啟用它。
+- 以 tags 讓 job 明確選擇 shell runner，不要選取 **Run untagged**。
+- 不要給 `gitlab-runner` 帳號 sudo 權限，也不要把它加入 `docker` 群組。這個群組的成員能取得主機的 root 權限，job 也就能取得。
+- 啟用 `FF_ENABLE_JOB_CLEANUP`，讓 runner 在 job 結束後清理專案目錄 ([Clean up the .git folder](https://docs.gitlab.com/runner/security/#clean-up-the-git-folder-after-each-build))。它不清理 `/tmp`，家目錄與背景行程。
 
-詳細說明請參考 [Shell executor](https://docs.gitlab.com/runner/executors/shell/) 與 [Security for self-managed runners](https://docs.gitlab.com/runner/security/)。
+前兩項在建立 runner 時設定，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
 
 ## 練習
 

@@ -6,38 +6,39 @@ sidebar:
   order: 6
 ---
 
-本頁的 executor 都處於維護模式或已棄用。它們仍然可以使用，但不會再新增功能。新的環境應優先選擇 Docker，Docker Autoscaler，Instance 或 Kubernetes executor。
+SSH，VirtualBox，Parallels 與 Custom executor 處於維護模式，只接受重大安全修正，不再新增功能。Docker Machine executor 已經棄用，預計在 GitLab 20.0 移除 ([Executors in maintenance mode](https://docs.gitlab.com/runner/executors/#executors-in-maintenance-mode))。
+
+Docker，Docker Autoscaler，Instance 或 Kubernetes executor 能執行你的 job 時，不要在新環境使用本頁的 executor: 新功能只加入前面四種，日後還要再遷移一次。選擇的方式見 [選擇 executor](/handbook/zh-tw/ci/gitlab-runner/executors/)。
 
 ## SSH executor
 
-runner 透過 SSH 連到一台遠端主機，在遠端主機上執行 job 的腳本。它和 shell executor 一樣沒有隔離，只是執行位置換成另一台主機。
+runner 透過 SSH 連到一台遠端主機，在那裡執行 job 的腳本。它能在沒有安裝 runner 的主機上執行指令，但 job 之間沒有隔離，與 shell executor 相同，只是位置換成另一台主機。它只支援 Bash 腳本，不支援 `image`，`services` 與 cache ([SSH](https://docs.gitlab.com/runner/executors/ssh/))。
 
-- 適用: 需要在無法安裝 runner 的主機上執行指令，例如特殊的嵌入式系統。
-- 限制: 不支援 `image` 與 `services`，遠端主機需要 `git`。
-- 替代: 在目標主機上安裝 runner 並使用 shell executor，或改用 Instance executor。
+遠端主機需要 Git，要上傳 artifact 時還需要 `gitlab-runner` 執行檔。既然遠端主機能安裝這個執行檔，在那裡安裝 runner 並使用 [shell executor](/handbook/zh-tw/ci/gitlab-runner/executors/shell/) 就能省去 SSH 憑證，也能使用 cache。
 
 ## VirtualBox 與 Parallels executor
 
-runner 為每個 job 從基礎 VM 複製一台新 VM，透過 SSH 執行 job，結束後刪除。每個 job 都有乾淨的作業系統，但啟動較慢，而且需要在主機上安裝 VirtualBox 或 Parallels。
+runner 為每個並行位置從基礎 VM 複製一台 VM，名稱是 `<基礎 VM 的名稱>-runner-<short-token>-concurrent-<id>` ([virtualbox.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/virtualbox/virtualbox.go))。VM 已經存在時不再複製，而是在每個 job 之前還原快照，再以 SSH 連進 VM 執行 job，結束後停止 VM ([How it works](https://docs.gitlab.com/runner/executors/virtualbox/#how-it-works))。job 因此從同一個快照開始，並與主機隔著完整的 VM。Apple Silicon 上的 Parallels 不支援快照，runner 改為在每個 job 刪除 VM 並重新複製 ([parallels.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/parallels/parallels.go))。
 
-- 適用: 在單一實體主機上需要完整 VM 隔離，例如 macOS 主機上的 Parallels。
-- 替代: 雲端環境改用 Instance executor。
+代價是每個 job 都要還原或複製一台 VM 並啟動它，基礎 VM 的更新也要自己維護。兩者不支援本機 cache，只支援分散式 cache。在雲端上改用 [Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)，它能依 job 數量增減機器。
 
 ## Custom executor
 
-Custom executor 讓你用自己的腳本實作 executor 的每個階段: `config`，`prepare`，`run` 與 `cleanup`。runner 在每個階段呼叫對應的腳本，由腳本決定 job 在哪裡執行。
+Custom executor 在 `config`，`prepare`，`run` 與 `cleanup` 四個階段呼叫你提供的程式，由這些程式決定 job 在哪裡執行。`run` 在一個 job 中會呼叫多次，clone，還原 cache，執行腳本與上傳 artifact 各是一次 ([Custom executor](https://docs.gitlab.com/runner/executors/custom/#stages))。
 
-- 適用: 官方 executor 都不支援的環境，例如特殊的虛擬化平台或叢集排程系統。
-- 代價: 隔離，清理與錯誤處理都要自己負責，維護成本高。
-
-介面規格請參考 [Custom executor](https://docs.gitlab.com/runner/executors/custom/)。
+它適合 GitLab Runner 沒有支援的環境，例如 LXD 或 libvirt。job 之間有沒有隔離，失敗後有沒有清除環境，完全取決於這些程式，runner 不檢查。環境中還要自己準備 Git 與 `gitlab-runner`，否則 clone，cache 與 artifact 都無法運作。
 
 ## Docker Machine executor
 
-Docker Machine executor 以 Docker Machine 在雲端建立 VM，在 VM 上以 Docker 執行 job。它曾經是 GitLab.com 與許多自架環境自動擴展的標準作法。
+Docker Machine executor 以 Docker Machine 在雲端建立 VM，再於 VM 上以 Docker 執行 job。它在 GitLab 17.5 棄用，預計在 GitLab 20.0 (2027 年 5 月) 移除。在移除之前，GitLab 只修正會讓 job 無法執行或影響執行成本的重大問題。Docker 已經棄用 Docker Machine，目前由 GitLab 維護一個 fork ([Docker Machine](https://docs.gitlab.com/runner/executors/docker_machine/#forked-version-of-docker-machine))。
 
-- 狀態: GitLab 17.5 棄用，預計 GitLab 20.0 (2027 年 5 月) 移除。Docker 官方也已經棄用 Docker Machine 工具。
-- GitLab 目前只修正會讓 job 無法執行或影響執行成本的重大問題。
-- 替代: 遷移到 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。`[runners.machine]` 的 `IdleCount` 與 `IdleTime` 大致對應到 `[[runners.autoscaler.policy]]` 的 `idle_count` 與 `idle_time`，`MaxBuilds` 對應到 `max_use_count`。
+使用它的環境應在 20.0 之前遷移到 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。主要設定的對應如下:
 
-棄用說明請參考 [Docker Machine executor autoscale configuration](https://docs.gitlab.com/runner/configuration/autoscale/)。
+| `[runners.machine]` | Docker Autoscaler | 差異 |
+| --- | --- | --- |
+| `IdleCount` | `[[runners.autoscaler.policy]]` 的 `idle_count` | 舊值是機器數，新值是 job 數。`capacity_per_instance` 大於 `1` 時要換算 |
+| `IdleTime` | `[[runners.autoscaler.policy]]` 的 `idle_time` | 舊值是秒數，新值是 `20m0s` 這類字串 |
+| `MaxBuilds` | `[runners.autoscaler]` 的 `max_use_count` | 意義相同 |
+| `MachineDriver`，`MachineOptions` | `plugin` 與 `plugin_config` | 機器規格改在雲端的機器群組設定 |
+
+各欄位的定義見 [`[runners.machine]`](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersmachine-section) 與 [`[[runners.autoscaler.policy]]`](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersautoscalerpolicy-sections)。

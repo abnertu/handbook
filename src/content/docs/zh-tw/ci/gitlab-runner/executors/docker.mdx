@@ -1,51 +1,43 @@
 ---
 title: Docker executor
-description: Docker executor 的容器組成，job 執行階段，services 網路，volume 與快取，以及搭配 Podman 的設定。
+description: Docker executor 的容器組成，services 網路，volume 與 cache，搭配 Podman 的設定，以及建置映像檔需要的權限。
 sidebar:
   label: Docker
   order: 3
 ---
 
-Docker executor 為每個 job 建立新的容器，job 結束後刪除。它是最常用的 executor: 設定簡單，隔離良好，job 可以自行指定映像檔。
+Docker executor 為每個 job 建立新的容器，job 以 `image` 自行指定映像檔，所以不同專案的工具版本不會互相影響。代價是 runner 控制 Docker daemon，而 rootful Docker 的 daemon 以 root 執行: 掛載 Docker socket 的 job 能取得主機的 root 權限 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))，privileged 模式則關閉容器的安全機制 ([Security](https://docs.gitlab.com/runner/security/#usage-of-docker-executor))。
+
+下列情況不要使用 Docker executor:
+
+- job 需要完整的作業系統，例如 macOS 建置。改用 [Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
+- 主機不能執行以 root 執行的 daemon。改用 [rootless Podman](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)，executor 仍然是 `docker`。
+- 等待中的 job 經常超過一台主機的容量。改用 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/) 或 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。
 
 ## 一個 job 的容器
 
 | 容器 | 映像檔 | 用途 |
 | --- | --- | --- |
-| helper 容器 | GitLab Runner helper image | clone 原始碼，還原與上傳快取，下載與上傳 artifacts |
+| helper 容器 | GitLab Runner 的 helper 映像檔 | clone 原始碼，還原與上傳 cache，下載與上傳 artifact |
 | build 容器 | job 的 `image`，未指定時使用 `[runners.docker]` 的 `image` | 執行 `before_script`，`script` 與 `after_script` |
 | service 容器 | job 的 `services` | 提供資料庫，Docker daemon 等相依服務 |
 
-所有容器共用同一個建置目錄 volume，預設掛載在 `/builds/<namespace>/<project>`。
-
-## 執行階段
-
-1. **Prepare**: 拉取映像檔，建立並啟動 services。
-2. **Pre-job**: 在 helper 容器中 clone 原始碼，還原快取，下載 artifacts。
-3. **Job**: 在 build 容器中執行腳本。
-4. **Post-job**: 在 helper 容器中建立並上傳快取，上傳 artifacts。
+原始碼預設在 `/builds/<namespace>/<project>`。runner 也把 `/builds` 掛載到 service 容器 ([Building a directory in a service](https://docs.gitlab.com/runner/executors/docker/#building-a-directory-in-a-service))，所以 service 讀得到 job 的檔案。這些容器在 job 的哪個階段執行，見 [job 生命週期](/handbook/zh-tw/ci/gitlab-runner/concepts/architecture/#job-生命週期)。
 
 ## services 與網路
 
-job 透過 service 的別名連線，例如 `postgres` service 可以用主機名稱 `postgres` 連線。
+job 以 service 的別名連線，例如 `alias: db` 的 service 的主機名稱是 `db`。沒有別名時，名稱來自映像檔: 去掉 tag，`/` 換成 `__` 或 `-`，例如 `valkey/valkey:latest` 是 `valkey__valkey` 與 `valkey-valkey` ([Access services hostnames](https://docs.gitlab.com/runner/executors/docker/#access-services-hostnames))。`services` 的寫法見 [GitLab CI 關鍵字](/handbook/zh-tw/ci/pipeline-config/reference/gitlab-ci-keywords/)。
 
-```yaml title=".gitlab-ci.yml"
-test:
-  image: python:3.13
-  services:
-    - name: postgres:17
-      alias: db
-  variables:
-    POSTGRES_PASSWORD: example
-    DATABASE_URL: postgresql://postgres:example@db:5432/postgres
-  script:
-    - pip install psycopg
-    - python -c "import psycopg, os; psycopg.connect(os.environ['DATABASE_URL']); print('ok')"
-```
+runner 有兩種方式把 service 接到 job:
 
-建議啟用 `FF_NETWORK_PER_BUILD`。runner 會為每個 job 建立獨立的 bridge 網路，連接 build 容器與 service 容器，job 結束後刪除網路。service 之間也可以互相連線，build 容器在網路中的別名為 `build`。bridge 網路與容器名稱解析的原理見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/)。
+| 模式 | 名稱解析 | 限制 |
+| --- | --- | --- |
+| 預設的 `bridge` 網路 | runner 18.7.0 起以 Docker 的 `extra_hosts` 把 service 的別名寫入 build 容器 | service 無法解析 build 容器的名稱。daemon 停用 `icc` 時，容器之間無法連線 |
+| `FF_NETWORK_PER_BUILD` | Docker 的 DNS，build 容器與 service 能互相解析，build 容器的別名是 `build` | 不能同時設定 `network_mode` |
 
-```toml title="config.toml"
+`FF_NETWORK_PER_BUILD` 為每個 job 建立一個 bridge 網路，job 結束後移除。GitLab 建議這個模式 ([Network configurations](https://docs.gitlab.com/runner/executors/docker/#network-configurations))，搭配 Podman 使用 `services` 時也必須啟用它。bridge 網路與容器名稱解析的原理見 [網路](/handbook/zh-tw/containers/engines/concepts/networking/)。
+
+```toml title="config.toml (節錄)"
 [[runners]]
   executor = "docker"
 
@@ -53,58 +45,81 @@ test:
     FF_NETWORK_PER_BUILD = true
 ```
 
-啟用後不要再設定 `network_mode`。網路設定的細節與已知問題請參考 [Docker executor](https://docs.gitlab.com/runner/executors/docker/)。
+`[runners.feature_flags]` 要放在 `[[runners]]` 的所有純量鍵之後。TOML 把表格標題之後的鍵都算進那個表格，所以插在 `url` 或 `executor` 之前會讓設定檔無法載入，[監控與疑難排解](/handbook/zh-tw/ci/gitlab-runner/guides/monitoring-troubleshooting/#修改-configtoml-之後沒有生效) 重現了這個錯誤。
 
-## volume 與快取
+[練習 3](/handbook/zh-tw/ci/gitlab-runner/labs/03-docker-services/) 以 PostgreSQL service 觀察這些容器與網路。
 
-- `volumes` 中列出的目錄在 job 之間持續存在。只寫容器路徑時，例如 `/cache`，runner 會建立 Docker volume。寫成 `<host-path>:<path>` 時掛載主機目錄。
-- 預設的本機快取位於容器中的 `/cache`。修改 `cache_dir` 時，新路徑也必須列在 `volumes` 中。
-- 不同 runner 設定的快取 volume 名稱不同，不會互相共用。需要共用時使用分散式快取或共用的主機目錄。
+## volume 與 cache
+
+`volumes` 中的目錄在 job 之間保留。只寫容器路徑時，例如 `/cache`，runner 建立 Docker volume。寫成 `<host-path>:<path>` 時掛載主機目錄 ([Persistent storage](https://docs.gitlab.com/runner/executors/docker/#persistent-storage))。兩種寫法的差別見 [volume 與權限](/handbook/zh-tw/containers/engines/guides/volumes-and-permissions/)。
+
+runner 18.4.0 起，volume 名稱是 `runner-<runner-id-hash>-cache-<路徑的 MD5>`，ref 是 protected，或 cache 的 key 以 `-protected` 結尾時，名稱另外加上 `-protected` ([volume.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/docker/volume.go))。雜湊由 runner 的 token，system ID，專案 ID 與同時執行的編號算出，所以不同 runner，不同專案，以及同一專案同時執行的 job 都使用不同的 volume。需要共用時設定 [分散式 cache](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
+
+本機 cache 預設放在容器的 `/cache`。修改 `[[runners]]` 的 `cache_dir` 時，新路徑也要列在 `volumes` 中，否則 cache 隨容器一起消失。
+
+cache volume 與拉取過的映像檔會留在主機上，持續占用磁碟。套件附帶的 `/usr/share/gitlab-runner/clear-docker-cache` 移除帶有 runner label 的停止容器，映像檔與 volume，包括 cache volume，也移除主機上所有未使用的 Docker 網路。job 拉取的映像檔沒有這個 label，要另外清理。官方建議以 `cron` 定期執行 ([clear-docker-cache](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/packaging/root/usr/share/gitlab-runner/clear-docker-cache)，[Clear the Docker cache](https://docs.gitlab.com/runner/executors/docker/#clear-the-docker-cache))。
 
 ## 搭配 Podman
 
-Docker executor 可以透過 Podman 的 Docker 相容 API 執行，不需要安裝 Docker daemon。需要 Podman 4.2.0 以上版本，使用 services 時必須啟用 `FF_NETWORK_PER_BUILD`。
+Docker executor 可以使用 Podman 的 Docker 相容 API，主機不需要 Docker daemon。它需要 Podman 4.2.0 以上 ([Use Podman to run Docker commands](https://docs.gitlab.com/runner/executors/docker/#use-podman-to-run-docker-commands))。
 
-在 `config.toml` 中把 `host` 指向 rootless Podman socket，路徑中的數字是執行 Podman 的使用者的 UID:
+`host` 指向 rootless Podman 的 socket，路徑中的數字是執行 Podman 的帳號的 UID:
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 [[runners]]
   executor = "docker"
 
   [runners.docker]
     host = "unix:///run/user/998/podman/podman.sock"
-    image = "alpine:latest"
+    image = "alpine:3.22"
     privileged = false
 
   [runners.feature_flags]
     FF_NETWORK_PER_BUILD = true
 ```
 
-rootless Podman 讓 job 容器即使逃脫，也只能取得執行 Podman 的使用者的權限。完整的部署步驟請參考 [以 rootless Podman 部署 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)。
+rootless Podman 讓 job 容器即使逃脫，也只有執行 Podman 的帳號的權限，原理見 [rootless 容器](/handbook/zh-tw/containers/engines/concepts/rootless/)。不要把 Podman socket 以 `volumes` 掛進 job 容器: job 能透過它控制主機上這個帳號的 Podman。完整的部署步驟見 [以 rootless Podman 部署 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)。
 
-## 常用設定
+## 限制 job 可以使用的資源
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 [runners.docker]
-  image = "alpine:latest"
+  image = "alpine:3.22"
   privileged = false
   pull_policy = ["always"]
   allowed_images = [
     "alpine:*",
     "node:*",
     "python:*",
-    "registry.example.com/*:*"
+    "registry.example.com/**/*:*"
   ]
+  allowed_services = ["postgres:*", "redis:*"]
   volumes = ["/cache"]
   cpus = "2"
   memory = "4g"
+  service_cpus = "1"
+  service_memory = "1g"
   shm_size = 268435456
 ```
 
+`*` 不跨越 `/`，所以多層的路徑要用 `**/`。沒有 `allowed_images` 與 `allowed_services` 時，job 可以使用任何映像檔。`cpus` 與 `memory` 不限制 service 容器，service 使用 `service_cpus` 與 `service_memory`。`shm_size` 的單位是 byte。
+
+共用的 runner 要保留 `pull_policy` 的預設值 `always`。`if-not-present` 直接使用主機上已有的映像檔，沒有權限的專案因此能執行其他專案拉取過的私有映像檔 ([Usage of private Docker images](https://docs.gitlab.com/runner/security/#usage-of-private-docker-images-with-if-not-present-pull-policy))。其他欄位見 [config.toml 參考](/handbook/zh-tw/ci/gitlab-runner/reference/config-toml/)。
+
 ## 建置容器映像檔
 
-在 Docker executor 中建置映像檔有三種常見方式: Docker-in-Docker，Docker socket 綁定，以及不需要 Docker daemon 的 Buildah 或 BuildKit。三者在安全性與快取上的取捨請參考 [實作練習: 建置容器映像檔](/handbook/zh-tw/ci/gitlab-runner/labs/06-build-images/)。
+建置映像檔需要比一般 job 更多的權限，三種方式各放寬不同的限制:
 
-:::note[Kaniko]
-kaniko 已經不再維護，GitLab 文件也移除了 kaniko 的建置說明。新的 pipeline 請改用 Buildah，BuildKit 或 Podman。
+| 方式 | runner 的設定 | 風險 |
+| --- | --- | --- |
+| Docker-in-Docker | `privileged = true` | 容器取得主機的所有 capability |
+| 掛載 Docker socket | `volumes` 加上 `/var/run/docker.sock:/var/run/docker.sock` | job 取得主機的 root 權限 |
+| rootless BuildKit | `privileged = false`，以 `security_opt` 放寬 seccomp 與 AppArmor | job 能使用預設 profile 擋下的系統呼叫 |
+
+rootless BuildKit 與 Buildah 不需要 Docker daemon，也不需要 privileged，但在 Docker 預設的 seccomp 與 AppArmor profile 下無法執行。在 Docker Engine 26.1.5 上，`moby/buildkit:rootless` 要關閉這兩個 profile，並設定 `BUILDKITD_FLAGS=--oci-worker-no-process-sandbox`。Buildah 1.46.1 也要關閉兩者，另外需要 `/dev/fuse`。
+
+`seccomp=unconfined` 對這個 runner 的所有 job 生效，GitLab 因此建議改用只允許必要系統呼叫的自訂 seccomp profile ([BuildKit](https://docs.gitlab.com/ci/docker/using_buildkit/#error-forkexec-procselfexe-operation-not-permitted))。無論選哪一種，都為建置使用專用的 runner 與 tag，不要放寬執行一般 job 的 runner。[練習 6](/handbook/zh-tw/ci/gitlab-runner/labs/06-build-images/) 有可以執行的設定。
+
+:::note[kaniko]
+kaniko 的原專案已經不再維護，GitLab 也不支援社群的 fork ([kaniko](https://docs.gitlab.com/ci/docker/using_kaniko/))。新的 pipeline 使用 BuildKit 或 Buildah。
 :::
