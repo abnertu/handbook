@@ -1,0 +1,121 @@
+---
+title: GitLab CI 關鍵字速查
+description: .gitlab-ci.yml 常用關鍵字的用途，值與預設，以及 rules 常用的條件與預先定義的變數。
+sidebar:
+  label: GitLab CI 關鍵字
+  order: 1
+---
+
+`.gitlab-ci.yml` 的頂層鍵是全域關鍵字或 job 的名稱。下表對應 GitLab 19.5，每個關鍵字連到官方參考的段落，完整清單見 [CI/CD YAML syntax reference](https://docs.gitlab.com/ci/yaml/)。官方文件的預設頁面是最新版，19.5 的內容在 [19.5 的參考](https://docs.gitlab.com/19.5/ci/yaml/)。沒有標示方案的關鍵字在 Free 可用。
+
+## 全域關鍵字
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`stages`](https://docs.gitlab.com/ci/yaml/#stages) | stage 的名稱與順序 | `.pre`，`build`，`test`，`deploy`，`.post` |
+| [`default`](https://docs.gitlab.com/ci/yaml/#default) | job 關鍵字的預設值，例如 `image`，`before_script`，`cache`，`retry`，`tags` | job 有同名的關鍵字時，不合併，只用 job 的值。19.5 不支援 [`timeout`](https://docs.gitlab.com/19.5/ci/yaml/#timeout) |
+| [`variables`](https://docs.gitlab.com/ci/yaml/#default-variables) | 每個 job 的變數 | job 的同名變數優先。[機密不寫在這裡](https://docs.gitlab.com/ci/variables/#define-a-cicd-variable-in-the-gitlab-ciyml-file) |
+| [`workflow:rules`](https://docs.gitlab.com/ci/yaml/#workflowrules) | 決定要不要建立 pipeline | 都不符合時不建立。`when` 只能是 `always` 或 `never` |
+| [`workflow:name`](https://docs.gitlab.com/ci/yaml/#workflowname) | pipeline 的名稱，可以使用變數 | 沒有名稱 |
+| [`workflow:auto_cancel:on_new_commit`](https://docs.gitlab.com/ci/yaml/#workflowauto_cancelon_new_commit) | 新的 commit 出現時，取消舊的 pipeline 的方式: `conservative`，`interruptible`，`none` | `conservative` |
+| [`include:local`](https://docs.gitlab.com/ci/yaml/#includelocal) | 同一個 repository 與分支中的 YAML 檔案 | 副檔名是 `.yml` 或 `.yaml` |
+| [`include:project`](https://docs.gitlab.com/ci/yaml/#includeproject) | 同一個 GitLab 上其他專案的檔案，以 `file` 與 `ref` 指定 | 沒有 `ref` 時使用該專案的 `HEAD` |
+| [`include:remote`](https://docs.gitlab.com/ci/yaml/#includeremote) | 公開網址的檔案 | 不支援驗證身分 |
+
+`include` 預設最多 150 個檔案，包括巢狀的 `include` ([include](https://docs.gitlab.com/ci/yaml/#include))。
+
+## job 的執行
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`script`](https://docs.gitlab.com/ci/yaml/#script) | runner 執行的指令 | trigger job 以外的 job 必填 |
+| [`before_script`](https://docs.gitlab.com/ci/yaml/#before_script) | 在 `script` 之前執行，與 `script` 使用同一個 shell | 無 |
+| [`after_script`](https://docs.gitlab.com/ci/yaml/#after_script) | 在 `script` 之後以新的 shell 執行，`script` 失敗時也執行，job 逾時時預設不執行 | 上限 5 分鐘，不影響 job 的結束碼 |
+| [`image`](https://docs.gitlab.com/ci/yaml/#image) | job 的容器映像檔 | 沒有標明 tag 時是 `latest` |
+| [`services`](https://docs.gitlab.com/ci/yaml/#services) | 與 job 一起啟動的容器，例如資料庫 | 無 |
+| [`tags`](https://docs.gitlab.com/ci/yaml/#tags) | 選擇 runner，runner 必須有全部的 tag | 區分大小寫 |
+| [`timeout`](https://docs.gitlab.com/ci/yaml/#timeout) | job 的時間上限，例如 `10 minutes` | [專案的上限](https://docs.gitlab.com/ci/pipelines/settings/#set-a-limit-for-how-long-jobs-can-run)，預設 60 分鐘。不能超過 runner 的上限 |
+| [`retry`](https://docs.gitlab.com/ci/yaml/#retry) | 失敗後重試的次數，`retry:when` 限定失敗的類型 | `0`，最多 `2` |
+| [`interruptible`](https://docs.gitlab.com/ci/yaml/#interruptible) | 同一個 ref 有新的 commit 時，可以取消執行中的 job | `false` |
+| [`parallel`](https://docs.gitlab.com/ci/yaml/#parallel) | 同一個 job 執行多份，1 到 200 | 無 |
+| [`parallel:matrix`](https://docs.gitlab.com/ci/yaml/#parallelmatrix) | 每一份使用不同的變數值 | 最多 200 個組合 |
+| [`resource_group`](https://docs.gitlab.com/ci/yaml/#resource_group) | 同一個 group 的 job 一次只執行一個，跨 pipeline 有效 | 無 |
+| [`environment`](https://docs.gitlab.com/ci/yaml/#environment) | job 部署的環境 | 環境不存在時建立它 |
+
+## 順序與條件
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`stage`](https://docs.gitlab.com/ci/yaml/#stage) | job 所屬的 stage | `test` |
+| [`needs`](https://docs.gitlab.com/ci/yaml/#needs) | 只等列出的 job，`[]` 表示不等 | 預設最多 50 個 job |
+| [`needs:artifacts`](https://docs.gitlab.com/ci/yaml/#needsartifacts) | 是否下載該 job 的 artifact | `true` |
+| [`needs:optional`](https://docs.gitlab.com/ci/yaml/#needsoptional) | 該 job 不在 pipeline 中時忽略它 | `false`: 該 job 不在時，pipeline 無法建立 |
+| [`rules`](https://docs.gitlab.com/ci/yaml/#rules) | 依序判斷，第一條符合的規則決定 job 是否加入 pipeline | 都不符合時不加入 |
+| [`rules:if`](https://docs.gitlab.com/ci/yaml/#rulesif) | 變數的運算式 | |
+| [`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges) | 列出的檔案有修改 | 沒有 `compare_to` 時，新的分支，tag 與排程的 pipeline 一律符合 |
+| [`rules:exists`](https://docs.gitlab.com/ci/yaml/#rulesexists) | repository 中有列出的檔案 | |
+| [`when`](https://docs.gitlab.com/ci/yaml/#when) | `on_success`，`on_failure`，`always`，`manual`，`delayed`。`never` 只用於 `rules` 與 `workflow:rules` | `on_success` |
+| [`allow_failure`](https://docs.gitlab.com/ci/yaml/#allow_failure) | job 失敗時 pipeline 仍然繼續並成功 | `false`。job 層級的 `when: manual` 是 `true`，`rules` 中的 `when: manual` 是 `false` |
+
+一條規則同時有 `if`，`changes` 與 `exists` 時，全部成立才符合 ([Complex rules](https://docs.gitlab.com/ci/jobs/job_rules/#complex-rules))。
+
+## artifact 與 cache
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`artifacts:paths`](https://docs.gitlab.com/ci/yaml/#artifactspaths) | 上傳到 GitLab 的檔案，相對於專案目錄 | |
+| [`artifacts:expire_in`](https://docs.gitlab.com/ci/yaml/#artifactsexpire_in) | 保留期限，例如 `1 week`，沒有單位時是秒 | instance 的設定，[預設 30 天](https://docs.gitlab.com/administration/settings/continuous_integration/#set-default-artifacts-expiration) |
+| [`artifacts:when`](https://docs.gitlab.com/ci/yaml/#artifactswhen) | 上傳的時機: `on_success`，`on_failure`，`always` | `on_success` |
+| [`dependencies`](https://docs.gitlab.com/ci/yaml/#dependencies) | 只下載列出的 job 的 artifact，`[]` 表示都不下載 | 下載前面 stage 的全部 artifact。不與 `needs` 一起使用 |
+| [`cache:paths`](https://docs.gitlab.com/ci/yaml/#cachepaths) | 在 pipeline 之間重用的檔案 | |
+| [`cache:key`](https://docs.gitlab.com/ci/yaml/#cachekey) | cache 的名稱，相同的 key 共用一份 | `default` |
+| [`cache:policy`](https://docs.gitlab.com/ci/yaml/#cachepolicy) | `pull` 只還原，`push` 只儲存 | `pull-push` |
+
+## 重用設定
+
+| 寫法 | 用途 | 限制 |
+| --- | --- | --- |
+| [名稱以 `.` 開頭的 job](https://docs.gitlab.com/ci/jobs/#hide-a-job) | 隱藏 job，不執行，供其他 job 引用 | |
+| [`extends`](https://docs.gitlab.com/ci/yaml/#extends) | 合併另一個 job 的設定 | 合併 hash，不合併陣列。最多 11 層 |
+| [`!reference`](https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags) | 取出另一個 job 的一個關鍵字，例如 `!reference [.node, before_script]` | 在 `script`，`before_script` 與 `after_script` 中最多巢狀 10 層 |
+| [`inherit:default`](https://docs.gitlab.com/ci/yaml/#inheritdefault) | 是否取得 `default` 的值，或列出要取得的關鍵字 | `true` |
+
+## 部署與下游 pipeline
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`release`](https://docs.gitlab.com/ci/yaml/#release) | 建立 GitLab release | job 的映像檔要有 `glab`。同名的 release 已存在時 job 失敗 |
+| [`trigger`](https://docs.gitlab.com/ci/yaml/#trigger) | 啟動子 pipeline 或其他專案的 pipeline | 下游建立後 job 就成功，[`strategy: mirror`](https://docs.gitlab.com/ci/yaml/#triggerstrategy) 讓它等待結果 |
+| [`needs:project`](https://docs.gitlab.com/ci/yaml/#needsproject) | 下載其他 pipeline 的 artifact | Premium 與 Ultimate |
+| [`secrets`](https://docs.gitlab.com/ci/yaml/#secrets) | 從外部的 secret 管理服務取得值 | Premium 與 Ultimate |
+
+## rules 常用的條件
+
+以下的條件可以用在 `rules` 與 `workflow:rules` ([Common if clauses](https://docs.gitlab.com/ci/jobs/job_rules/#common-if-clauses-with-predefined-variables)):
+
+| 條件 | 符合的 pipeline |
+| --- | --- |
+| `$CI_PIPELINE_SOURCE == "merge_request_event"` | 合併請求 |
+| `$CI_PIPELINE_SOURCE == "push"` | push 到分支或 tag |
+| `$CI_PIPELINE_SOURCE == "schedule"` | 排程 |
+| `$CI_COMMIT_BRANCH` | 分支，包括分支的排程 |
+| `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` | 預設分支 |
+| `$CI_COMMIT_TAG` | tag |
+| `$CI_COMMIT_TAG =~ /^v[0-9]+/` | 名稱符合正規表示式的 tag |
+
+## 常用的變數
+
+| 變數 | 值 |
+| --- | --- |
+| `CI_COMMIT_SHA`，`CI_COMMIT_SHORT_SHA` | commit 的完整 SHA 與前 8 個字元 |
+| `CI_COMMIT_REF_NAME` | 分支或 tag 的名稱 |
+| `CI_COMMIT_REF_SLUG` | 可以用在網址的 `CI_COMMIT_REF_NAME`: 小寫，最多 63 位元組，`0-9` 與 `a-z` 以外的字元換成 `-` |
+| `CI_COMMIT_BRANCH` | 分支名稱，合併請求與 tag 的 pipeline 沒有這個變數 |
+| `CI_COMMIT_TAG` | tag 名稱，只在 tag 的 pipeline 有值 |
+| `CI_OPEN_MERGE_REQUESTS` | 以這個分支為來源的合併請求，最多 4 個 |
+| `CI_MERGE_REQUEST_IID` | 合併請求的編號，只在合併請求 pipeline 有值 |
+| `CI_PIPELINE_IID` | pipeline 在專案中的編號 |
+| `CI_PROJECT_DIR` | repository 在 job 中的路徑，也是 job 開始的目錄 |
+| `CI_JOB_TOKEN` | 呼叫部分 API 的 token，job 結束後失效 |
+
+完整清單見 [Predefined CI/CD variables reference](https://docs.gitlab.com/ci/variables/predefined_variables/)。

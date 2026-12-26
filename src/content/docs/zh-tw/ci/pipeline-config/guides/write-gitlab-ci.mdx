@@ -1,0 +1,420 @@
+---
+title: 寫 .gitlab-ci.yml
+description: 從四個 job 的 .gitlab-ci.yml 開始，依序加入執行順序，執行條件與共用設定，並在每一步確認哪些 job 出現在哪一種 pipeline。
+sidebar:
+  order: 1
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
+:::
+
+`.gitlab-ci.yml` 的每一種重用方式都有代價: `extends`，`!reference` 與 `include` 減少重複的設定，同時讓一個 job 的設定分散到幾個位置，要合併後才看得到全貌。`needs` 讓 job 提早開始，但執行順序不再只由 stage 決定。這裡先寫出沒有重用的版本，再逐一加入這些關鍵字。各關鍵字的值與預設見 [GitLab CI 關鍵字速查](/handbook/zh-tw/ci/pipeline-config/reference/gitlab-ci-keywords/)。
+
+## 先決條件
+
+- 一個以 README 初始化的 GitLab 專案，預設分支是 `main`，而且你有 Maintainer 角色。建立方式見 [Create a blank project](https://docs.gitlab.com/user/project/#create-a-blank-project)。
+- 一個使用 Docker executor，可以執行沒有 tag 的 job 的 runner，建立方式見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- 讀過 [pipeline 的模型](/handbook/zh-tw/ci/pipeline-config/concepts/pipeline-model/)。
+
+{/* lab: hook=ready-runner */}
+
+## 準備程式碼
+
+先以 `git clone <專案的網址> ~/pipeline-guide` 取得專案。以下的檔案都放在這個目錄，`include` 的檔案放在其中的 `ci/`:
+
+```sh
+mkdir -p ~/pipeline-guide/ci && cd ~/pipeline-guide
+```
+
+程式只有一個函式。`@VERSION@` 由 `build` job 換成 commit 的短 SHA:
+
+{/* lab: file=/home/lab/pipeline-guide/greet.mjs */}
+
+```js title="greet.mjs"
+export const version = '@VERSION@';
+
+export function greet(name) {
+  return `hello, ${name}`;
+}
+```
+
+測試讀取 `dist/` 中建置好的檔案，所以它需要 `build` 的產出:
+
+{/* lab: file=/home/lab/pipeline-guide/greet.test.mjs */}
+
+```js title="greet.test.mjs"
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { greet, version } from './dist/greet.mjs';
+
+test('greets by name', () => {
+  assert.equal(greet('ci'), 'hello, ci');
+});
+
+test('has a version', () => {
+  assert.match(version, /^[0-9a-f]{8}$/);
+});
+```
+
+## 以 stage 排出順序
+
+`stages` 列出 stage 的順序。同一個 stage 的 job 可以同時執行，前一個 stage 的 job 都成功後，下一個 stage 才開始 ([stages](https://docs.gitlab.com/ci/yaml/#stages)):
+
+{/* lab: file=/home/lab/pipeline-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+stages:
+  - build
+  - test
+  - package
+
+default:
+  image: docker.io/library/node:24-bookworm-slim
+
+build:
+  stage: build
+  timeout: 5 minutes
+  script:
+    - mkdir dist
+    - sed "s/@VERSION@/$CI_COMMIT_SHORT_SHA/" greet.mjs >dist/greet.mjs
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+
+lint:
+  stage: test
+  timeout: 5 minutes
+  script:
+    - node --check greet.mjs
+    - node --check greet.test.mjs
+
+unit:
+  stage: test
+  timeout: 5 minutes
+  script:
+    - node --test greet.test.mjs
+
+package:
+  stage: package
+  timeout: 5 minutes
+  script:
+    - tar -czf greet.tar.gz -C dist greet.mjs
+    - tar -tzf greet.tar.gz
+  artifacts:
+    paths:
+      - greet.tar.gz
+    expire_in: 1 week
+```
+
+- `default` 的 `image` 用於每個沒有自己的 `image` 的 job ([default](https://docs.gitlab.com/ci/yaml/#default))。GitLab 19.5 的 `default` 不支援 `timeout` ([19.5 的 timeout](https://docs.gitlab.com/19.5/ci/yaml/#timeout))，所以每個 job 各寫一次。
+- job 沒有 `timeout` 時使用專案的上限，預設 60 分鐘 ([Set a limit for how long jobs can run](https://docs.gitlab.com/ci/pipelines/settings/#set-a-limit-for-how-long-jobs-can-run))。卡住的 job 會占用 runner 直到上限。
+- `build` 的 `dist/` 以 artifact 傳給後面的 stage。`unit` 與 `package` 不必宣告就會下載它 ([artifacts](https://docs.gitlab.com/ci/yaml/#artifacts))。
+
+把三個檔案 commit 到 `main` 並推送。
+
+{/* lab: hook=pipeline id=stages ci=/home/lab/pipeline-guide/.gitlab-ci.yml files="greet.mjs=/home/lab/pipeline-guide/greet.mjs|greet.test.mjs=/home/lab/pipeline-guide/greet.test.mjs" jobs="build:success|lint:success|unit:success|package:success" trace="greet.mjs" */}
+
+在專案的 **Build** > **Pipelines** 開啟這條 pipeline，四個 job 都成功。`package` 的 log 列出壓縮檔的內容 `greet.mjs`。
+
+## 加入 needs，rules 與 workflow
+
+上面的設定有三個問題。`lint` 不需要 `dist/`，卻要等 `build` 完成。`package` 在每個分支都執行。開啟合併請求也不會有合併請求 pipeline，因為設定中沒有符合 `merge_request_event` 的規則 ([Merge request pipelines](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#prerequisites))。建立分支 `feature`，把 `.gitlab-ci.yml` 改成:
+
+{/* lab: file=/home/lab/pipeline-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+stages:
+  - build
+  - test
+  - package
+
+default:
+  image: docker.io/library/node:24-bookworm-slim
+
+build:
+  stage: build
+  timeout: 5 minutes
+  script:
+    - mkdir dist
+    - sed "s/@VERSION@/$CI_COMMIT_SHORT_SHA/" greet.mjs >dist/greet.mjs
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+
+lint:
+  stage: test
+  needs: []
+  timeout: 5 minutes
+  script:
+    - node --check greet.mjs
+    - node --check greet.test.mjs
+
+unit:
+  stage: test
+  needs: [build]
+  timeout: 5 minutes
+  script:
+    - node --test greet.test.mjs
+
+package:
+  stage: package
+  timeout: 5 minutes
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - tar -czf greet.tar.gz -C dist greet.mjs
+    - tar -tzf greet.tar.gz
+  artifacts:
+    paths:
+      - greet.tar.gz
+    expire_in: 1 week
+```
+
+commit 到 `feature` 並推送。這時還沒有合併請求，GitLab 建立分支 pipeline，其中有 `build`，`lint` 與 `unit`，沒有 `package`。
+
+{/* lab: hook=pipeline id=feature-branch branch=feature ci=/home/lab/pipeline-guide/.gitlab-ci.yml jobs="build:success|lint:success|unit:success" absent="package" */}
+
+### needs: 不等整個 stage
+
+`needs: []` 讓 `lint` 在 pipeline 建立後就能開始，`needs: [build]` 讓 `unit` 只等 `build` ([needs](https://docs.gitlab.com/ci/yaml/#needs))。`package` 沒有 `needs`，仍然等前面的 stage 全部成功，所以 `lint` 失敗時不會打包。
+
+使用 `needs` 的 job 只下載清單中的 job 的 artifact ([needs:artifacts](https://docs.gitlab.com/ci/yaml/#needsartifacts))。`unit` 寫成 `needs: []` 時拿不到 `dist/`。
+
+`build` 失敗時看得出差別。產生一份 `mkdir` 會失敗的設定，以它取代分支 `broken-build` 的 `.gitlab-ci.yml` 並推送:
+
+```sh
+sed 's|mkdir dist|mkdir missing/dist|' .gitlab-ci.yml >broken.gitlab-ci.yml
+```
+
+{/* lab: hook=pipeline id=needs-after-failure branch=broken-build ci=/home/lab/pipeline-guide/broken.gitlab-ci.yml status=failed jobs="build:failed|lint:success|unit:skipped" */}
+
+`build` 失敗，`unit` 被略過，`lint` 仍然執行並成功。一次推送就能同時看到建置與語法檢查的結果。代價是 `build` 失敗後，`lint` 仍然用掉 runner 的時間。看完結果後切換回 `feature`，刪除 `broken.gitlab-ci.yml`。
+
+### rules: 決定 job 是否出現
+
+GitLab 在建立 pipeline 時依序判斷 `rules`，第一條符合的規則決定結果，都不符合時 job 不加入 pipeline ([rules](https://docs.gitlab.com/ci/yaml/#rules))。`package` 只有一條規則，所以只出現在預設分支的 pipeline。
+
+`rules` 與 `needs` 一起使用時，`needs` 指向的 job 可能不在 pipeline 中，這時 GitLab 無法建立 pipeline。在 `needs` 的項目加上 `optional: true`，或讓兩個 job 使用相同的 `rules` ([Optional dependencies](https://docs.gitlab.com/ci/yaml/needs/#optional-dependencies))。
+
+### workflow:rules: 決定 pipeline 是否建立
+
+`workflow:rules` 在 job 的 `rules` 之前判斷，都不符合時不建立 pipeline ([workflow](https://docs.gitlab.com/ci/yaml/workflow/))。三條規則依序是:
+
+1. 合併請求事件建立合併請求 pipeline。
+2. 分支已經有開啟的合併請求時，不建立分支 pipeline。
+3. 其他的分支推送建立分支 pipeline。
+
+少了第二條，推送到有合併請求的分支會建立兩條 pipeline，相同的 job 執行兩次 ([Avoid duplicate pipelines](https://docs.gitlab.com/ci/jobs/job_rules/#avoid-duplicate-pipelines))。
+
+從 `feature` 開啟合併請求。合併請求 pipeline 有相同的三個 job。`package` 不在其中，因為合併請求 pipeline 沒有 `CI_COMMIT_BRANCH` ([Predefined variables](https://docs.gitlab.com/ci/variables/predefined_variables/#predefined-variables))。
+
+{/* lab: hook=pipeline id=merge-request last=yes branch=feature mr=yes jobs="build:success|lint:success|unit:success" absent="package" */}
+
+這份 `workflow:rules` 沒有符合 tag 的規則。在 `feature` 的 commit 上建立 tag `guide-check` 並推送，**Build** > **Pipelines** 不會出現新的 pipeline。
+
+{/* lab: hook=pipeline id=no-tag-pipeline last=yes branch=feature tag=guide-check none=yes */}
+
+## 以 extends 與 `!reference` 共用設定
+
+四個 job 都有相同的 `image` 與 `timeout`。名稱以 `.` 開頭的 job 是隱藏 job，GitLab 不執行它，但其他 job 可以用 `extends` 取得它的設定 ([Hide a job](https://docs.gitlab.com/ci/jobs/#hide-a-job))。在 `feature` 把 `.gitlab-ci.yml` 改成:
+
+{/* lab: file=/home/lab/pipeline-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+stages:
+  - build
+  - test
+  - package
+
+.node:
+  image: docker.io/library/node:24-bookworm-slim
+  timeout: 5 minutes
+  before_script:
+    - echo "job $CI_JOB_NAME"
+
+build:
+  extends: .node
+  stage: build
+  script:
+    - mkdir dist
+    - sed "s/@VERSION@/$CI_COMMIT_SHORT_SHA/" greet.mjs >dist/greet.mjs
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+
+lint:
+  extends: .node
+  stage: test
+  needs: []
+  script:
+    - node --check greet.mjs
+    - node --check greet.test.mjs
+
+unit:
+  extends: .node
+  stage: test
+  needs: [build]
+  before_script:
+    - !reference [.node, before_script]
+    - test -f dist/greet.mjs
+    - echo "dist is present"
+  script:
+    - node --test greet.test.mjs
+
+package:
+  extends: .node
+  stage: package
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - tar -czf greet.tar.gz -C dist greet.mjs
+    - tar -tzf greet.tar.gz
+  artifacts:
+    paths:
+      - greet.tar.gz
+    expire_in: 1 week
+```
+
+`extends` 合併 hash，不合併陣列 ([Merge details](https://docs.gitlab.com/ci/yaml/yaml_optimization/#merge-details))。`unit` 自己的 `before_script` 會取代 `.node` 的整個陣列，所以它以 [`!reference`](https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags) 把 `.node` 的指令放回來，再加上自己的檢查。`rules` 也是陣列，要在共用的規則之外加一條時用同樣的寫法。
+
+commit 到 `feature` 並推送。合併請求仍然開啟，所以這次推送沒有分支 pipeline，只有合併請求 pipeline。
+
+{/* lab: hook=pipeline id=extends-no-branch-pipeline branch=feature ci=/home/lab/pipeline-guide/.gitlab-ci.yml none=yes */}
+
+{/* lab: hook=pipeline id=extends-merge-request last=yes branch=feature mr=yes jobs="build:success|lint:success|unit:success" absent="package" trace="job lint|job unit|dist is present" */}
+
+`unit` 的 log 有兩段 `before_script` 的輸出:
+
+```text
+job unit
+dist is present
+```
+
+`extends` 最多支援 11 層，官方建議不超過 3 層 ([extends](https://docs.gitlab.com/ci/yaml/#extends))。只有一個 job 使用的設定直接寫在 job 中，不必放進隱藏 job。
+
+## 以 include 拆出檔案
+
+`include:local` 讀取同一個 repository，同一個分支中的檔案。把 `.node` 移到 `ci/node.yml`:
+
+{/* lab: file=/home/lab/pipeline-guide/ci/node.yml */}
+
+```yaml title="ci/node.yml"
+.node:
+  image: docker.io/library/node:24-bookworm-slim
+  timeout: 5 minutes
+  before_script:
+    - echo "job $CI_JOB_NAME"
+```
+
+{/* lab: file=/home/lab/pipeline-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+include:
+  - local: /ci/node.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+stages:
+  - build
+  - test
+  - package
+
+build:
+  extends: .node
+  stage: build
+  script:
+    - mkdir dist
+    - sed "s/@VERSION@/$CI_COMMIT_SHORT_SHA/" greet.mjs >dist/greet.mjs
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+
+lint:
+  extends: .node
+  stage: test
+  needs: []
+  script:
+    - node --check greet.mjs
+    - node --check greet.test.mjs
+
+unit:
+  extends: .node
+  stage: test
+  needs: [build]
+  before_script:
+    - !reference [.node, before_script]
+    - test -f dist/greet.mjs
+    - echo "dist is present"
+  script:
+    - node --test greet.test.mjs
+
+package:
+  extends: .node
+  stage: package
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - tar -czf greet.tar.gz -C dist greet.mjs
+    - tar -tzf greet.tar.gz
+  artifacts:
+    paths:
+      - greet.tar.gz
+    expire_in: 1 week
+```
+
+GitLab 先合併 `include` 的檔案，再合併 `.gitlab-ci.yml`，同一個鍵以 `.gitlab-ci.yml` 的值為準，與 `include` 寫在檔案的哪個位置無關 ([include](https://docs.gitlab.com/ci/yaml/#include))。`extends` 與 `!reference` 可以引用其他檔案的隱藏 job，YAML anchor 只在定義它的檔案中有效 ([Anchors](https://docs.gitlab.com/ci/yaml/yaml_optimization/#anchors))。
+
+commit 兩個檔案，推送後合併這個合併請求。`main` 的分支 pipeline 有四個 job，包括 `package`。
+
+{/* lab: hook=pipeline id=include-main ci=/home/lab/pipeline-guide/.gitlab-ci.yml files="ci/node.yml=/home/lab/pipeline-guide/ci/node.yml" jobs="build:success|lint:success|unit:success|package:success" trace="job package|dist is present|greet.mjs" */}
+
+只有一個專案，設定也不長時，不必拆檔案。拆開後，讀者要開兩個檔案才知道 `lint` 使用哪個映像檔。
+
+## 確認結果
+
+這份設定在四種情況下建立的 pipeline:
+
+| 事件 | pipeline | job |
+| --- | --- | --- |
+| 推送到沒有合併請求的分支 | 分支 | `build`，`lint`，`unit` |
+| 開啟合併請求，或推送到已有合併請求的分支 | 合併請求 | `build`，`lint`，`unit` |
+| 推送或合併到 `main` | 分支 | `build`，`lint`，`unit`，`package` |
+| 推送 tag | 無 | 無 |
+
+要看 `include`，`extends` 與 `!reference` 合併後的設定，開啟 **Build** > **Pipeline editor**，選擇 **Full configuration** 分頁 ([View full configuration](https://docs.gitlab.com/ci/pipeline_editor/#view-full-configuration))。
+
+## 清理
+
+刪除本機的目錄。GitLab 上的分支 `feature` 與 `broken-build`，以及 tag `guide-check`，在專案的 **Code** > **Branches** 與 **Code** > **Tags** 刪除:
+
+```sh
+cd ~ && rm -rf ~/pipeline-guide
+```

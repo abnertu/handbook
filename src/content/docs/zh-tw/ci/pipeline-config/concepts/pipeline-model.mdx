@@ -1,0 +1,119 @@
+---
+title: pipeline 的模型
+description: 說明事件如何觸發 pipeline，stage 與 needs 如何決定 job 的順序，以及 job 內的步驟如何執行，並對照 GitLab CI 與 GitHub Actions 的名詞。
+sidebar:
+  label: pipeline 的模型
+  order: 1
+---
+
+一次 push 可能建立零條，一條或兩條 pipeline，每條 pipeline 中的 job 也可能不同。結果由三層決定: 事件決定有沒有 pipeline，job 之間的相依決定順序，job 內的步驟決定成功或失敗。GitLab CI 與 GitHub Actions 都有這三層，名稱與預設行為不同。
+
+## 名詞對照
+
+| 概念 | GitLab CI | GitHub Actions |
+| --- | --- | --- |
+| 設定檔 | repository 根目錄的 `.gitlab-ci.yml`，可以用 `include` 加入其他檔案 | `.github/workflows/` 中的 YAML 檔案，每個檔案是一個 workflow |
+| 一次執行 | pipeline | workflow run |
+| 觸發條件 | `workflow:rules` | `on` |
+| job 的條件 | `rules` | `jobs.<job_id>.if` |
+| job 的順序 | `stages` 與 `needs` | `needs` |
+| job 的內容 | `script` 的指令清單 | `steps`，每個步驟是 `run` 或 `uses` |
+| 選擇 runner | `tags` | `runs-on` |
+| job 的容器 | `image` | `container` |
+| 時間上限 | `timeout`，沒有設定時使用專案的上限，預設 60 分鐘 | `timeout-minutes`，預設 360 分鐘 |
+
+本手冊以 pipeline 稱呼兩個平台的一次執行，只在說明 GitHub 的設定檔時使用 workflow。
+
+## 事件觸發 pipeline
+
+事件是 push，合併請求，排程或手動執行。push 使用被推送的 commit 中的設定檔，所以在分支上修改設定，這個分支的下一條 pipeline 就會使用新的設定。GitHub 的排程則使用預設分支最新的 commit。
+
+| 事件 | GitLab 的 `CI_PIPELINE_SOURCE` | GitHub 的 `on` |
+| --- | --- | --- |
+| push 到分支 | `push`，另有 `CI_COMMIT_BRANCH` | `push`，可以用 `branches` 篩選 |
+| push tag | `push`，另有 `CI_COMMIT_TAG` | `push`，可以用 `tags` 篩選 |
+| 合併請求，pull request | `merge_request_event` | `pull_request` |
+| 排程 | `schedule` | `schedule` |
+| 從網頁手動執行 | `web` | `workflow_dispatch` |
+
+兩個平台的預設不同:
+
+- GitLab 的 job 沒有 `rules`，而且沒有 `workflow:rules` 時，job 出現在分支與 tag 的 pipeline，不出現在合併請求 pipeline。GitHub 的 workflow 只對 `on` 列出的事件執行。
+- GitLab 的合併請求 pipeline 執行來源分支的內容，不含目標分支的新 commit。GitHub 的 `pull_request` 執行來源分支與目標分支合併後的 commit。所以目標分支有不相容的修改時，GitHub 的檢查會失敗，GitLab 的檢查可能仍然成功。
+
+### 一次 push 兩條 pipeline
+
+設定同時符合 push 與合併請求時，push 到有合併請求的分支會建立兩條 pipeline，相同的檢查執行兩次。GitLab 以 `workflow:rules` 只留下一條，寫法見 [寫 .gitlab-ci.yml](/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/)。GitHub 的 `on` 同時有 `push` 與 `pull_request`，而且 `push` 的分支篩選包含來源分支時，也會執行兩次。[handbook 的 validate.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/validate.yml) 保留兩者，因為沒有 pull request 的分支也要檢查，代價是有 pull request 的分支檢查兩次。[nacre 的 validate.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml) 的 `push` 只列出 `main`，所以每個 commit 在 pull request 中只檢查一次，代價是還沒有開 pull request 的分支不檢查。
+
+## job 之間的順序
+
+### stage
+
+GitLab 的 stage 是一組 job。同一個 stage 的 job 可以同時執行，全部成功後下一個 stage 才開始。有 job 失敗時，後面的 stage 不執行，以 [`when`](https://docs.gitlab.com/ci/yaml/#when) 設為 `on_failure` 或 `always` 的 job 除外，同一個 stage 中已經開始的 job 會繼續執行到結束。
+
+GitHub 沒有 stage。job 預設同時開始，順序只由 `needs` 決定。
+
+### needs
+
+`needs` 列出一個 job 要等的 job，整條 pipeline 因此成為有向無環圖 (DAG)。下面節錄自 [寫 .gitlab-ci.yml](/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/) 的設定，`lint` 不等任何 job，`unit` 只等 `build`:
+
+```yaml
+lint:
+  stage: test
+  needs: []
+  timeout: 5 minutes
+  script:
+    - node --check greet.mjs
+    - node --check greet.test.mjs
+
+unit:
+  stage: test
+  needs: [build]
+  timeout: 5 minutes
+  script:
+    - node --test greet.test.mjs
+```
+
+假設 `build` 需要 4 分鐘，`lint` 需要 1 分鐘。只有 stage 時，`lint` 在第 4 分鐘開始，語法錯誤在第 5 分鐘才看得到。加上 `needs: []` 後，結果在第 1 分鐘就有。前提是 runner 有空位同時執行兩個 job。
+
+GitHub 的寫法相同，只是沒有 `stage`。下面節錄自 [handbook 的 deploy-pages.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/deploy-pages.yml)，`build` 在 `validate` 成功後才開始，同一個檔案中的 `deploy` 再等 `build`:
+
+```yaml
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+
+  build:
+    name: Build Pages Artifact
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+```
+
+### 取捨
+
+stage 讓 job 等得比較久，但它有一個保證: 後面的 stage 開始時，前面的 job 都成功了，以 `allow_failure` 允許失敗的 job 除外。新增一個檢查只要放進前面的 stage，部署就會等它。
+
+`needs` 只等清單中的 job。GitLab 的部署 job 寫成 `needs: [build]` 時，測試還在執行或已經失敗，部署仍然會開始。GitHub 的部署 job 沒有 `needs` 時，與測試同時開始。所以每加一個檢查，都要確認部署的 `needs` 有沒有直接或間接包含它。
+
+下列情況不需要 `needs`:
+
+- 每個 stage 的 job 時間相近，提早開始省不到時間。
+- runner 一次只執行一個 job。job 仍然要排隊，總時間不變。
+- 部署與發布的 job。讓它們留在最後的 stage，等所有檢查成功。
+
+這三項只適用於 GitLab。GitHub 沒有 stage，部署與發布的 job 要在 `needs` 列出所有檢查。
+
+## job 內的步驟
+
+GitLab 把 `before_script` 與 `script` 接成一個腳本，在同一個 shell 中執行，所以前一行設定的 shell 變數，後一行可以使用。`after_script` 在另一個 shell 執行，看不到這些變數。
+
+GitHub 的每個步驟是一個新的行程，環境變數的修改不會保留到下一個步驟，工作目錄中的檔案則會保留。`uses` 的步驟執行 action，也就是包裝好的可重用程式。GitLab 的 `script` 只有 shell 指令。
+
+兩個平台都以結束碼判斷結果。指令的結束碼不是 0 時，job 失敗，後面的指令不執行。`false || true` 這類寫法讓結束碼變成 0，job 就顯示成功。
+
+## job 之間不共用環境
+
+步驟共用一個 job 的檔案，job 之間則不共用。GitHub 的每個 job 在自己的 runner 環境中執行，GitLab 的 job 各自獨立執行，由 artifact 傳遞需要的檔案。[練習 1](/handbook/zh-tw/ci/pipeline-config/labs/01-first-gitlab-pipeline/) 示範沒有 artifact 時的失敗。
+
+因此切分 job 有成本: 每個 job 都要重新準備環境，取得原始碼，再下載前一個 job 的產出。準備的時間比工作本身還長時，把工作放在同一個 job 的不同步驟。需要不同的映像檔，權限或 runner，或要同時執行時，才切成不同的 job。
