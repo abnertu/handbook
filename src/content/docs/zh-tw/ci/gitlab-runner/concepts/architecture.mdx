@@ -6,71 +6,104 @@ sidebar:
   order: 1
 ---
 
-理解 runner 的第一步是分清楚四個角色: GitLab 負責排程，runner manager 負責取得 job，executor 負責建立執行環境，job 在執行環境中執行腳本。
+GitLab 不會把 job 推送給 runner，而是由 runner 不斷詢問 GitLab 有沒有它可以執行的 job ([Runner execution flow](https://docs.gitlab.com/runner/#runner-execution-flow))。所以 runner 可以放在防火牆後面，只要它連得到 GitLab。代價是 job 不一定立刻開始: 它要等到有空位的 runner 下一次詢問。
 
 ## 元件與術語
 
 | 術語 | 說明 |
 | --- | --- |
-| GitLab | 保存專案，pipeline 與 job 佇列。pipeline 建立後，每個 job 都在佇列中等待合適的 runner。 |
-| runner manager | 讀取 `config.toml` 並同時執行其中所有 runner 設定的程序，也就是安裝在主機上的 `gitlab-runner` 服務。 |
-| runner 設定 | `config.toml` 中的一個 `[[runners]]` 區段，在 GitLab UI 中顯示為一個 runner。 |
-| executor | runner 設定中的 `executor` 值，決定 job 在什麼環境中執行，例如 `shell`，`docker` 或 `kubernetes`。 |
-| helper image | Docker 與 Kubernetes executor 使用的輔助映像檔，負責 clone 原始碼，還原與上傳快取，下載與上傳 artifacts。 |
+| GitLab | 保存專案，pipeline 與 job 佇列。job 在佇列中等待符合條件的 runner。 |
+| runner manager | 讀取 `config.toml` 並同時執行其中所有 runner 設定的行程，也就是主機或容器中的 `gitlab-runner run`。 |
+| runner | `config.toml` 中的一個 `[[runners]]` 區段，在 GitLab 網頁介面中顯示為一個 runner。 |
+| executor | `[[runners]]` 中的 `executor` 值，決定 job 在什麼環境中執行，例如 `shell`，`docker` 或 `kubernetes`。 |
+| helper image | Docker 與 Kubernetes executor 使用的映像檔。以它建立的容器處理 Git，artifact 與 cache。 |
 
-一台主機通常只執行一個 runner manager，但一個 `config.toml` 可以包含多個 `[[runners]]` 區段，例如一個使用 `docker` executor，另一個使用 `shell` executor。同一個 runner 也可以由多台主機上的 runner manager 共用，GitLab 會把每台主機視為該 runner 的一個 manager。
+前四個名詞的定義見 [Glossary](https://docs.gitlab.com/runner/#glossary)，helper image 見 [Helper image](https://docs.gitlab.com/runner/configuration/advanced-configuration/#helper-image)。
 
-```text title="元件關係"
-GitLab instance
+```text
+GitLab
   └─ job 佇列
-       ▲  POST /api/v4/jobs/request (runner token)
+       ▲  POST /api/v4/jobs/request (runner authentication token)
        │
-runner manager (gitlab-runner run, 讀取 config.toml)
+runner manager (gitlab-runner run，讀取 config.toml)
   ├─ [[runners]] name = "docker-runner"  executor = "docker"
-  │     └─ 每個 job 一組容器: helper 容器 + build 容器 + service 容器
+  │     └─ 每個 job 一組容器: helper 容器，build 容器，service 容器
   └─ [[runners]] name = "shell-runner"   executor = "shell"
-        └─ 在主機上以 gitlab-runner 使用者執行腳本
+        └─ 在主機上以 runner 的執行帳號執行腳本
 ```
+
+一對多的關係有兩個方向。一個 `config.toml` 可以有多個 `[[runners]]` 區段，由同一個 runner manager 執行。反過來，多台主機也可以使用同一個 runner authentication token，GitLab 把它們列在同一個 runner 之下，以 `system_id` 區分每個 runner manager ([Reusing a runner configuration](https://docs.gitlab.com/runner/fleet_scaling/#reusing-a-runner-configuration))。
 
 ## runner 如何取得 job
 
-runner 主動向 GitLab 要求 job，GitLab 不會主動連線到 runner。因此 runner 只需要能連到 GitLab 的 HTTPS 端點，不需要開放任何入站連接埠。
+1. runner manager 以 `check_interval` (預設 3 秒) 為週期，為每個 `[[runners]]` 區段呼叫一次 `POST /api/v4/jobs/request`。有多個區段時，請求平均分散在這個週期內 ([How `check_interval` works](https://docs.gitlab.com/runner/configuration/advanced-configuration/#how-check_interval-works))。
+2. GitLab 以請求中的 runner authentication token 認出 runner，再從佇列中找出它可以執行的 job。條件見 [runner 類型，tags 與存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/)。
+3. 有符合的 job 時，GitLab 回傳 job 的內容與 `CI_JOB_TOKEN`。這個 token 只在 job 執行期間有效 ([CI/CD job token](https://docs.gitlab.com/ci/jobs/ci_job_token/))。
+4. runner 執行 job，並把 job log 與狀態送回 GitLab。
 
-1. runner manager 每隔 `check_interval` 秒 (預設 3 秒) 為每個 runner 設定呼叫一次 `POST /api/v4/jobs/request`，請求中帶有 runner authentication token。
-2. GitLab 在佇列中找出符合條件的 job: runner 的類型與專案相符，tags 相符，受保護設定相符，而且 runner 未暫停。
-3. 有符合的 job 時，GitLab 回傳 job payload，其中包含腳本，變數與一個只在 job 執行期間有效的 `CI_JOB_TOKEN`。
-4. runner 把執行記錄 (job log) 分段送回 GitLab，結束時回報成功或失敗。
+取得一個 job 之後，runner 不等下一個週期，立即再詢問一次，直到沒有 job，或執行中的 job 達到 `concurrent` 或 `limit`。
 
-GitLab 前端的 Workhorse 支援 long polling: 沒有 job 時，請求會保持一段時間，有新 job 時立即回應，以降低延遲與請求數量。遇到 job 開始前延遲很久的情況，請參考 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/) 中關於 long polling 的說明。
+原始碼與 artifact 不經過 runner manager 轉送。執行環境以 `CI_JOB_TOKEN` 直接向 GitLab clone 原始碼並下載 artifact ([Runner execution flow](https://docs.gitlab.com/runner/#runner-execution-flow))，所以 job 的容器也要連得到 GitLab。runner 已經 `online`，job 卻在 clone 時失敗，就檢查容器的 DNS 與網路。
+
+取得與執行 job 不需要任何入站連接埠。以 `[session_server]` 開啟互動式終端機時例外: GitLab 要能連到 runner 監聽的位址 ([The `[session_server]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-session_server-section))。
+
+### long polling
+
+GitLab 的管理員可以開啟 long polling: 沒有 job 時，GitLab 的 Workhorse 保留請求，有新的 job 或時間到了才回應 ([Long polling](https://docs.gitlab.com/ci/runners/long_polling/))。job 因此不必等下一次詢問，GitLab 也少處理沒有結果的請求。
+
+它預設沒有開啟，因為有些 runner 設定反而會讓 job 更晚開始 ([Long polling issues](https://docs.gitlab.com/runner/configuration/advanced-configuration/#long-polling-issues))。例如 `concurrent` 小於 `[[runners]]` 的數量時，runner manager 的 worker 都卡在被保留的請求中，其他 `[[runners]]` 的 job 就沒有 worker 去取。這時把 `concurrent` 提高到至少等於 `[[runners]]` 的數量 ([Slow job pickup](https://docs.gitlab.com/ci/runners/long_polling/#slow-job-pickup))。
 
 ## job 生命週期
 
-以 Docker executor 為例，一個 job 會經過下列階段。其他 executor 的階段相同，只是執行環境不同。
+Docker executor 把一個 job 分成四個階段 ([Docker executor workflow](https://docs.gitlab.com/runner/executors/docker/#docker-executor-workflow)):
 
 | 階段 | 做什麼 | 在哪裡執行 |
 | --- | --- | --- |
-| Prepare | 拉取映像檔，建立並啟動 `services` | runner manager 呼叫 Docker API |
-| Pre-job | clone 或 fetch 原始碼，還原快取，下載前一個 stage 的 artifacts | helper 容器 |
-| Job | 依序執行 `before_script`，`script`，最後執行 `after_script` | build 容器，使用 job 指定的 `image` |
-| Post-job | 建立並上傳快取，上傳 artifacts | helper 容器 |
+| Prepare | 建立並啟動 `services` | runner manager 呼叫 Docker API |
+| Pre-job | clone 原始碼，還原 cache，下載前面 stage 的 artifact | helper 容器 |
+| Job | 執行 `before_script` 與 `script`，最後執行 `after_script` | build 容器，使用 job 的 `image` |
+| Post-job | 建立 cache，上傳 artifact | helper 容器 |
 
-每個階段的細節請參考 [Docker executor](https://docs.gitlab.com/runner/executors/docker/) 官方文件。
+job 的 `image` 因此不需要包含 Git，clone 由 helper 容器完成。不使用 helper image 的 executor，例如 shell，則要在主機上安裝 Git ([Git requirements for non-Docker executors](https://docs.gitlab.com/runner/executors/#git-requirements-for-non-docker-executors))。
+
+`script` 失敗時 `after_script` 仍然會執行 ([`after_script`](https://docs.gitlab.com/ci/yaml/#after_script))。cache 與 artifact 的差別見 [job 之間的狀態](/handbook/zh-tw/ci/pipeline-config/concepts/state-between-jobs/)。
+
+## 一個 manager 放幾個 runner
+
+一個 runner manager 放多個 `[[runners]]` 時，只要維護一個服務與一份設定，就能同時提供不同的 executor 與 tags。代價是它們共用同時執行的上限，服務與主機。
+
+`concurrent` 是所有 `[[runners]]` 合計的上限 ([The global section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-global-section))。一個 runner 的 job 占滿它之後，其他 runner 也不再取得 job，除非以 `limit` 限制每個 runner ([The `[[runners]]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runners-section))。runner manager 收到 `SIGTERM` 時中止所有執行中的 job，不分 runner ([Signals](https://docs.gitlab.com/runner/commands/#signals))。
+
+所有 runner 的 token 也都在同一個 `config.toml` 中。job 取得主機的 root 權限後就能讀到每一個 token，再以它們冒充這些 runner 取得 job ([Cloning a runner](https://docs.gitlab.com/runner/security/#cloning-a-runner))。所以執行不信任的程式碼，或使用 privileged，Docker socket 與 shell executor 的 runner，不要與部署用的 runner 放在同一台主機。
+
+只是想同時執行更多 job 時，提高 `concurrent` 就夠了，不需要增加 `[[runners]]`: `limit` 的預設值 `0` 表示不限制單一 runner。計算方式見 [併發與擴展](/handbook/zh-tw/ci/gitlab-runner/guides/scaling/)。
+
+## 什麼時候不要自己架設
+
+專案在 GitLab.com，job 又不需要內部網路或特殊硬體時，GitLab-hosted runner 就能執行它，不需要安裝或維護。每個 job 使用一台新的 VM，job 結束後刪除 ([GitLab-hosted runners](https://docs.gitlab.com/ci/runners/hosted_runners/))。代價是不能自訂 VM 與它所在的基礎設施，而且會消耗方案內的 compute minutes ([Instance runners](https://docs.gitlab.com/ci/runners/runners_scope/#instance-runners))。Linux 的 job 仍然能以 `image` 選擇容器映像檔 ([Container images](https://docs.gitlab.com/ci/runners/hosted_runners/linux/#container-images))，所以只需要特定工具時不必自己架設。
 
 ## runner 狀態
 
-GitLab 依 runner 最後一次連線的時間標示狀態:
+GitLab 依 runner 最後一次連線的時間標示狀態 ([Runner statuses](https://docs.gitlab.com/ci/runners/runners_scope/#runner-statuses)):
 
-- `online`: 2 小時內曾經連線。
-- `offline`: 超過 2 小時沒有連線。
-- `stale`: 超過 7 天沒有連線。GitLab 會定期清除過時的 runner manager 紀錄。
+| 狀態 | 條件 |
+| --- | --- |
+| `online` | 2 小時內曾經連線 |
+| `offline` | 超過 2 小時沒有連線 |
+| `stale` | 超過 7 天沒有連線，或建立超過 7 天而從未連線 |
+| `never_contacted` | 從未連線 |
 
-詳細規則請參考 [Runner scopes](https://docs.gitlab.com/ci/runners/runners_scope/)。
+`online` 不代表 runner 現在還在執行: 服務停止後，狀態最多要 2 小時才變成 `offline`。要確認 runner 是否運作，看主機上的服務與 log，不要只看這個狀態。
+
+GitLab 會定期刪除 `stale` 的 runner manager 紀錄，runner 再次連線時重新建立 ([Stale runner manager cleanup](https://docs.gitlab.com/ci/runners/runners_scope/#stale-runner-manager-cleanup))。
 
 ## 版本相容性
 
-runner 與 GitLab 是獨立升級的兩個元件，升級 GitLab 不會升級 runner。官方建議 runner 的 major.minor 版本與 GitLab 相同。較舊的 runner 通常可以運作，但新功能可能無法使用，因此升級 GitLab 後也要規劃升級 runner。
+升級 GitLab 不會升級另外安裝的 runner。runner 的 major.minor 版本應與 GitLab 一致。版本不同時通常仍能執行，但 GitLab 的新功能可能要求相同 minor 版本的 runner ([GitLab Runner versions](https://docs.gitlab.com/runner/#gitlab-runner-versions))，所以升級 GitLab 的計畫要包含 runner。
+
+GitLab.com 持續更新，連到它的 runner 要保持在最新版本。
 
 ## 下一步
 
-- 閱讀 [runner 類型，tags 與存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/)，了解 GitLab 如何決定哪個 runner 可以執行哪個 job。
-- 閱讀 [建立與註冊流程](/handbook/zh-tw/ci/gitlab-runner/concepts/tokens/)，了解 runner authentication token。
+- [runner 類型，tags 與存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/) 說明 GitLab 如何決定哪個 runner 可以執行哪個 job。
+- [建立與註冊流程](/handbook/zh-tw/ci/gitlab-runner/concepts/tokens/) 說明 runner authentication token 從哪裡來，如何保管與輪替。

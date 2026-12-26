@@ -1,12 +1,12 @@
 ---
 title: runner 類型，tags 與存取控制
-description: instance，group 與 project runner 的差異，以及 tags，untagged，protected 與 lock 如何決定 job 交給哪個 runner。
+description: instance，group 與 project runner 的差異，以及 tags，Run untagged，Protected 與 Lock 如何決定 job 交給哪個 runner。
 sidebar:
   label: 類型，tags 與存取控制
   order: 2
 ---
 
-GitLab 用三個條件決定一個 job 可以交給哪個 runner: runner 的範圍 (scope)，tags，以及存取控制設定。設計 runner 架構時，這三者決定了隔離程度與資源分配。
+GitLab 用三個條件決定一個 job 可以交給哪個 runner: runner 的範圍 (scope)，tags，以及存取控制設定。任何一個條件不符合，job 就停在 pending。
 
 ## runner 的三種範圍
 
@@ -14,20 +14,36 @@ GitLab 用三個條件決定一個 job 可以交給哪個 runner: runner 的範�
 | --- | --- | --- | --- |
 | instance runner | 整個 GitLab instance 的所有群組與專案 | 管理員 | **Admin** > **CI/CD** > **Runners** |
 | group runner | 群組及其子群組中的所有專案 | 群組 Owner | 群組的 **Build** > **Runners** |
-| project runner | 指定的專案 | 專案 Maintainer | 專案的 **Settings** > **CI/CD** > **Runners** |
+| project runner | 明確啟用它的專案 | 專案 Maintainer | 專案的 **Settings** > **CI/CD** > **Runners** |
 
-- instance runner 適合提供全公司共用的一般用途執行環境。GitLab.com 上的 hosted runners 也屬於這一類。
-- group runner 適合一個團隊共用，可以存取團隊專屬的網路或憑證。
-- project runner 適合需要特殊硬體，特殊網路或高度隔離的專案。
+各類型的規則見 [Manage runners](https://docs.gitlab.com/ci/runners/runners_scope/)。管理員可以關閉群組與專案成員建立 runner 的權限 ([Control runner registration](https://docs.gitlab.com/administration/settings/continuous_integration/#control-runner-registration))。
 
-group runner 與 project runner 以先進先出 (FIFO) 的順序處理 job。instance runner 會在專案之間公平分配，避免單一專案占滿所有 runner。詳細規則請參考 [Runner scopes](https://docs.gitlab.com/ci/runners/runners_scope/)。
+### 範圍越大，共用的風險越大
+
+instance runner 讓多個專案共用少數幾個 runner，不必為每個專案準備一個大部分時間閒置的 runner。代價是每個專案的 job 都在同一批主機上執行。主機不是每個 job 重建一次時，一個專案的惡意 job 可能影響之後在同一台主機上執行的其他專案 ([Security for self-managed runners](https://docs.gitlab.com/runner/security/))。所以 instance runner 不要使用 shell executor 或 privileged 模式，也不要在它的主機上存放任何專案的憑證。
+
+group runner 把這個風險限制在一個群組內，適合同一個團隊共用內部網路或硬體。群組中的專案不應該讀到彼此的程式碼或憑證時，不要共用 group runner。
+
+project runner 只執行啟用它的專案，適合持有部署憑證或特殊硬體的 runner。代價是每個專案都要自己維護，而且專案沒有 job 時，這個 runner 就閒置。project runner 也可以給多個專案使用，但每個專案都要明確啟用它。
+
+### 佇列順序
+
+instance runner 使用 fair usage 佇列: 先執行目前在 instance runner 上執行中 job 最少的專案，所以一個專案建立幾百個 job 時，不會占用全部的 runner ([How instance runners pick jobs](https://docs.gitlab.com/ci/runners/runners_scope/#how-instance-runners-pick-jobs))。
+
+group runner 與 project runner 依先進先出 (FIFO) 的順序處理 job，沒有這層保護。一個專案一次排入大量 job 時，群組中其他專案的 job 要排在後面。
+
+### GitLab.com 的差異
+
+GitLab.com 的 instance runner 由 GitLab 維護，所有專案預設啟用，使用者只能建立 group runner 與 project runner。沒有 tags 的 job 由 GitLab 的 `small` Linux runner 執行 ([GitLab.com hosted runner workflow](https://docs.gitlab.com/ci/runners/hosted_runners/#gitlabcom-hosted-runner-workflow))，所以註冊自己的 runner 之後，沒有 tags 的 job 不一定交給它。要讓 job 只在自己的 runner 上執行，在 job 加上只有自己的 runner 才有的 tag，或在專案的 **Settings** > **CI/CD** > **Runners** 關閉 instance runner，這需要 Owner 角色 ([Disable instance runners for a project](https://docs.gitlab.com/ci/runners/runners_scope/#disable-instance-runners-for-a-project))。
 
 ## tags
 
-tags 是 runner 與 job 之間的配對標籤。job 在 `.gitlab-ci.yml` 中用 `tags` 指定需求，runner 在建立時設定自己擁有的 tags。
+job 在 `.gitlab-ci.yml` 中以 `tags` 列出需求，runner 的 tags 在 GitLab 建立 runner 時設定:
 
-```yaml title=".gitlab-ci.yml"
+```yaml
 build-arm:
+  image: alpine:3.22
+  timeout: 10 minutes
   tags:
     - linux
     - arm64
@@ -35,39 +51,43 @@ build-arm:
     - uname -m
 ```
 
-配對規則如下:
+runner 要擁有 job 的每一個 tag，才能執行這個 job。runner 可以有比 job 更多的 tags ([How the runner uses tags](https://docs.gitlab.com/ci/runners/configure_runners/#how-the-runner-uses-tags))。tag 區分大小寫 ([`tags`](https://docs.gitlab.com/ci/yaml/#tags))，所以 `Docker` 與 `docker` 是兩個 tag。
 
-- job 的每一個 tag 都必須出現在 runner 的 tags 中，runner 才能執行該 job。runner 可以有比 job 更多的 tags。
-- 沒有 tags 的 job 只會交給啟用 **Run untagged jobs** 的 runner。
-- runner 沒有任何 tag 時，必須啟用 **Run untagged jobs**，否則不會收到任何 job。
+沒有 tags 的 job 只會交給啟用 **Run untagged** 的 runner。這個設定不影響有 tags 的 job: 啟用它的 runner 仍然要擁有 job 的每一個 tag。沒有任何 tag 的 runner 必須啟用 **Run untagged** ([Create a project runner](https://docs.gitlab.com/ci/runners/runners_scope/#create-a-project-runner-with-a-runner-authentication-token))。
 
 :::tip[tags 的命名]
-用 tags 描述能力，不要描述機器名稱。例如使用 `docker`，`arm64`，`gpu`，`internal-network`，不要使用 `server-01`。這樣替換主機時不需要修改 pipeline。
+用 tags 描述能力，例如 `docker`，`arm64`，`gpu` 或 `internal-network`，不要使用 `server-01` 這類機器名稱。替換主機時，只要新的 runner 有相同的 tags，就不必修改 `.gitlab-ci.yml`。
 :::
 
-job 一直停在 pending 並顯示沒有符合 tags 的 runner 時，先比對 job 的 `tags` 與 runner 的 tags，再確認 runner 是否為 `online` 且未暫停。
+tags 只負責配對，不是權限。能修改 `.gitlab-ci.yml` 的人可以在 job 寫上任何 tag，包括 `production`。要限制誰能使用一個 runner，使用下一節的設定。
 
 ## 存取控制
 
 | 設定 | 作用 | 適用時機 |
 | --- | --- | --- |
-| **Protected** | 只執行受保護分支或受保護 tag 上的 job | 部署 runner，持有正式環境憑證的 runner |
-| **Lock to current projects** | project runner 不能被其他專案啟用 | 專案專屬的 runner |
-| **Paused** | 暫停接收新 job，正在執行的 job 不受影響 | 維護或升級 runner 前 |
-| **Maximum job timeout** | 限制在此 runner 上執行的 job 時間上限 | 避免單一 job 長時間占用資源 |
+| **Protected** | 只執行 protected 分支或 protected tag 的 job | 持有部署憑證的 runner |
+| **Lock to current projects** | 其他專案不能啟用這個 project runner | 專案專屬的 runner |
+| **Pause** | 不再接受新的 job | 維護或升級 runner 之前 |
+| **Maximum job timeout** | 比專案的 job timeout 短時，以它為 job 的時間上限 | 避免一個 job 長時間占用 runner |
 
-**Protected** 是隔離正式環境憑證的重要工具。部署用的 runner 設為 protected 後，任何人推送到未受保護的分支，都無法讓 job 在這台 runner 上執行，因此無法讀取 runner 主機上的憑證。設定方式請參考 [Prevent runners from revealing sensitive information](https://docs.gitlab.com/ci/runners/configure_runners/#prevent-runners-from-revealing-sensitive-information)。
+設定方式見 [Prevent runners from revealing sensitive information](https://docs.gitlab.com/ci/runners/configure_runners/#prevent-runners-from-revealing-sensitive-information)，[Prevent a project runner from being enabled for other projects](https://docs.gitlab.com/ci/runners/runners_scope/#prevent-a-project-runner-from-being-enabled-for-other-projects)，[Pause or resume a project runner](https://docs.gitlab.com/ci/runners/runners_scope/#pause-or-resume-a-project-runner) 與 [Set the maximum job timeout](https://docs.gitlab.com/ci/runners/configure_runners/#set-the-maximum-job-timeout)。
 
-在 runner authentication token 流程中，tags，run untagged，protected，locked 與 maximum timeout 都在 GitLab UI 或 API 建立 runner 時設定，不在 `gitlab-runner register` 指令中設定。細節請參考 [建立與註冊流程](/handbook/zh-tw/ci/gitlab-runner/concepts/tokens/)。
+啟用 **Protected** 之後，不是 protected 的分支的 job 不會交給這個 runner，因此讀不到它主機上的憑證。它擋不住能推送到 protected 分支的人，分支本身的保護見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。
+
+**Protected** 的代價是功能分支無法試跑使用這個 runner 的 job，job 會停在 pending，1 小時後失敗 ([drop_pending_service.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/app/services/ci/stuck_builds/drop_pending_service.rb))。合併請求的 pipeline 只有在來源分支與目標分支都是 protected，屬於同一個專案，而且觸發的人能推送或合併到目標分支時才能使用它，專案也可以完全關閉這項存取 ([Control access to protected variables and runners](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#control-access-to-protected-variables-and-runners))。runner 沒有憑證，也不在受限制的網路中時，**Protected** 沒有保護到任何東西，不需要啟用。
+
+tags，**Run untagged**，**Protected**，**Lock to current projects** 與 **Maximum job timeout** 都在 GitLab 的網頁介面或 API 設定，不能寫在 `gitlab-runner register` 指令中，見 [建立與註冊流程](/handbook/zh-tw/ci/gitlab-runner/concepts/tokens/#註冊時不能設定的參數)。
 
 ## 設計範例
 
-一個中型團隊的常見配置:
+下列三個 runner 分開處理一般 job，ARM 建置與部署:
 
 | runner | 範圍 | tags | 設定 | 用途 |
 | --- | --- | --- | --- | --- |
-| 共用 Docker runner | instance | `docker`，`linux` | Run untagged | 一般建置與測試 |
-| ARM 建置 runner | group | `docker`，`arm64` | | 多架構映像檔 |
-| 部署 runner | project | `deploy`，`production` | Protected，Locked | 部署到正式環境 |
+| 共用 Docker runner | instance | `docker`，`amd64` | **Run untagged** | 一般建置與測試 |
+| ARM 建置 runner | group | `docker`，`arm64` | | ARM 映像檔 |
+| 部署 runner | project | `production` | **Protected**，**Lock to current projects** | 部署到正式環境 |
 
-這個配置讓沒有指定 tags 的 job 自動使用共用 runner，需要特殊能力的 job 用 tags 指定，部署 job 只能從受保護分支執行。
+沒有 tags 的 job 只會交給共用 runner。部署 job 寫上 `production`，在不是 protected 的分支上不會執行。
+
+只寫 `docker` 的 job 符合前兩個 runner，所以同一個 job 可能這次在 amd64，下次在 ARM 主機上執行。結果與架構有關的 job 要同時寫上 `amd64` 或 `arm64`。

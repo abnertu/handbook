@@ -1,6 +1,6 @@
 ---
 title: GitLab Runner 與 Executor
-description: 從架構，註冊，executor 選擇到安全與擴展，系統化學會 GitLab Runner，並透過實作練習達到可以獨立設計 runner 架構的程度。
+description: 從 runner 如何取得 job 開始，學會註冊 runner，選擇 executor，限制 job 能接觸的範圍，並以實作練習驗證每一步。
 sidebar:
   label: 概觀
   order: 0
@@ -8,51 +8,65 @@ sidebar:
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-GitLab Runner 是執行 GitLab CI/CD job 的程式。GitLab 負責排程 pipeline，runner 負責取得 job，準備執行環境並回報結果。executor 決定 job 在哪一種環境中執行，例如主機的 shell，Docker 容器或 Kubernetes pod。
+GitLab Runner 是執行 GitLab CI/CD job 的程式。GitLab 建立 pipeline 並保存等待執行的 job，runner 取得 job，準備執行環境並回報結果。executor 決定 job 在哪一種環境中執行，例如主機的 shell，Docker 容器或 Kubernetes Pod。
+
+## 讀者
+
+本手冊寫給會使用 Linux shell，要為團隊架設或維護 self-managed runner 的開發者與維運人員。讀完後，你能註冊 runner，為每一種 job 選出 executor，用 tags 與 **Protected** 決定哪些 job 可以使用哪個 runner，並找出 job 一直 pending 或失敗的原因。
+
+只使用 GitLab.com 提供的 runner 時，不需要安裝任何東西，見 [GitLab-hosted runners](https://docs.gitlab.com/ci/runners/hosted_runners/)。
 
 ## 適用版本
 
-本手冊依 **GitLab 19.5** 與 **GitLab Runner 19.5** 撰寫，最後核對日期為 2026-11-12。GitLab Runner 每月第三個星期四發布新的 minor 版本 ([endoflife.date](https://endoflife.date/gitlab-runner))，runner 的 major.minor 版本應與 GitLab 一致。
+可執行的頁面在 Debian 13.8 的 VM 中，以自架的 GitLab 執行:
+
+| 軟體 | 版本 | 用途 |
+| --- | --- | --- |
+| GitLab CE | 19.5.3 | 建立 pipeline，保存 job 佇列與 runner 的設定 |
+| GitLab Runner | 19.5.3 | 套件版本 `19.5.3-1`，映像檔 `gitlab/gitlab-runner:v19.5.3` |
+| Docker Engine | 26.1.5 | 執行 runner 容器與 Docker executor 的 job |
+
+三頁 rootless Podman 的操作指南改用 Podman 5.4.2。操作指南與實作練習開頭的驗證區塊記錄該頁執行的版本與日期，其他頁面依本頁的版本與核對日期。[併發與擴展](/handbook/zh-tw/ci/gitlab-runner/guides/scaling/)，[安全強化](/handbook/zh-tw/ci/gitlab-runner/guides/security/) 與 [Kubernetes executor 的練習](/handbook/zh-tw/ci/gitlab-runner/labs/07-kubernetes-executor/) 沒有實機執行，驗證區塊寫明原因。官方文件的核對日期為 2026-12-26。
+
+GitLab 每月第三個星期四發布一個 minor 版本 ([Versioning](https://docs.gitlab.com/policy/maintenance/#versioning))，runner 的 major.minor 版本應與 GitLab 一致 ([GitLab Runner versions](https://docs.gitlab.com/runner/#gitlab-runner-versions))。
 
 :::caution[版本差異]
-token 流程，executor 狀態與預設值會隨版本改變。內容與你的環境不符時，以頁面中連結的官方文件為準。
+GitLab 的文件網站預設顯示最新版，其中的設定可能不適用於 19.5。內容與你的環境不符時，以對應版本的官方文件為準，例如 [19.5 的 runner 文件](https://docs.gitlab.com/19.5/runner/)。
 :::
 
 ## 學習路徑
 
-1. 先讀 **概念**，理解 runner，runner manager，executor 與 job 之間的關係。
-2. 依 **操作指南** 安裝與註冊第一個 runner，再學習擴展，快取，安全與監控。
-3. 讀 **Executor** 章節，比較各種 executor 並選出適合的組合。
+1. 先讀 **概念**，從 [架構與 job 生命週期](/handbook/zh-tw/ci/gitlab-runner/concepts/architecture/) 開始，再讀 runner 的範圍與 tags，以及 token 的註冊流程。
+2. 依 **操作指南** 安裝與註冊第一個 runner，再處理 cache，擴展，安全與監控。
+3. 讀 **Executor**，比較各種 executor 的隔離方式與代價。
 4. 需要查詢設定或指令時使用 **參考**。
-5. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+5. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。練習 2 之後的多數練習使用練習 1 註冊的 runner。
 
 <CardGrid>
   <LinkCard title="架構與 job 生命週期" description="runner 如何取得 job 並在 executor 中執行。" href="/handbook/zh-tw/ci/gitlab-runner/concepts/architecture/" />
 
-  <LinkCard title="選擇 executor" description="比較 shell，Docker，Kubernetes 與自動擴展 executor。" href="/handbook/zh-tw/ci/gitlab-runner/executors/" />
+  <LinkCard title="選擇 executor" description="比較 shell，Docker，Kubernetes 與自動擴展的 executor。" href="/handbook/zh-tw/ci/gitlab-runner/executors/" />
 
   <LinkCard title="安裝與註冊" description="以 runner authentication token 註冊第一個 runner。" href="/handbook/zh-tw/ci/gitlab-runner/guides/install-register/" />
 
-  <LinkCard title="實作練習" description="從註冊容器 runner 到 Kubernetes executor 的完整練習。" href="/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/" />
+  <LinkCard title="練習 1: 註冊 runner" description="在容器中啟動 runner，註冊後執行第一個 job。" href="/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/" />
 </CardGrid>
 
 ## 本手冊不涵蓋
 
-- `.gitlab-ci.yml` 的寫法與語法，見 [CI 設定: GitLab CI 與 GitHub Actions](/handbook/zh-tw/ci/pipeline-config/)。本手冊只說明與 runner 直接相關的關鍵字，例如 `tags`，`image`，`services` 與 `cache`。
+- `.gitlab-ci.yml` 的寫法，見 [CI 設定: GitLab CI 與 GitHub Actions](/handbook/zh-tw/ci/pipeline-config/)。本手冊只說明 runner 如何處理 `tags`，`image`，`services` 與 `cache` 這類關鍵字。
+- 容器，映像檔與引擎的原理，見 [容器引擎: Docker 與 Podman](/handbook/zh-tw/containers/engines/)。
 - GitLab 伺服器本身的安裝與維運。
-- GitLab.com 提供的 hosted runners 的內部實作。
+- GitLab-hosted runner 的內部實作。
 
 ## 參考來源
 
-本手冊的事實以 GitLab 官方文件為準，各頁面在相關段落直接連到對應的官方頁面。主要來源如下:
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
 
 - [GitLab Runner 官方文件](https://docs.gitlab.com/runner/)
 - [Registering runners](https://docs.gitlab.com/runner/register/)
 - [Executors](https://docs.gitlab.com/runner/executors/)
 - [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/)
-- [Runner security](https://docs.gitlab.com/runner/security/)
-- [Monitoring GitLab Runner](https://docs.gitlab.com/runner/monitoring/)
-- [Caching in GitLab CI/CD](https://docs.gitlab.com/ci/caching/)
-- [Use Docker to build Docker images](https://docs.gitlab.com/ci/docker/using_docker_build/)
-- [GitLab Runner release 與支援週期 (endoflife.date)](https://endoflife.date/gitlab-runner)
-- 社群經驗: GitLab Forum 與 GitLab issue tracker 中常見的問題與解法，已整理進疑難排解與安全章節。
+- [Security for self-managed runners](https://docs.gitlab.com/runner/security/)
+- [Manage runners](https://docs.gitlab.com/ci/runners/runners_scope/)
+- [Configuring runners](https://docs.gitlab.com/ci/runners/configure_runners/)

@@ -6,64 +6,96 @@ sidebar:
   order: 3
 ---
 
-GitLab 有兩種把 runner 連到 GitLab 的流程。新的流程使用 runner authentication token，舊的流程使用 registration token。新的 runner 一律使用新流程。
+runner 要先在 GitLab 建立，取得 runner authentication token，主機才能以這個 token 註冊 ([Register with a runner authentication token](https://docs.gitlab.com/runner/register/#register-with-a-runner-authentication-token))。舊的流程相反: 主機以共用的 registration token 註冊，runner 在註冊時才建立。舊流程已棄用，新的 runner 一律使用新流程。
 
 ## 兩種流程的比較
 
 | 項目 | runner authentication token (目前) | registration token (已棄用) |
 | --- | --- | --- |
-| token 前綴 | `glrt-`，經由舊流程參數建立時為 `glrtr-` | 無固定前綴 |
-| 誰建立 runner | 使用者先在 GitLab UI 或 API 建立 runner | runner 在註冊時自己建立 |
+| 誰建立 runner | 使用者先在 GitLab 網頁介面或 API 建立 runner | 主機執行 `register` 時建立 |
 | tags 與存取設定 | 建立 runner 時在 GitLab 設定 | 在 `register` 指令中以參數設定 |
-| token 範圍 | 一個 token 對應一個 runner | 一個 token 可以註冊任意多個 runner |
-| 狀態 | 建議使用 | 已棄用，17.0 起管理員或群組 Owner 可以停用，預計 20.0 移除 |
+| token 範圍 | 一個 token 對應一個 runner | 一個 token 可以註冊多個 runner |
+| `config.toml` 中的 token 前綴 | `glrt-` | `glrtr-` |
+| 狀態 | 建議使用 | 17.0 起管理員或群組 Owner 可以停用，預計 20.0 移除 |
 
-舊流程的問題在於 registration token 是專案或群組層級的共用祕密。任何拿到這個 token 的人都可以註冊新的 runner，而且 GitLab 無法追蹤 runner 由誰建立。新流程把建立 runner 的權限交給 GitLab 的角色權限控管，runner 只拿到屬於自己的 token。
+兩種流程的最後結果都是 `config.toml` 中的 runner authentication token，前綴則顯示 runner 由哪一種流程建立 ([Token prefixes](https://docs.gitlab.com/security/tokens/#token-prefixes))。
 
-棄用時程請參考 [Registering runners](https://docs.gitlab.com/runner/register/)，[Migrating to the new runner registration workflow](https://docs.gitlab.com/ci/runners/new_creation_workflow/) 與 [GitLab token overview](https://docs.gitlab.com/security/tokens/)。GitLab 原本計畫在 18.0 移除 registration token，後來決定延後 ([issue 525239](https://gitlab.com/gitlab-org/gitlab/-/issues/525239))，目前文件標示預計在 20.0 移除。
+registration token 是專案，群組或整個 instance 共用的祕密。拿到它的人可以註冊自己的 runner，再以這個 runner 取得 job 中的 secret 變數或 clone 程式碼 ([Reset the runner registration token](https://docs.gitlab.com/ci/runners/configure_runners/#reset-the-runner-registration-token-for-a-project-deprecated))。新流程由 GitLab 的角色權限決定誰能建立 runner，並記錄建立它的使用者。代價是每個 runner 多一個步驟: 要先在 GitLab 建立，才能到主機上註冊。
+
+停用舊流程後，以 registration token 註冊會得到 `410 Gone - runner registration disallowed` ([Prevent your runner registration workflow from breaking](https://docs.gitlab.com/ci/runners/new_creation_workflow/#prevent-your-runner-registration-workflow-from-breaking))。移除的時程見 [Register with a runner registration token](https://docs.gitlab.com/runner/register/#register-with-a-runner-registration-token-deprecated)。
 
 ## 新流程的步驟
 
-1. 在 GitLab 中建立 runner，設定 tags，run untagged，protected 等屬性。需要的角色依範圍不同: project runner 需要 Maintainer，group runner 需要 Owner，instance runner 需要管理員。
-2. GitLab 顯示一次 runner authentication token，格式為 `glrt-` 開頭的字串。
-3. 在 runner 主機上執行 `gitlab-runner register --token glrt-...`，把 token 寫入 `config.toml`。
-4. runner manager 開始以這個 token 向 GitLab 要求 job。
+1. 在 GitLab 中建立 runner，設定 tags，**Run untagged** 與 **Protected** 等屬性。需要的角色見 [runner 的三種範圍](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/#runner-的三種範圍)。
+2. GitLab 顯示 runner authentication token。網頁介面只在註冊期間顯示它一段時間，所以要立即使用或存入祕密管理系統。
+3. 在 runner 主機上執行 `gitlab-runner register`，以環境變數 `CI_SERVER_TOKEN` 傳入 token。GitLab 驗證 token 之後，`register` 把它寫入 `config.toml`。
+4. runner manager 以這個 token 向 GitLab 要求 job。
 
-也可以用 API 自動化第一步。下列指令以 personal access token 建立一個 project runner，access token 需要 `create_runner` scope:
+token 不要寫在 `--token` 之後，因為同一台主機的其他使用者能以 `ps` 讀到行程的參數。完整的指令見 [安裝與註冊](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+
+### 以 API 建立 runner
+
+第一步也可以用 API 完成。`GITLAB_TOKEN` 是有 `create_runner` scope 的 access token，API 文件要求它的擁有者在專案中有 Owner 角色 ([Create a runner linked to a user](https://docs.gitlab.com/api/users/#create-a-runner-linked-to-a-user))。使用 project access token 時，GitLab.com 的專案需要 Premium 或 Ultimate 方案，自架的 GitLab 則沒有這個限制 ([Project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/))。先設定網址與專案 ID，再輸入 token:
 
 ```sh
-curl --request POST \
-  --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
-  --data "runner_type=project_type" \
-  --data "project_id=$PROJECT_ID" \
-  --data "tag_list=docker,linux" \
-  --data "description=docker-runner" \
-  "https://gitlab.com/api/v4/user/runners"
+GITLAB_URL=https://gitlab.example.com
+PROJECT_ID=123
+read -rs GITLAB_TOKEN
 ```
 
-回應中的 `token` 欄位就是 runner authentication token，GitLab 之後不會再顯示它。API 參數請參考 [Create a runner linked to a user](https://docs.gitlab.com/api/users/#create-a-runner-linked-to-a-user)。
+下列指令建立一個 project runner，把回應寫入只有自己能讀取的 `runner.json`:
+
+```sh
+(
+  umask 077
+  printf 'header = "PRIVATE-TOKEN: %s"\n' "$GITLAB_TOKEN" |
+    curl --config - --silent --show-error --fail-with-body \
+      --output runner.json \
+      --data "runner_type=project_type" \
+      --data "project_id=$PROJECT_ID" \
+      --data "tag_list=docker,linux" \
+      --data "description=docker-runner" \
+      "$GITLAB_URL/api/v4/user/runners"
+)
+unset GITLAB_TOKEN
+```
+
+`--config -` 讓 `curl` 從 stdin 讀取含有 access token 的標頭，所以 access token 不會出現在行程的參數中。回應的 `token` 欄位就是 runner authentication token，之後無法再從 API 取得。註冊完成後刪除 `runner.json`。
+
+API 適合設定會變動，或不能重複使用的 runner。設定固定時，重複使用同一個 runner 的 token 就夠了，不需要每次建立新的 runner ([Creating runners programmatically](https://docs.gitlab.com/ci/runners/new_creation_workflow/#creating-runners-programmatically))。
 
 ## 註冊時不能設定的參數
 
-下列參數由 GitLab 端的 runner 設定決定。與 `--token` 一起使用時，`register` 會直接失敗並結束。只有把 `glrt-` token 放在舊的 `--registration-token` 參數時，這些參數才會被忽略並顯示警告。細節請參考 [Registering runners](https://docs.gitlab.com/runner/register/)。
+下列參數由 GitLab 端的 runner 設定決定。與 runner authentication token 一起使用時，`register` 以 FATAL 結束，runner 不會寫入 `config.toml`:
 
 - `--tag-list`
 - `--run-untagged`
-- `--locked`
+- `--locked=false`
 - `--access-level`
 - `--maximum-timeout`
 - `--paused`
 - `--maintenance-note`
 
-自動化腳本從舊流程遷移時，要從 `register` 指令中移除這些參數，改在建立 runner 的 API 呼叫中設定。
+`--locked` 的預設值就是 `true`，所以只寫 `--locked` 時 `register` 不會失敗，也沒有警告，runner 是否鎖定仍然依 GitLab 的設定 ([register.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/commands/register.go))。要鎖定 runner，在 GitLab 選取 **Lock to current projects**。
+
+把 runner authentication token 放在舊的 `--registration-token` 參數時，`register` 忽略上面的參數並顯示警告 ([Legacy-compatible registration process](https://docs.gitlab.com/runner/register/#legacy-compatible-registration-process))。這時註冊會成功，但 runner 沒有腳本中寫的 tags，job 可能因此停在 pending，1 小時後失敗，見 [存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/#存取控制)。從舊流程遷移的腳本要移除這些參數，改在建立 runner 時設定。
 
 ## token 的保管
 
-- runner authentication token 寫在 `config.toml` 的 `token` 欄位，這個檔案要限制只有 root 或 runner 服務帳號可以讀取。
-- 不要把 token 寫進 `.gitlab-ci.yml`，容器映像檔或版本控制。自動化部署時從祕密管理系統注入，例如 Kubernetes Secret 或 Vault。
-- token 外洩時，在 GitLab 中重設 token 或刪除 runner。也可以用 Runners API 輪替 token，或在 runner 主機上執行 `gitlab-runner reset-token`。
-- 同一個 token 部署到多台主機時，GitLab 會把每台主機顯示為同一個 runner 的不同 manager。這適合水平擴展同一種 runner，但所有主機共用相同的 tags 與設定。輪替 token 時只有第一個連線的 manager 會收到新 token，必須把新 token 複製到其他主機的 `config.toml`，否則那些主機會中斷連線。請參考 [Migrating to the new runner registration workflow](https://docs.gitlab.com/ci/runners/new_creation_workflow/)。
+能讀到 token 的人可以在另一台主機冒充這個 runner，取得原本要交給它的 job ([Cloning a runner](https://docs.gitlab.com/runner/security/#cloning-a-runner))。token 以明文存在 `config.toml`，所以只能讓執行 runner manager 的帳號讀取這個檔案，以套件安裝時是 root。不要讓執行 job 的 `gitlab-runner` 帳號讀取它，否則 shell executor 的每個 job 都能取得 token。不要把 token 寫進 `.gitlab-ci.yml`，映像檔或 Git。自動化部署時從祕密管理系統注入，例如 Vault 或 Kubernetes Secret。
+
+### 外洩時
+
+在 runner 主機上執行 `gitlab-runner reset-token`，GitLab 會換發新的 token ([`gitlab-runner reset-token`](https://docs.gitlab.com/runner/commands/#gitlab-runner-reset-token))。多台主機使用同一個 token 時，它只更新這台主機的 `config.toml`，其他主機要自己換上新的 token。主機本身可能被入侵時，改為在 GitLab 刪除 runner，再建立新的 runner。
+
+`gitlab-runner unregister` 不能撤銷新流程的 token: 它只刪除這台主機的 runner manager，runner 仍然存在，所以 token 也沒有失效 ([`gitlab-runner unregister`](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister))。
+
+### 多台主機使用同一個 token
+
+多台主機以同一個 token 註冊時，GitLab 把它們列為同一個 runner 的不同 runner manager。這適合擴展同一種 runner: tags 與存取設定只要維護一份。需要不同的 tags 或不同的信任程度時，建立不同的 runner。
+
+代價在輪替時出現。管理員可以設定 token 的有效期限，runner 在到期前自動要求新的 token ([Automatically rotate runner authentication tokens](https://docs.gitlab.com/ci/runners/configure_runners/#automatically-rotate-runner-authentication-tokens))。共用 token 時，只有第一個 runner manager 收到新的 token，其他主機繼續使用失效的 token 而中斷連線，要手動更新它們的 `config.toml` ([Token rotation with the same runner registered in multiple runner managers](https://docs.gitlab.com/ci/runners/new_creation_workflow/#token-rotation-with-the-same-runner-registered-in-multiple-runner-managers))。所以有設定有效期限時，讓每台主機使用自己的 runner，或準備好同步 token 的方式。
 
 ## 下一步
 
-依 [安裝與註冊](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/) 實際建立並註冊第一個 runner。
+依 [安裝與註冊](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/) 建立並註冊第一個 runner。
