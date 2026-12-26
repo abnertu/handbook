@@ -1,0 +1,271 @@
+---
+title: "練習 2: 以 rules 分開檢查與發布"
+description: 從每次推送都會發布的設定開始，以 rules 讓檢查與發布各在分支與 tag 執行，再拒絕不在預設分支上的 tag。
+sidebar:
+  label: "2. rules 與 tag"
+  order: 2
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
+:::
+
+沒有 `rules` 的 job 在分支與 tag 的 pipeline 都會執行 ([Tags](https://docs.gitlab.com/user/project/repository/tags/#trigger-pipelines-from-a-tag))，發布 job 也不例外。這個練習為同一份設定寫出三個版本，每次推送後觀察哪些 job 出現，哪些不出現。
+
+## 目標
+
+完成後你能:
+
+- 以 `rules` 決定一個 job 出現在分支還是 tag 的 pipeline。
+- 說明為什麼只檢查 "有沒有 tag" 會發布沒有合併的 commit。
+- 拒絕不在預設分支上的 tag，並從 job 的 log 讀出原因。
+
+## 先決條件
+
+- 一個練習用的 GitLab 專案，預設分支是 `main`，而且你能推送到它與建立 tag。
+- 基本的 `git` 操作: clone，建立分支，commit，tag 與 push。
+- 一個使用 Docker executor，執行沒有 tags 的 job 的 runner，見 [練習 1: 註冊第一個 runner](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/)。runner 的 tags 與本練習的 Git tag 是兩回事。
+
+{/* lab: hook=ready-runner */}
+
+## 步驟
+
+<Steps>
+  1. 以 `git clone <專案的網址> ~/rules-and-tags` 取得專案，再進入這個目錄，建立要發布的程式。`mkdir -p` 對已經存在的目錄沒有作用:
+
+     ```sh
+     mkdir -p ~/rules-and-tags && cd ~/rules-and-tags
+     ```
+
+     {/* lab: file=/home/lab/rules-and-tags/greet.sh */}
+
+     ```sh title="greet.sh"
+     #!/bin/sh
+     echo "Hello, ${1:-world}"
+     ```
+
+     ```sh
+     sh greet.sh CI
+     ```
+
+     ```text
+     Hello, CI
+     ```
+
+  2. 寫一份沒有 `rules` 的設定。`check` 測試程式，`publish` 打包並印出檔名:
+
+     {/* lab: file=/home/lab/rules-and-tags/.gitlab-ci.yml */}
+
+     ```yaml title=".gitlab-ci.yml"
+     stages:
+       - test
+       - release
+
+     default:
+       image: docker.io/library/alpine:3.22
+
+     check:
+       stage: test
+       timeout: 10 minutes
+       script:
+         - test "$(sh greet.sh CI)" = "Hello, CI"
+
+     publish:
+       stage: release
+       timeout: 10 minutes
+       script:
+         - tar -czf "greet-$CI_COMMIT_TAG.tar.gz" greet.sh
+         - echo "published greet-$CI_COMMIT_TAG.tar.gz"
+       artifacts:
+         paths:
+           - greet-*.tar.gz
+         expire_in: 1 week
+     ```
+
+  3. 把兩個檔案 commit 到 `main` 並推送。兩個 job 都執行，`publish` 印出沒有版本號的檔名，因為分支的 pipeline 沒有 `CI_COMMIT_TAG`:
+
+     {/* lab: hook=pipeline ci=/home/lab/rules-and-tags/.gitlab-ci.yml files="greet.sh=/home/lab/rules-and-tags/greet.sh" jobs="check:success|publish:success" trace="published greet-.tar.gz" id=no-rules */}
+
+     ```text
+     published greet-.tar.gz
+     ```
+
+  4. 加上 `rules`。`check` 只在沒有 tag 時出現，`publish` 只在有 tag 時出現:
+
+     {/* lab: file=/home/lab/rules-and-tags/.gitlab-ci.yml */}
+
+     ```yaml title=".gitlab-ci.yml"
+     stages:
+       - test
+       - release
+
+     default:
+       image: docker.io/library/alpine:3.22
+
+     check:
+       stage: test
+       timeout: 10 minutes
+       rules:
+         - if: $CI_COMMIT_TAG == null
+       script:
+         - test "$(sh greet.sh CI)" = "Hello, CI"
+
+     publish:
+       stage: release
+       timeout: 10 minutes
+       rules:
+         - if: $CI_COMMIT_TAG
+       script:
+         - tar -czf "greet-$CI_COMMIT_TAG.tar.gz" greet.sh
+         - echo "published greet-$CI_COMMIT_TAG.tar.gz"
+       artifacts:
+         paths:
+           - greet-*.tar.gz
+         expire_in: 1 week
+     ```
+
+  5. commit 到 `main` 並推送。這次 pipeline 只有 `check`。`publish` 不是被略過，而是不在 pipeline 中。
+
+     {/* lab: hook=pipeline ci=/home/lab/rules-and-tags/.gitlab-ci.yml jobs="check:success" absent="publish" id=branch-only-check */}
+
+  6. 在 `main` 的最新 commit 建立 tag `1.0.0` 並推送，例如 `git tag -a 1.0.0 -m "Release 1.0.0"` 與 `git push origin 1.0.0`。tag 的 pipeline 只有 `publish`:
+
+     {/* lab: hook=pipeline last=yes tag=1.0.0 jobs="publish:success" absent="check" trace="published greet-1.0.0.tar.gz" id=tag-only-publish */}
+
+     ```text
+     published greet-1.0.0.tar.gz
+     ```
+
+  7. 從 `main` 建立分支 `experiment`，修改預設的名字:
+
+     ```sh
+     sed -i 's/world/there/' greet.sh
+     sh greet.sh
+     ```
+
+     ```text
+     Hello, there
+     ```
+
+  8. commit 到 `experiment` 並推送，不要合併。分支的 pipeline 只有 `check`。
+
+     {/* lab: hook=pipeline branch=experiment ci=/home/lab/rules-and-tags/.gitlab-ci.yml files="greet.sh=/home/lab/rules-and-tags/greet.sh" jobs="check:success" absent="publish" id=experiment-pipeline */}
+
+  9. 在 `experiment` 的最新 commit 建立 tag `1.0.1` 並推送。`publish` 成功，沒有合併的程式就這樣發布了:
+
+     {/* lab: hook=pipeline last=yes branch=experiment tag=1.0.1 jobs="publish:success" trace="published greet-1.0.1.tar.gz" id=unmerged-published */}
+
+     ```text
+     published greet-1.0.1.tar.gz
+     ```
+
+  10. 加上 `verify_tag`。它在 `publish` 之前的 stage，確認 tag 的 commit 是預設分支的祖先:
+
+      {/* lab: file=/home/lab/rules-and-tags/.gitlab-ci.yml */}
+
+      ```yaml title=".gitlab-ci.yml"
+      stages:
+        - test
+        - verify
+        - release
+
+      default:
+        image: docker.io/library/alpine:3.22
+
+      check:
+        stage: test
+        timeout: 10 minutes
+        rules:
+          - if: $CI_COMMIT_TAG == null
+        script:
+          - test "$(sh greet.sh CI)" = "Hello, CI"
+
+      verify_tag:
+        stage: verify
+        timeout: 10 minutes
+        image: docker.io/library/buildpack-deps:bookworm-scm
+        rules:
+          - if: $CI_COMMIT_TAG
+        variables:
+          GIT_DEPTH: "0"
+        script:
+          - |
+            git merge-base --is-ancestor HEAD "origin/$CI_DEFAULT_BRANCH" || {
+              echo "tag $CI_COMMIT_TAG is not on $CI_DEFAULT_BRANCH"
+              exit 1
+            }
+
+      publish:
+        stage: release
+        timeout: 10 minutes
+        rules:
+          - if: $CI_COMMIT_TAG
+        script:
+          - tar -czf "greet-$CI_COMMIT_TAG.tar.gz" greet.sh
+          - echo "published greet-$CI_COMMIT_TAG.tar.gz"
+        artifacts:
+          paths:
+            - greet-*.tar.gz
+          expire_in: 1 week
+      ```
+
+      `GIT_DEPTH: "0"` 取得所有分支的完整歷史。新專案的 job 預設只取得深度 20 的歷史，淺層的 clone 會讓 `git merge-base` 失敗，或傳回不完整的結果 ([Shallow cloning](https://docs.gitlab.com/ci/runners/configure_runners/#shallow-cloning))。`alpine:3.22` 沒有 `git`，所以這個 job 使用內建 `git` 的 `buildpack-deps:bookworm-scm`。
+
+  11. 以 `git switch main` 切換到 `main`，還沒有 commit 的 `.gitlab-ci.yml` 會跟著過去。把它 commit 並推送，`greet.sh` 維持 `main` 的內容。pipeline 仍然只有 `check`。
+
+      {/* lab: hook=pipeline ci=/home/lab/rules-and-tags/.gitlab-ci.yml jobs="check:success" absent="verify_tag|publish" id=main-with-verify */}
+
+  12. 以 `git switch experiment` 與 `git checkout main -- .gitlab-ci.yml` 把同一份設定也帶到 `experiment`，commit 並推送。tag 的 pipeline 使用 tag 所指 commit 中的設定，`experiment` 沒有新的設定時，`verify_tag` 不會出現。
+
+      {/* lab: hook=pipeline branch=experiment ci=/home/lab/rules-and-tags/.gitlab-ci.yml jobs="check:success" absent="verify_tag|publish" id=experiment-with-verify */}
+</Steps>
+
+## 確認結果
+
+以 `git tag -a 1.1.0 -m "Release 1.1.0" main` 在 `main` 的最新 commit 建立 tag 並推送。`verify_tag` 與 `publish` 都成功，`publish` 的 log 有:
+
+{/* lab: hook=pipeline last=yes tag=1.1.0 jobs="verify_tag:success|publish:success" absent="check" trace="published greet-1.1.0.tar.gz" id=main-tag-accepted */}
+
+```text
+published greet-1.1.0.tar.gz
+```
+
+在 `experiment` 的最新 commit 建立 tag `1.1.1` 並推送。pipeline 失敗，`publish` 的狀態是 skipped。
+
+{/* lab: hook=pipeline last=yes branch=experiment tag=1.1.1 status=failed jobs="verify_tag:failed|publish:skipped" absent="check" trace="tag 1.1.1 is not on main" id=unmerged-refused */}
+
+`verify_tag` 的 log 說明原因:
+
+```text
+tag 1.1.1 is not on main
+```
+
+四個 tag 的結果:
+
+| tag | commit 所在的分支 | 設定中有 `verify_tag` | 結果 |
+| --- | --- | --- | --- |
+| `1.0.0` | `main` | 沒有 | 發布 |
+| `1.0.1` | `experiment` | 沒有 | 發布，這是錯誤 |
+| `1.1.0` | `main` | 有 | 發布 |
+| `1.1.1` | `experiment` | 有 | 拒絕 |
+
+`1.0.1` 也說明這個檢查的界線: 在沒有 `verify_tag` 的 commit 上建立 tag，仍然會發布。要限制誰能建立 tag，見 [分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/#限制誰能建立-tag)。
+
+## 清理
+
+在 GitLab 刪除四個 tag 與分支 `experiment`，或刪除整個練習專案。再刪除本機的目錄:
+
+```sh
+cd ~ && rm -rf ~/rules-and-tags
+```
+
+## 延伸挑戰
+
+- 加上 `workflow:rules`，讓名稱不是版本號的 tag 不建立 pipeline，例如 `nightly`。
+- 把 `experiment` 以 squash 合併到 `main`，再於 `experiment` 原本的 commit 建立 tag。先預測 `verify_tag` 的結果，再說明原因。
+- 為 `*.*.*` 建立 protected tag 規則，只允許 Maintainer 建立，再以 Developer 的帳號推送 `1.2.0`。

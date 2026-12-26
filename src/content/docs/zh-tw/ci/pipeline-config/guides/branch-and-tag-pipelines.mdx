@@ -1,0 +1,311 @@
+---
+title: 分支與 tag 的 pipeline
+description: 讓檢查只在分支與合併請求執行，發布只在版本 tag 執行，並拒絕不在預設分支上的 tag，GitLab CI 與 GitHub Actions 各一份完整設定。
+sidebar:
+  label: 分支與 tag
+  order: 4
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
+:::
+
+tag 可以指向任何 commit，包括還沒有合併，也沒有通過檢查的 commit。發布 job 只看 "有沒有 tag" 時，在功能分支上打錯一個 tag 就會發布那個分支。
+
+本指南把設定分成兩半: 分支與合併請求只執行檢查，版本 tag 只執行發布，而且發布前先確認 tag 的 commit 在預設分支上。代價有兩個。tag 的 pipeline 不重跑檢查，所以要等預設分支的 pipeline 通過後才建立 tag。確認 commit 的 job 要取得完整的 Git 歷史，repository 越大，這個 job 越慢。每次合併都直接部署，沒有版本號的專案不需要 tag，把部署放在預設分支的 pipeline 即可。
+
+## 先決條件
+
+- 一個 GitLab 專案，預設分支是 `main`，而且你能推送到它與建立 tag。
+- `git`。
+- 一個使用 Docker executor，執行沒有 tags 的 job 的 runner，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- GitHub 的一節需要一個啟用 Actions 的 repository。
+
+{/* lab: hook=ready-runner */}
+
+## GitLab CI
+
+### 1. 準備要發布的程式
+
+先以 `git clone <專案的網址> ~/release-pipeline` 取得專案，再進入這個目錄。`mkdir -p` 對已經存在的目錄沒有作用:
+
+```sh
+mkdir -p ~/release-pipeline && cd ~/release-pipeline
+```
+
+{/* lab: file=/home/lab/release-pipeline/greet.sh */}
+
+```sh title="greet.sh"
+#!/bin/sh
+echo "Hello, ${1:-world}"
+```
+
+{/* lab: id=greet */}
+
+```sh
+sh greet.sh CI
+```
+
+```text
+Hello, CI
+```
+
+### 2. 寫設定
+
+{/* lab: file=/home/lab/release-pipeline/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+stages:
+  - test
+  - verify
+  - release
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+
+default:
+  image: docker.io/library/alpine:3.22
+
+test_greet:
+  stage: test
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG == null
+  script:
+    - test "$(sh greet.sh CI)" = "Hello, CI"
+
+verify_tag:
+  stage: verify
+  timeout: 10 minutes
+  image: docker.io/library/buildpack-deps:bookworm-scm
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      git merge-base --is-ancestor HEAD "origin/$CI_DEFAULT_BRANCH" || {
+        echo "tag $CI_COMMIT_TAG is not on $CI_DEFAULT_BRANCH"
+        exit 1
+      }
+
+publish_release:
+  stage: release
+  timeout: 10 minutes
+  image: docker.io/library/buildpack-deps:bookworm-scm
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - |
+      curl --fail-with-body --silent --show-error \
+        --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --data-urlencode "tag_name=$CI_COMMIT_TAG" \
+        --output response.json \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases" || {
+        cat response.json
+        exit 1
+      }
+    - 'echo "release created: $CI_COMMIT_TAG"'
+```
+
+`workflow:rules` 決定哪些事件建立 pipeline，由上往下使用第一條符合的規則:
+
+- 分支已經有開啟的合併請求時，只建立合併請求的 pipeline。沒有第二條規則，一次推送會得到兩個內容相同的 pipeline ([Switch between branch pipelines and merge request pipelines](https://docs.gitlab.com/ci/yaml/workflow/#switch-between-branch-pipelines-and-merge-request-pipelines))。
+- tag 只有在格式是 `1.2.3` 時建立 pipeline。發布候選版 `1.2.3-rc.1` 也要發布時，放寬這個正規表示式。
+
+job 的 `rules` 再把檢查與發布分開。`CI_COMMIT_TAG` 只存在於 tag 的 pipeline ([Predefined variables](https://docs.gitlab.com/ci/variables/predefined_variables/))，所以 `test_greet` 要求它不存在，其他兩個 job 要求它存在。
+
+`verify_tag` 有兩個前提:
+
+- 完整的歷史。新專案的 job 預設只取得深度 20 的歷史，淺層的 clone 會讓 `git merge-base` 失敗，或傳回不完整的結果。`GIT_DEPTH: "0"` 取得所有分支與 tag 的完整歷史 ([Shallow cloning](https://docs.gitlab.com/ci/runners/configure_runners/#shallow-cloning))，`origin/main` 因此存在。深度大於 0 時，tag 的 pipeline 只取得這個 tag，所以把深度調高沒有用 ([build_runner_presenter.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/app/presenters/ci/build_runner_presenter.rb#L72-L85))。只有這個 job 需要它，所以不設為全域變數。
+- 映像檔中有 `git`。runner 的 helper 容器負責 clone，`script` 則在 job 的映像檔中執行 ([Docker executor workflow](https://docs.gitlab.com/runner/executors/docker/#docker-executor-workflow))，而 `alpine:3.22` 沒有 `git`。`buildpack-deps` 的 `scm` 版本內建 `git` 與 `curl` ([Dockerfile](https://github.com/docker-library/buildpack-deps/blob/db70a774dee07fa549731e3ebc5037af7c94e1dd/debian/bookworm/scm/Dockerfile))，不必在 job 中安裝套件。
+
+`git merge-base --is-ancestor` 只以結束碼回答，不印出原因 ([git-merge-base](https://git-scm.com/docs/git-merge-base#Documentation/git-merge-base.txt---is-ancestor))，所以失敗時由腳本印出訊息。`publish_release` 在後面的 stage，`verify_tag` 失敗時它不會執行。它以 job token 呼叫 [Releases API](https://docs.gitlab.com/api/releases/#create-a-release)，不需要另外存放憑證，也不需要原始碼。API 拒絕時，`--fail-with-body` 讓 curl 以錯誤結束並留下回應，job 印出回應中的原因。
+
+### 3. 推送到預設分支
+
+把兩個檔案 commit 到 `main` 並推送。pipeline 只有 `test_greet`，沒有 `verify_tag` 與 `publish_release`。
+
+{/* lab: hook=pipeline ci=/home/lab/release-pipeline/.gitlab-ci.yml files="greet.sh=/home/lab/release-pipeline/greet.sh" jobs="test_greet:success" absent="verify_tag|publish_release" id=main-pipeline */}
+
+### 4. 開啟合併請求
+
+建立分支 `add-readme`，加入 `README.md`:
+
+```sh
+echo "greet.sh prints a greeting." >README.md
+```
+
+commit 並推送。這時還沒有合併請求，GitLab 建立分支的 pipeline。
+
+{/* lab: hook=pipeline branch=add-readme ci=/home/lab/release-pipeline/.gitlab-ci.yml files="README.md=/home/lab/release-pipeline/README.md" jobs="test_greet:success" absent="verify_tag|publish_release" id=branch-pipeline */}
+
+開啟從 `add-readme` 到 `main` 的合併請求。GitLab 為同一個 commit 建立合併請求的 pipeline，執行相同的檢查。
+
+{/* lab: hook=pipeline last=yes branch=add-readme mr=yes jobs="test_greet:success" absent="verify_tag|publish_release" id=mr-pipeline */}
+
+再推送一個 commit 到 `add-readme`:
+
+```sh
+echo "Usage: sh greet.sh NAME" >>README.md
+```
+
+這次只有合併請求的 pipeline，沒有分支的 pipeline。
+
+{/* lab: hook=pipeline branch=add-readme ci=/home/lab/release-pipeline/.gitlab-ci.yml files="README.md=/home/lab/release-pipeline/README.md" none=yes id=no-duplicate */}
+
+{/* lab: hook=pipeline last=yes branch=add-readme mr=yes jobs="test_greet:success" id=mr-pipeline-2 */}
+
+### 5. 發布
+
+先確認 `main` 最新 commit 的 pipeline 已經通過，再於這個 commit 建立 tag。`verify_tag` 不檢查那條 pipeline 的結果。在本機以 `git tag -a 1.0.0 -m "Release 1.0.0" main` 建立，以 `git push origin 1.0.0` 推送。指令最後的 `main` 指定 commit，少了它，tag 會建立在目前的分支 `add-readme` 上。不要與 commit 一起推送，否則 tag 的 pipeline 會在檢查完成之前開始。
+
+{/* lab: hook=pipeline last=yes tag=1.0.0 jobs="verify_tag:success|publish_release:success" absent="test_greet" trace="release created: 1.0.0" id=release */}
+
+tag 的 pipeline 有 `verify_tag` 與 `publish_release`，沒有 `test_greet`。`publish_release` 的 log 印出下列一行，專案的 **Releases** 頁面出現 `1.0.0`:
+
+```text
+release created: 1.0.0
+```
+
+## 確認結果
+
+在 `add-readme` 還沒有合併時，於它的最新 commit 建立 tag `1.0.1` 並推送。`verify_tag` 失敗，`publish_release` 被略過:
+
+{/* lab: hook=pipeline last=yes branch=add-readme tag=1.0.1 status=failed jobs="verify_tag:failed|publish_release:skipped" trace="tag 1.0.1 is not on main" id=refused */}
+
+```text
+tag 1.0.1 is not on main
+```
+
+再於 `main` 的最新 commit 建立 tag `nightly`。它不是版本號，GitLab 不建立 pipeline。
+
+{/* lab: hook=pipeline last=yes tag=nightly none=yes id=other-tag */}
+
+以 squash 合併時，`main` 得到的是新的 commit，原本分支上的 commit 不在 `main` 的歷史中 ([Squash and merge](https://docs.gitlab.com/user/project/merge_requests/squash_and_merge/#squash-and-merge-workflow))。tag 要建立在 `main` 的 commit 上，不是合併請求中的 commit。
+
+## GitHub Actions
+
+GitHub 以事件過濾選擇 workflow，所以檢查與發布寫成兩個檔案。建立目錄:
+
+```sh
+mkdir -p ~/release-pipeline/.github/workflows
+```
+
+檢查的 workflow 在 pull request 與推送到 `main` 時執行:
+
+{/* lab: file=/home/lab/release-pipeline/.github/workflows/validate.yml check=actionlint */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test_greet:
+    name: Test Greeting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Tests
+        run: test "$(sh greet.sh CI)" = "Hello, CI"
+```
+
+只寫 `push.branches` 而沒有 `push.tags` 時，推送 tag 不觸發這個 workflow ([`on.push`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore))。GitHub 沒有 `CI_OPEN_MERGE_REQUESTS` 的對應項目，所以 `push` 只列出 `main`，避免 pull request 的每次推送執行兩次。還沒有開啟 pull request 的分支因此不執行檢查。要檢查每個分支時，把 `main` 改成 `"**"`，並接受重複的執行。
+
+這份 workflow 以 [act](https://github.com/nektos/act) 0.2.99 在本機執行過 `push` 事件。這次執行證明 job 的步驟可以執行，沒有測試分支的過濾。act 與 GitHub 的差異見 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。
+
+{/* lab: hook=act workflow=/home/lab/release-pipeline/.github/workflows/validate.yml event=push files="greet.sh=/home/lab/release-pipeline/greet.sh" id=act-validate */}
+
+發布的 workflow 只在版本 tag 執行:
+
+{/* lab: file=/home/lab/release-pipeline/.github/workflows/publish-release.yml check=actionlint */}
+
+```yaml title=".github/workflows/publish-release.yml"
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+jobs:
+  verify_tag:
+    name: Verify Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the Tag Is on the Default Branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH" || {
+            echo "::error::tag $GITHUB_REF_NAME is not on $DEFAULT_BRANCH"
+            exit 1
+          }
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: verify_tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+```
+
+- tag 的過濾是 glob，不是正規表示式。`+` 重複前一個字元，`.` 就是句點 ([Filter pattern cheat sheet](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet))。
+- `actions/checkout` 預設只取得一個 commit。`fetch-depth: 0` 取得所有分支與 tag 的歷史 ([Checkout](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/README.md))，與 GitLab 的 `GIT_DEPTH: "0"` 作用相同。
+- 只有建立 release 的 job 有 `contents: write`。
+
+這份 workflow 只經過 `actionlint` 檢查，沒有執行過。
+
+gitlab-runnerctl 的 [`publish-release.yml`](https://github.com/abnertu/gitlab-runnerctl/blob/3c5b4bfa8262aafda9542b00d6511f5eb934eb8d/.github/workflows/publish-release.yml#L15-L27) 選擇另一種取捨: 發布前以 reusable workflow 對 tag 的 commit 重跑一次檢查。發布因此不依賴有人先看過 `main` 的結果，代價是每次發布多等一次完整的檢查。它不檢查 commit 是否在預設分支上。
+
+## 限制誰能建立 tag
+
+tag 的 pipeline 使用 tag 所指 commit 中的設定。能推送分支的人可以在自己的分支刪掉 `verify_tag`，再於那個 commit 建立 tag，所以這個檢查攔得住失誤，攔不住蓄意的繞過。後者要由平台限制:
+
+- GitLab: 以 `*.*.*` 建立 [protected tag](https://docs.gitlab.com/user/project/protected_tags/#configure-protected-tags) 規則，選擇能建立它的角色。發布用的變數設為 protected。
+- GitHub: 以 tag ruleset 的 [Restrict creations](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations) 限制建立 tag。發布用的 secret 放在只允許版本 tag 的 environment。
+
+原因見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。
+
+## 下一步
+
+- 在 [練習 2](/handbook/zh-tw/ci/pipeline-config/labs/02-rules-and-tags/) 從沒有 `rules` 的設定開始，逐步觀察每條規則改變了什麼。

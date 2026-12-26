@@ -1,0 +1,103 @@
+---
+title: 信任邊界
+description: 說明一個 job 執行誰寫的程式碼，在誰的 runner 上執行，拿得到哪些 secret，以及 protected 分支與 tag，fork，job token 與第三方 action 各自把界線畫在哪裡。
+sidebar:
+  order: 3
+---
+
+能修改 CI 設定的人，就能讀取 job 拿到的 secret。一行 `curl` 就能把變數的值送到外部的伺服器，GitLab 的文件以這樣的 [`malicious-job`](https://docs.gitlab.com/ci/variables/#cicd-variable-security) 為例，GitHub 的文件也說明有寫入權限的人讀得到 repository 的所有 secret ([Secure use reference](https://docs.github.com/en/actions/reference/security/secure-use#use-secrets-for-sensitive-information))。在 log 中遮蔽 secret 擋不住這件事: 指令可以先把值拆成兩段再印出，或直接送出 ([Compromised runners](https://docs.github.com/en/actions/concepts/security/compromised-runners#exfiltrating-data-from-a-runner))。
+
+所以界線不能畫在 job 裡面，只能畫在 job 開始之前: 哪些程式碼可以啟動 job，這個 job 交給哪個 runner，帶著哪些 secret。
+
+## 事件決定信任程度
+
+同一份設定由不同的事件觸發時，三個答案都不同:
+
+| 情況 | 誰寫的程式碼與設定 | 在哪裡執行 | 拿得到的 secret |
+| --- | --- | --- | --- |
+| GitLab: 推送到未受保護的分支 | 能推送的成員 | 本專案的 runner | 沒有設為 protected 的變數 |
+| GitLab: 推送到 protected 分支或 tag | 能推送或合併到該分支，或能建立該 tag 的成員 | 本專案的 runner，包括 protected runner | 加上 protected 變數 |
+| GitLab: fork 的合併請求 | fork 的作者 | fork 專案 | fork 專案自己的變數 |
+| GitLab: 成員在本專案為 fork 的合併請求執行 pipeline | fork 的作者 | 本專案的 runner | 本專案的變數，protected 變數除外 |
+| GitHub: 推送到任何分支，或同一個 repository 的 `pull_request` | 有寫入權限的人 | 本 repository 的 runner | repository 與 organization 的 secret |
+| GitHub: fork 的 `pull_request` | fork 的作者 | 本 repository 的 runner | 預設只有唯讀的 `GITHUB_TOKEN` |
+| GitHub: `pull_request_target` | 預設分支上的 workflow | 本 repository 的 runner | repository 與 organization 的 secret |
+
+GitLab 的各列見 [Merge request pipelines](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#use-with-forked-projects) 與 [protected 分支上的 pipeline](https://docs.gitlab.com/ci/pipelines/#pipeline-security-on-protected-branches)，GitHub 的三列見 [Use secrets for sensitive information](https://docs.github.com/en/actions/reference/security/secure-use#use-secrets-for-sensitive-information) 與 [Securely using pull_request_target](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#risks-of-pull_request_target)。
+
+第四列中，按下 **Run pipeline** 的成員把本專案的 runner，變數與自己的權限借給 fork 的程式碼，所以要先讀完 diff，包括 `.gitlab-ci.yml`，再執行。GitLab 會先顯示警告，但以 API 或 `/rebase` 啟動時沒有警告 ([Run pipelines in the parent project](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#run-pipelines-in-the-parent-project))。
+
+## protected 分支與 tag
+
+在 GitLab，沒有設為 protected 的變數，任何分支的 job 都拿得到。勾選 **Protect variable** 之後，只有 protected 分支與 protected tag 的 pipeline 拿得到這個變數 ([Protect a CI/CD variable](https://docs.gitlab.com/ci/variables/#protect-a-cicd-variable))。runner 也有相同的設定，protected runner 只執行 protected 分支與 tag 的 job ([Prevent runners from revealing sensitive information](https://docs.gitlab.com/ci/runners/configure_runners/#prevent-runners-from-revealing-sensitive-information))。
+
+兩者都要配合 ref 本身的保護。預設分支預設就是 protected ([Protected branches](https://docs.gitlab.com/user/project/repository/branches/protected/))，tag 則要自己加上規則，例如 `*.*.*`，並選擇誰可以建立符合的 tag ([Protected tags](https://docs.gitlab.com/user/project/protected_tags/#configure-protected-tags))。發布用的 secret 設為 protected 而 tag 沒有規則時，發布 job 拿不到它。這時把變數改成不受保護會讓發布成功，也讓每個分支都拿得到發布的憑證，應該補上的是 tag 的規則。
+
+在 GitHub，任何分支上的 workflow 都讀得到 repository 的 secret。要把 secret 限制在特定的 ref，就放在 environment。只有引用這個 environment 的 job 拿得到它的 secret，environment 再以 **Selected branches and tags** 限制哪些 ref 可以使用 ([Deployments and environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags))。GitHub Free 的私有 repository 不能使用 environment 的 secret。誰能建立發布用的 tag，由 tag ruleset 的 **Restrict creations** 決定 ([Available rules for rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations))。
+
+代價是部署的步驟不能在功能分支上完整試跑: 分支上的 job 沒有憑證，錯誤要到合併或建立 tag 之後才出現。專案沒有任何 secret，或每個能推送的人本來就持有相同的憑證時，protected 變數與 environment 沒有保護到任何東西，不需要設定。tag 的規則仍然有用: 只用 job token 發布的專案沒有存放 secret，但能建立 tag 的人就能發布。
+
+## fork 的 pull request
+
+GitHub 對 fork 的 `pull_request` 事件使用合併結果中的 workflow，也就是 fork 作者可以改寫的版本，因此預設只給它唯讀的 token，不給其他 secret。私有 repository 可以用 **Send write tokens to workflows from pull requests** 與 **Send secrets to workflows from pull requests** 放寬這兩項 ([Enabling workflows for forks](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories))。預設情況下，第一次貢獻的人的 workflow 要等有寫入權限的人核准才執行 ([Controlling changes from forks](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories))。只要有一個 commit 或 pull request 被合併過，例如修正一個錯字，之後就不必核准。改成 **Require approval for all external contributors** 才會每次都要求。repository 使用 self-hosted runner 時，核准之後，或不需要核准時，fork 的程式碼就在自己的機器上執行。GitHub 的文件因此建議公開的 repository 幾乎都不要使用 self-hosted runner ([Hardening for self-hosted runners](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners))。
+
+`pull_request_target` 的 workflow 來自預設分支，所以 GitHub 給它 secret 與可寫入的 token。它適合加標籤，留言這類不執行 pull request 內容的工作。取出 pull request 的程式碼再執行，界線就消失了:
+
+```yaml
+# 不安全: 執行 fork 的程式碼，同時持有本 repository 的 secret
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+      allow-unsafe-pr-checkout: true
+  - run: make test
+```
+
+`make test` 執行的是 fork 作者寫的 `Makefile`，而這個 job 帶著本 repository 的 secret。`npm install` 與測試設定檔也一樣，不需要明顯的建置指令。GitHub 現在有兩道預設的防護: 沒有自訂事件政策的公開 repository 禁止 `pull_request_target`，`actions/checkout` 也拒絕在這個事件中取出 fork 的程式碼，除非像上面一樣設定 `allow-unsafe-pr-checkout` ([Default policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)，[Opting out of built-in protections](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#opting-out-of-built-in-protections))。以 `git fetch` 或 `gh pr checkout` 取得程式碼時，後者不會攔截。只要建置與測試，使用 `pull_request` 就夠了。
+
+## job token
+
+兩個平台都替每個 job 產生一個 token，job 結束後失效。它讓 job 不必存放長期的憑證，但它的權限也是 job 中每一行程式碼的權限。
+
+GitLab 的 `CI_JOB_TOKEN` 具有觸發 pipeline 的使用者的存取層級，能使用的 API 比 personal access token 少。預設只有本專案的 job 能以它存取本專案，其他專案要先加入 allowlist，以它推送 Git 的功能預設關閉。公開與 internal 專案的部分資源不受 allowlist 限制 ([CI/CD job token](https://docs.gitlab.com/ci/jobs/ci_job_token/))。把整個 group 加入 allowlist 時，之後加入這個 group 的專案也包括在內。
+
+GitHub 的 `GITHUB_TOKEN` 只能存取 workflow 所在的 repository，權限由 `permissions` 決定。寫出任何一項之後，沒有寫的項目都是 `none` ([`permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions))。沒有寫 `permissions` 時，使用 repository 或 organization 的預設值，同一份 workflow 換一個 repository 就可能得到不同的權限。所以在最上層寫 `contents: read`，只在需要寫入的 job 提高:
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  publish_release:
+    permissions:
+      contents: write
+```
+
+gitlab-runnerctl 的 [`publish-release.yml`](https://github.com/abnertu/gitlab-runnerctl/blob/3c5b4bfa8262aafda9542b00d6511f5eb934eb8d/.github/workflows/publish-release.yml#L12-L27) 是這個寫法: 驗證 commit 的 job 執行 repository 的測試，只有唯讀的 token，建立 release 的 job 才有 `contents: write`。
+
+{/* lab: counterexample */}
+
+它的 [v0.4.6 版](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/.github/workflows/publish-release.yml#L12-L15) 把 `contents: write` 寫在最上層。當時只有一個 job，效果相同，但之後加入的每個 job 都會得到寫入權限。
+
+## 第三方的程式碼
+
+`uses: some/action@v3` 在執行時才解析 `v3` 指向哪個 commit。能移動這個 tag 的人，就能換掉在你的 job 中執行的程式碼，而它拿得到這個 job 的 token 與 secret。固定到 40 位的 commit SHA 之後，上游移動 tag 不影響 workflow ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。選擇 SHA 時，在 action 自己的 repository 確認版本 tag 指向它。GitHub 也接受只存在於 fork 的 commit，所以一個 "更新 SHA" 的 pull request 可以用原本的名稱換進別人的程式碼。SHA 後面的註解記錄版本，供人與更新工具閱讀，它不會被驗證:
+
+```yaml
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+```
+
+SHA 只固定 workflow 直接引用的 action。那個 action 如果以 tag 引用另一個 action，後者仍然會變。GitHub 的 [workflow dependency lockfile](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles) 補上這一段: `gh actions-lock` 產生 `.github/workflows/actions.lock`，記錄每個直接與間接引用的 action 的 commit 與來源 repository 的 ID。鎖定的 commit 不在記錄的分支或 tag 的歷史中時，例如只存在於 fork，GitHub 拒絕執行。GitHub 的文件把 lockfile 列為最強的保護，採用之後不必再於 workflow 中固定 SHA。
+
+lockfile 的代價是多一個要同步的檔案: 新增或移除 `uses` 之後要重新執行 `gh actions-lock`，已納入的 workflow 缺少某個 action 的記錄時不能執行它。它也不包括對 reusable workflow 的呼叫，那些仍然要固定 SHA。repository 使用的 action 會再引用其他 action 時，採用 lockfile。本手冊的範例固定 SHA，因為每份範例是可以單獨複製的檔案，lockfile 則要在讀者自己的 repository 中產生。
+
+不論用哪一種，固定的只是版本，不代表那個版本可以信任。第一次採用與每次更新時，都要看過它的程式碼。
+
+GitLab 的對應項目是 `include` 與映像檔。引用其他專案的設定時，以 `ref` 指定 commit SHA 或 protected tag。映像檔的 tag 同樣可以重新指向，固定 digest 才能保證內容不變 ([Pipeline security](https://docs.gitlab.com/ci/pipeline_security/#pipeline-integrity))。固定 digest 之後，基底映像檔的安全修正不會自動進來，所以要有人或工具定期更新它。本手冊的範例為了容易閱讀，映像檔只寫 tag。
+
+## runner 也是界線
+
+secret 之外，job 還接觸得到 runner 主機。同一台主機的 job 能否讀到彼此的檔案，取決於 executor 與它的設定，見 [安全強化](/handbook/zh-tw/ci/gitlab-runner/guides/security/)。執行外部貢獻者程式碼的 runner，不要與持有部署憑證的 runner 共用主機。
+
+只在 tag 上發布，並拒絕不在預設分支上的 tag，見 [分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/)。

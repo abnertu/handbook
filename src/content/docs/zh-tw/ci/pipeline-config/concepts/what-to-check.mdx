@@ -1,0 +1,98 @@
+---
+title: 什麼值得檢查
+description: 說明一個 CI 檢查值得留下的條件，如何找出重複，只證明檔案存在與被略過卻顯示成功的檢查，以及失敗為什麼要往上傳，每個 job 為什麼要有時間上限。
+sidebar:
+  order: 4
+---
+
+一個從來沒有失敗過的檢查，可能代表程式碼一直正確，也可能代表它什麼都沒有檢查。兩者在 pipeline 的頁面上都是綠色。
+
+分辨的方法是在加入檢查之前先回答: 它會攔下哪一個具體的錯誤? 目前有沒有別的檢查已經會攔下它? 答得出第一題，而第二題的答案是沒有，這個檢查才值得留下。接著故意製造那個錯誤，確認檢查真的失敗，再把錯誤改回來。沒有看過它失敗，就不知道它能不能失敗。
+
+每個檢查都有代價。它讓每次推送多等一段時間，它自己的錯誤會擋下正確的變更，它檢查的東西改變時也要跟著改。偶爾才失敗，重跑就通過的檢查代價更高，因為它讓人習慣不看原因就重跑。攔不到新錯誤的檢查只剩下這些代價。
+
+## 不值得留下的檢查
+
+### 重複的檢查
+
+建置會編譯所有檔案時，另一個只檢查語法的 job 攔不到新的錯誤。它唯一可能的價值是比較早失敗。如果建置要 20 分鐘，語法檢查只要 10 秒，這個理由成立。如果兩者差不多，就刪掉它。
+
+### 只證明東西存在的檢查
+
+下面第一行在 `greet.sh` 是空檔案時仍然通過。第二行執行程式並比較輸出，檔案不存在，語法錯誤或輸出不對時都會失敗，所以第一行不必保留:
+
+```sh
+test -f greet.sh
+test "$(sh greet.sh CI)" = "Hello, CI"
+```
+
+### 抄寫原始碼的檢查
+
+在測試中再寫一次預設值或檔案清單，然後比較兩者，只能證明有人同時改了兩個地方。搜尋設定檔中有沒有某一行也是如此: 那一行可以存在而沒有作用。改成執行使用這個設定的程式。
+
+## 略過卻顯示成功
+
+沒有執行的檢查不會失敗。平台怎麼呈現它，決定了有沒有人發現:
+
+| 情況 | 結果 |
+| --- | --- |
+| GitHub: job 的 `if` 不成立 | 回報成功，不擋合併 |
+| GitHub: `needs` 的 job 失敗 | 後面的 job 被略過，可能不擋合併 |
+| GitHub: workflow 被 `paths` 或分支過濾 | 必要的檢查停在 pending，擋住合併 |
+| GitLab: job 的 `rules` 都不符合 | job 不加入 pipeline，結果由其他 job 決定 |
+| GitLab: `allow_failure: true` 的 job 失敗 | 顯示警告，pipeline 仍然成功 |
+
+GitHub 的三列見 [Handling skipped but required checks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)，GitLab 的兩列見 [`rules`](https://docs.gitlab.com/ci/yaml/#rules) 與 [`allow_failure`](https://docs.gitlab.com/ci/yaml/#allow_failure)。
+
+第二列會影響彙總結果的 job。把彙總結果的 job 設為必要的檢查時，它以 `needs` 等待的測試失敗，它自己就被略過。這種 job 要加上 `if: always()`，並檢查每個 `needs` 的結果。
+
+檢查自己也會略過工作: 找不到工具就印出警告並以 `0` 結束，或清單是空的，迴圈一次也沒有執行。缺少前提要當成失敗。Nacre 的 [`validate.yml`](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml#L39-L51) 先列出所有檢查，再以 matrix 分散執行。列出的步驟確認三組檢查都不是空的，否則以錯誤結束。下面是節錄:
+
+```sh
+split=$(nix eval --no-update-lock-file --json .#lib.checkGroups)
+jq -e '(.vm | length) > 0 and (.package | length) > 0 and (.other | length) > 0' <<<"$split" >/dev/null || {
+  echo "::error title=checks::a check group is empty: $split"
+  exit 1
+}
+```
+
+檢查放在清單的來源，錯誤訊息印出三組清單，讀者直接看到哪一組是空的。
+
+以路徑過濾檢查時有相同的風險。清單漏掉一個會影響結果的檔案，只改那個檔案的變更就沒有經過檢查。先納入全部，再排除確定無關的路徑，漏寫的後果就變成多跑一次，而不是少檢查一次。
+
+## 失敗要往上傳
+
+job 的結果取決於腳本的結束碼，中間有一個地方吞掉它，後面就都是綠色。常見的三個地方是 `|| true`，`allow_failure` 或 `continue-on-error`，以及 shell 的管線。
+
+管線的結束碼預設是最後一個指令的，所以 `make test | tee test.log` 在測試失敗時仍然成功。`pipefail` 讓管線在任何一個指令失敗時失敗。GitHub 沒有指定 `shell` 的步驟以 `bash -e` 執行，不包含 `pipefail`，寫明 `shell: bash` 才會加上 ([`jobs.<job_id>.steps[*].shell`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell))。GitLab Runner 19.5.3 在 shell 支援時自動啟用它 ([bash.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/shells/bash.go#L453))。同一行指令搬到另一個平台，失敗時的結果就可能不同。
+
+```yaml
+steps:
+  - name: Run Tests
+    shell: bash
+    run: make test 2>&1 | tee test.log
+```
+
+`allow_failure` 與 `continue-on-error` 有合理的用途，例如試用還不穩定的新版本編譯器。這時它是一則資訊，不是檢查。決定什麼時候把它改成必要的，或刪掉它。
+
+失敗也要傳到下一個動作。部署不等待檢查時，檢查只是事後的通知。本站的 [`deploy-pages.yml`](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/deploy-pages.yml#L16-L22) 以 `uses` 呼叫檢查的 workflow，建置的 job 以 `needs: validate` 等待它，部署再等待建置。下面是節錄:
+
+```yaml
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+
+  build:
+    name: Build Pages Artifact
+    needs: validate
+```
+
+## 時間上限
+
+卡住的 job 不會失敗，只會占用 runner，直到平台的上限為止。GitLab 專案的預設上限是 60 分鐘 ([Set a limit for how long jobs can run](https://docs.gitlab.com/ci/pipelines/settings/#set-a-limit-for-how-long-jobs-can-run))，GitHub 的 job 預設是 360 分鐘 ([`timeout-minutes`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes))。平常 3 分鐘完成的測試在等待一個不會回應的連線時，GitHub 上要 6 小時後才有結果。
+
+在每個 job 寫上自己的上限: GitLab 用 `timeout`，GitHub 用 `timeout-minutes`。上限要高於正常的最長時間，並留給沒有 cache 的第一次執行足夠的餘裕。設得太緊，runner 忙碌時正確的變更也會失敗，又變成重跑就通過的檢查。超過上限時，先找出變慢的原因，再決定要不要提高它。
+
+## 在哪裡執行
+
+同一個檢查對同一個 commit 再執行一次，通常找不到新的錯誤。所以檢查放在分支與合併請求，發布放在 tag。開啟合併請求時的重複執行，以及在 tag 上重跑檢查的理由與代價，見 [分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/)。
