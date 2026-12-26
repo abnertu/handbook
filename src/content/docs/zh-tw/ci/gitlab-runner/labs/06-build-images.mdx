@@ -1,134 +1,449 @@
 ---
 title: "練習 6: 建置容器映像檔"
-description: 比較 Docker-in-Docker，Docker socket 綁定與 Buildah 三種在 CI 中建置映像檔的方式，以及它們的安全取捨。
+description: 以 rootless BuildKit 建置並推送映像檔，再與 Docker socket 綁定及 Docker-in-Docker 比較 job 取得的權限。
 sidebar:
   label: "6. 建置容器映像檔"
   order: 6
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
+  requires:
+    - ci/gitlab-runner/labs/01-register-runner
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
 :::
+
+建置映像檔需要的權限比一般 job 多，練習 1 的 runner 沒有給 job 這些權限，所以建置在那裡會失敗。這個練習先重現這個失敗，再分別以 rootless BuildKit，Docker socket 綁定與 Docker-in-Docker 建立三個專用的 runner，比較 job 為了建置映像檔取得了什麼。
 
 ## 目標
 
 完成後你能:
 
+- 為 rootless BuildKit 註冊非 privileged 的 runner，建置並推送映像檔。
+- 示範掛載 Docker socket 的 job 能讀取主機上只有 root 能讀的檔案。
 - 以 Docker-in-Docker 搭配 TLS 建置並推送映像檔。
-- 說明 Docker socket 綁定為什麼等同於主機 root 權限。
-- 不使用 privileged 模式，以 Buildah 建置映像檔。
+- 說出每一種方式放寬了哪些隔離，並用 tag 讓只有建置映像檔的 job 使用這種 runner。
 
 ## 先決條件
 
-- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/)。
-
+- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/) 的步驟，沒有執行它的清理。這個練習使用同一台 VM，`gitlab-runner` 容器，`lab-docker` runner，練習專案與 `~/runner-lab`。
+- 練習專案能使用 container registry。GitLab.com 提供它。自己架設的 GitLab 要由管理員 [啟用](https://docs.gitlab.com/administration/packages/container_registry/#enable-the-container-registry)。registry 的憑證由私有 CA 簽發時，BuildKit 需要另外設定 CA，見 [Add custom certificates](https://docs.gitlab.com/ci/docker/using_buildkit/#add-custom-certificates)。
 - 讀過 [撰寫 Containerfile](/handbook/zh-tw/containers/engines/guides/write-a-containerfile/)。
 
-- 練習專案中有一個 `Dockerfile`:
-
-  ```dockerfile title="Dockerfile"
-  FROM alpine:3.25
-  RUN echo "built in CI" >/built.txt
-  CMD ["cat", "/built.txt"]
-  ```
-
-- 練習專案啟用了 Container Registry。
-
-:::danger
-步驟 1 會建立一個 privileged runner。只在可以拋棄的 VM 上做這個練習，完成後立即移除。
+:::danger[不要使用想保留的主機]
+這個練習註冊的三個 runner 都放寬了 job 容器的隔離。其中掛載 Docker socket 與 privileged 的兩個，能讓 job 取得主機的 root 權限。只在可以拋棄的 VM 上執行，完成後立刻清理。
 :::
 
 ## 步驟
 
 <Steps>
-  1. 建立一個 project runner，tags 為 `lab,dind`，並註冊為 privileged Docker executor，掛載 TLS 憑證目錄:
+  1. 設定 GitLab 的網址，並在同一個 shell 中執行之後的指令。使用 GitLab.com 時填入 `https://gitlab.com`:
+
+     {/* lab: id=variables replace="https://gitlab.example.com http://gitlab.example.com" */}
 
      ```sh
-     read -rs RUNNER_TOKEN
-     docker exec gitlab-runner gitlab-runner register \
-       --non-interactive \
-       --url "https://gitlab.com/" \
-       --token "$RUNNER_TOKEN" \
-       --executor "docker" \
-       --docker-image "docker:28-cli" \
-       --docker-privileged \
-       --docker-volumes "/certs/client" \
-       --description "lab-dind"
-     unset RUNNER_TOKEN
+     GITLAB_URL="https://gitlab.example.com"
+     cd ~/runner-lab
      ```
 
-  2. 用 Docker-in-Docker 建置並推送映像檔。`DOCKER_TLS_CERTDIR` 讓 dind service 產生 TLS 憑證，build 容器透過共用的 `/certs/client` 連線:
+     之後的預期輸出中，`…` 代表省略的文字。
+
+  2. 建立 `Dockerfile`。`BUILDER` 把建置方式寫進映像檔，最後用它分辨兩個映像檔:
+
+     {/* lab: file=/home/lab/runner-lab/Dockerfile */}
+
+     ```dockerfile title="Dockerfile"
+     FROM alpine:3.22
+     ARG BUILDER=unknown
+     RUN echo "built in CI by $BUILDER" >/built.txt
+     CMD ["cat", "/built.txt"]
+     ```
+
+  3. 把 `.gitlab-ci.yml` 換成下列內容。這個 job 還是使用 `lab-docker`:
+
+     {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
 
      ```yaml title=".gitlab-ci.yml"
-     build-dind:
-       tags: [lab, dind]
-       image: docker:28-cli
-       services:
-         - docker:28-dind
+     build-buildkit:
+       tags: [lab, docker]
+       image:
+         name: moby/buildkit:v0.35.2-rootless
+         entrypoint: [""]
+       timeout: 10 minutes
        variables:
-         DOCKER_TLS_CERTDIR: "/certs"
+         BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
        before_script:
-         - docker info
-         - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+         - mkdir -p ~/.docker
+         - echo "{\"auths\":{\"$CI_REGISTRY\":{\"username\":\"$CI_REGISTRY_USER\",\"password\":\"$CI_REGISTRY_PASSWORD\"}}}" >~/.docker/config.json
        script:
-         - docker build -t "$CI_REGISTRY_IMAGE:dind-$CI_COMMIT_SHORT_SHA" .
-         - docker push "$CI_REGISTRY_IMAGE:dind-$CI_COMMIT_SHORT_SHA"
+         - |
+           buildctl-daemonless.sh build \
+             --frontend dockerfile.v0 \
+             --local context=. \
+             --local dockerfile=. \
+             --opt build-arg:BUILDER=buildkit \
+             --output "type=image,name=$CI_REGISTRY_IMAGE:buildkit-$CI_COMMIT_SHORT_SHA,push=true"
      ```
 
-  3. 觀察 socket 綁定的風險。在 `lab-docker` runner 上暫時把 `"/var/run/docker.sock:/var/run/docker.sock"` 加入 `volumes`，然後執行下列 job。它從 job 中讀取主機的 `/etc/hostname`:
+     `buildctl-daemonless.sh` 在 job 容器中啟動 `buildkitd`，建置並推送之後停止它，所以不需要 Docker daemon。映像檔預設的 entrypoint 會啟動一直執行的 daemon，因此要以 `entrypoint: [""]` 取代。`CI_REGISTRY` 開頭的變數由 GitLab 提供 ([BuildKit rootless](https://docs.gitlab.com/ci/docker/using_buildkit/#buildkit-rootless))。
 
-     ```yaml title=".gitlab-ci.yml"
-     socket-escape:
-       tags: [lab, docker]
-       image: docker:28-cli
-       script:
-         - docker run --rm -v /:/host alpine:latest cat /host/etc/hostname
+  4. commit `Dockerfile` 與 `.gitlab-ci.yml` 到 `main` 並推送。job 失敗。
+
+     {/* lab: hook=lab-registry id=registry */}
+
+     {/* lab: hook=pipeline id=blocked ci=/home/lab/runner-lab/.gitlab-ci.yml files="Dockerfile=/home/lab/runner-lab/Dockerfile" status=failed jobs="build-buildkit:failed" trace="could not connect to unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials|[rootlesskit:parent] error: failed to start the child: fork/exec /proc/self/exe: operation not permitted" */}
+
+     job log 的最後有下列訊息:
+
+     ```text
+     could not connect to unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials
+     ========== log ==========
+     [rootlesskit:parent] error: failed to start the child: fork/exec /proc/self/exe: operation not permitted
      ```
 
-  4. 移除步驟 3 加入的 socket 掛載。改用 Buildah 在一般的非 privileged runner 上建置:
+     rootless BuildKit 以一般使用者執行，要靠 user namespace 取得建置時需要的權限。Docker 預設的 seccomp profile 擋下建立 namespace 與掛載的系統呼叫，預設的 AppArmor profile 擋下掛載 ([Rootless mode](https://github.com/moby/buildkit/blob/44bd8481ac316b532d5514834d7796cfcd1f4ec6/docs/rootless.md#docker))。所以 `buildkitd` 沒有啟動，建置也沒有開始。
 
-     ```yaml title=".gitlab-ci.yml"
-     build-buildah:
-       tags: [lab, docker]
-       image: quay.io/buildah/stable
-       variables:
-         STORAGE_DRIVER: vfs
-         BUILDAH_FORMAT: docker
-       script:
-         - buildah login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
-         - buildah build --isolation chroot -t "$CI_REGISTRY_IMAGE:buildah-$CI_COMMIT_SHORT_SHA" .
-         - buildah push "$CI_REGISTRY_IMAGE:buildah-$CI_COMMIT_SHORT_SHA"
+  5. 在練習專案建立另一個 project runner，方式與練習 1 相同。在 **Tags** 只輸入 `buildkit`，不要選擇 **Run untagged**，在 **Runner description** 輸入 `lab-buildkit`，再複製 token。
+
+     {/* lab: hook=create-runner name=lab-buildkit tags=buildkit secret=lab-buildkit */}
+
+     不要加上 `lab`。job 列出的每個 tag 都在 runner 上時，runner 就能執行它 ([How the runner uses tags](https://docs.gitlab.com/ci/runners/configure_runners/#how-the-runner-uses-tags))。runner 有 `lab` 時，只寫 `tags: [lab]` 的一般 job 也可能在這個放寬隔離的 runner 上執行。
+
+     單獨執行下列指令，貼上 token 再按 Enter:
+
+     {/* lab: id=buildkit-token stdin=@secret:lab-buildkit */}
+
+     ```sh
+     read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
      ```
+
+  6. 註冊 runner，對它的 job 容器關閉兩個 profile:
+
+     {/* lab: id=buildkit-register */}
+
+     ```sh
+     docker exec -e CI_SERVER_TOKEN gitlab-runner gitlab-runner register \
+       --non-interactive \
+       --url "$GITLAB_URL" \
+       --executor docker \
+       --docker-image alpine:3.22 \
+       --docker-security-opt seccomp=unconfined \
+       --docker-security-opt apparmor=unconfined \
+       --description lab-buildkit
+     unset CI_SERVER_TOKEN
+     ```
+
+     ```text
+     Verifying runner... is valid …
+     Runner registered successfully. …
+     Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+     ```
+
+     比較兩個 runner 的設定。兩者的 `privileged` 都是 `false`，只有 `lab-buildkit` 有 `security_opt`:
+
+     {/* lab: id=buildkit-config */}
+
+     ```sh
+     sudo grep -E '^  name|privileged|security_opt' /srv/gitlab-runner/config/config.toml
+     ```
+
+     ```text
+       name = "lab-docker"
+         privileged = false
+       name = "lab-buildkit"
+         privileged = false
+         security_opt = ["seccomp=unconfined", "apparmor=unconfined"]
+     ```
+
+     :::caution[關閉 profile 的代價]
+     GitLab 的文件不建議使用 `seccomp=unconfined`，而是以自訂的 seccomp profile 只允許 BuildKit 需要的系統呼叫 ([BuildKit 的疑難排解](https://docs.gitlab.com/ci/docker/using_buildkit/#error-forkexec-procselfexe-operation-not-permitted))。關閉之後，這個 runner 的每個 job 都能使用預設 profile 擋下的系統呼叫。這個練習為了只比較 runner 的設定而直接關閉，所以只在可以拋棄的 VM 上這樣做。
+
+     長期使用的 runner 改為 `seccomp=` 加上自訂 profile 的路徑。runner manager 讀取這個檔案 ([docker.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/executors/docker/docker.go#L612-645))，所以 manager 在容器中執行時，路徑是容器內的路徑，例如 `/etc/gitlab-runner` 下的檔案。與 privileged 的比較見 [安全性](/handbook/zh-tw/ci/gitlab-runner/guides/security/#不使用-privileged-建置映像檔)。
+     :::
+
+  7. 把 job 改為使用新的 runner:
+
+     {/* lab: id=use-buildkit-runner */}
+
+     ```sh
+     sed -i 's/tags: \[lab, docker\]/tags: [buildkit]/' .gitlab-ci.yml
+     grep tags .gitlab-ci.yml
+     ```
+
+     ```text
+       tags: [buildkit]
+     ```
+
+  8. commit 並推送。同一個 job 這次成功，並把映像檔推送到 registry。
+
+     {/* lab: hook=lab-registry id=registry-buildkit */}
+
+     {/* lab: hook=pipeline id=buildkit ci=/home/lab/runner-lab/.gitlab-ci.yml jobs="build-buildkit:success" */}
+
+     `--oci-worker-no-process-sandbox` 讓 BuildKit 不必為每個 `RUN` 掛載新的 `/proc`。代價是 `RUN` 的指令能結束同一個 job 容器中的其他行程。關閉 seccomp profile 之後，還可能以 `ptrace` 讀取它們，而這個容器中有 registry 的登入資訊。所以只用它建置可信任的 `Dockerfile` ([Rootless mode](https://github.com/moby/buildkit/blob/44bd8481ac316b532d5514834d7796cfcd1f4ec6/docs/rootless.md#docker))。
+
+     Buildah 是另一個不需要 daemon 的工具，但 1.46.1 在 Docker Engine 26.1.5 上同樣要關閉兩個 profile，還需要 `/dev/fuse` 裝置。
+
+  9. 接著看 socket 綁定。在主機上建立一個只有 root 能讀的檔案:
+
+     {/* lab: id=proof */}
+
+     ```sh
+     echo "only root on the host can read this" | sudo tee /root/lab-socket-proof >/dev/null
+     sudo chmod 600 /root/lab-socket-proof
+     ```
+
+  10. 建立第三個 project runner，在 **Tags** 只輸入 `socket`，在 **Runner description** 輸入 `lab-socket`，再複製 token。
+
+      {/* lab: hook=create-runner name=lab-socket tags=socket secret=lab-socket */}
+
+      單獨執行下列指令，貼上 token 再按 Enter:
+
+      {/* lab: id=socket-token stdin=@secret:lab-socket */}
+
+      ```sh
+      read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+      ```
+
+      註冊 runner，把主機的 Docker socket 掛載到它的 job 容器:
+
+      {/* lab: id=socket-register */}
+
+      ```sh
+      docker exec -e CI_SERVER_TOKEN gitlab-runner gitlab-runner register \
+        --non-interactive \
+        --url "$GITLAB_URL" \
+        --executor docker \
+        --docker-image docker:28-cli \
+        --docker-volumes /var/run/docker.sock:/var/run/docker.sock \
+        --description lab-socket
+      unset CI_SERVER_TOKEN
+      ```
+
+      ```text
+      Verifying runner... is valid …
+      Runner registered successfully. …
+      Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+      ```
+
+  11. 把 `.gitlab-ci.yml` 換成下列內容。job 請主機的 Docker 建立另一個容器，並把主機的 `/` 掛載進去:
+
+      {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
+
+      ```yaml title=".gitlab-ci.yml"
+      socket-escape:
+        tags: [socket]
+        image: docker:28-cli
+        timeout: 5 minutes
+        script:
+          - docker run --rm -v /:/host:ro alpine:3.22 cat /host/root/lab-socket-proof
+      ```
+
+  12. commit 並推送。
+
+      {/* lab: hook=pipeline id=socket ci=/home/lab/runner-lab/.gitlab-ci.yml jobs="socket-escape:success" trace="only root on the host can read this" */}
+
+      job log 印出了主機上的檔案:
+
+      ```text
+      only root on the host can read this
+      ```
+
+      這個 runner 也不是 privileged。能使用 socket 的 job 可以要求 root 擁有的 daemon 掛載任何主機目錄，去掉 `:ro` 就能寫入 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))。
+
+  13. 立刻移除這個 runner 與檔案，再到 GitLab 的 **Settings** > **CI/CD** > **Runners** 刪除 `lab-socket`:
+
+      {/* lab: id=socket-remove */}
+
+      ```sh
+      docker exec gitlab-runner gitlab-runner unregister --name lab-socket
+      sudo rm /root/lab-socket-proof
+      ```
+
+      ```text
+      …
+      Unregistering runner manager from GitLab succeeded … runner_name=lab-socket
+      …
+      ```
+
+      {/* lab: hook=delete-runner name=lab-socket */}
+
+  14. 最後是 Docker-in-Docker。這個練習保留 `concurrent = 1`，所以 job 依序執行。建立第四個 project runner，在 **Tags** 只輸入 `dind`，在 **Runner description** 輸入 `lab-dind`，再複製 token。
+
+      {/* lab: hook=create-runner name=lab-dind tags=dind secret=lab-dind */}
+
+      單獨執行下列指令，貼上 token 再按 Enter:
+
+      {/* lab: id=dind-token stdin=@secret:lab-dind */}
+
+      ```sh
+      read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+      ```
+
+      註冊 runner。`--docker-privileged` 讓 `docker:28-dind` service 能在容器中執行自己的 Docker daemon，也讓 job 容器成為 privileged。`/certs/client` 讓 job 容器取得 service 產生的 TLS 用戶端憑證 ([Docker-in-Docker with TLS](https://docs.gitlab.com/ci/docker/docker_in_docker/#docker-in-docker-with-tls-enabled-in-the-docker-executor-recommended)):
+
+      {/* lab: id=dind-register */}
+
+      ```sh
+      docker exec -e CI_SERVER_TOKEN gitlab-runner gitlab-runner register \
+        --non-interactive \
+        --url "$GITLAB_URL" \
+        --executor docker \
+        --docker-image docker:28-cli \
+        --docker-privileged \
+        --docker-volumes /certs/client \
+        --description lab-dind
+      unset CI_SERVER_TOKEN
+      ```
+
+      ```text
+      Verifying runner... is valid …
+      Runner registered successfully. …
+      Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+      ```
+
+      privileged 容器擁有全部的 capability，也能存取主機的所有裝置 ([Runtime privilege](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities))，例如主機的磁碟。
+
+  15. 把 `.gitlab-ci.yml` 換成下列內容。兩個 job 以不同的方式建置同一個 `Dockerfile`，`run-images` 再執行兩個映像檔:
+
+      {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
+
+      ```yaml title=".gitlab-ci.yml"
+      stages:
+        - build
+        - run
+
+      .dind:
+        tags: [dind]
+        image: docker:28-cli
+        services:
+          - docker:28-dind
+        timeout: 10 minutes
+        variables:
+          DOCKER_TLS_CERTDIR: "/certs"
+        before_script:
+          - until docker info >/dev/null 2>&1; do sleep 1; done
+          - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+
+      build-buildkit:
+        stage: build
+        tags: [buildkit]
+        image:
+          name: moby/buildkit:v0.35.2-rootless
+          entrypoint: [""]
+        timeout: 10 minutes
+        variables:
+          BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+        before_script:
+          - mkdir -p ~/.docker
+          - echo "{\"auths\":{\"$CI_REGISTRY\":{\"username\":\"$CI_REGISTRY_USER\",\"password\":\"$CI_REGISTRY_PASSWORD\"}}}" >~/.docker/config.json
+        script:
+          - |
+            buildctl-daemonless.sh build \
+              --frontend dockerfile.v0 \
+              --local context=. \
+              --local dockerfile=. \
+              --opt build-arg:BUILDER=buildkit \
+              --output "type=image,name=$CI_REGISTRY_IMAGE:buildkit-$CI_COMMIT_SHORT_SHA,push=true"
+
+      build-dind:
+        extends: .dind
+        stage: build
+        script:
+          - docker build --build-arg BUILDER=dind -t "$CI_REGISTRY_IMAGE:dind-$CI_COMMIT_SHORT_SHA" .
+          - docker push "$CI_REGISTRY_IMAGE:dind-$CI_COMMIT_SHORT_SHA"
+
+      run-images:
+        extends: .dind
+        stage: run
+        script:
+          - docker run --rm "$CI_REGISTRY_IMAGE:buildkit-$CI_COMMIT_SHORT_SHA"
+          - docker run --rm "$CI_REGISTRY_IMAGE:dind-$CI_COMMIT_SHORT_SHA"
+      ```
+
+      `until docker info` 等待 service 中的 daemon 可以連線。daemon 一直沒有啟動時，`timeout` 結束這個 job。
+
+  16. commit 並推送，等待三個 job 都成功。
+
+      {/* lab: hook=lab-registry id=registry-dind */}
+
+      {/* lab: hook=pipeline id=both ci=/home/lab/runner-lab/.gitlab-ci.yml jobs="build-buildkit:success|build-dind:success|run-images:success" */}
 </Steps>
 
 ## 確認結果
 
-- 專案的 **Deploy** > **Container registry** 中有 `dind-` 與 `buildah-` 開頭的兩個 tag。
-- 練習專案預設為私有，先用具有 `read_registry` scope 的 personal access token 執行 `docker login registry.gitlab.com`，再執行 `docker run --rm <registry>/<project>:buildah-<sha>`，輸出 `built in CI`。
-- `socket-escape` 的輸出是 runner 主機的主機名稱，不是容器的主機名稱。這證明掛載 socket 的 job 可以讀取主機的任何檔案。
+`run-images` 使用新的 Docker daemon，本機沒有這兩個映像檔，所以它們都從 registry 拉取。log 中有:
+
+{/* lab: hook=pipeline id=run-log last=yes job=run-images trace="built in CI by buildkit|built in CI by dind" */}
+
+```text
+built in CI by buildkit
+built in CI by dind
+```
+
+在專案的 **Deploy** > **Container registry**，映像檔有 `buildkit-` 與 `dind-` 開頭的 tag，後面是 commit 的短 SHA。
+
+{/* lab: hook=project-action id=registry-tags do=registry-tags */}
+
+### 三種方式的比較
+
+| 方式 | runner 的設定 | job 因此能做什麼 | 建置快取 |
+| --- | --- | --- | --- |
+| rootless BuildKit | 關閉 seccomp 與 AppArmor profile | 使用預設 profile 擋下的系統呼叫。沒有多出的 capability，裝置或主機目錄 | 隨 job 容器消失，要保留時放在 registry |
+| socket 綁定 | 掛載 `/var/run/docker.sock` | 控制主機的 Docker，等同主機的 root | 與主機共用 |
+| Docker-in-Docker | `privileged = true` | 取得全部的 capability 與主機的所有裝置 | 隨 service 容器消失，要保留時放在 registry |
+
+共用的 runner 選擇 rootless BuildKit，並改用自訂的 seccomp profile。job 需要完整的 Docker CLI，例如執行剛建置的映像檔時，才在每次重建的 VM 上使用 Docker-in-Docker。socket 綁定只在所有能推送程式碼的人本來就可以擁有主機的 root 權限時使用，完整的條件見 [Docker socket 綁定](/handbook/zh-tw/ci/gitlab-runner/guides/security/#docker-socket-綁定)。GitLab.com 的 hosted runner 本身以 privileged 執行，所以 BuildKit 與 Docker-in-Docker 的 job 在那裡都不需要這些 runner 設定 ([BuildKit rootless](https://docs.gitlab.com/ci/docker/using_buildkit/#buildkit-rootless))。
 
 ## 清理
 
+移除兩個 runner。`lab-docker` 保持註冊，其他練習還會使用它:
+
+{/* lab: id=cleanup-runners */}
+
 ```sh
-docker exec gitlab-runner gitlab-runner unregister --name "lab-dind"
+docker exec gitlab-runner gitlab-runner unregister --name lab-buildkit
+docker exec gitlab-runner gitlab-runner unregister --name lab-dind
+docker exec gitlab-runner gitlab-runner verify
+sudo grep -E '^  name|privileged|security_opt' /srv/gitlab-runner/config/config.toml
 ```
 
-- 在 GitLab 中刪除 `lab-dind` runner，確認 `lab-docker` 的 `volumes` 已經沒有 `/var/run/docker.sock`。
-- 在 Container Registry 中刪除練習建立的 tag。
+```text
+…
+Unregistering runner manager from GitLab succeeded … runner_name=lab-buildkit
+…
+Unregistering runner manager from GitLab succeeded … runner_name=lab-dind
+…
+Verifying runner... is valid …
+  name = "lab-docker"
+    privileged = false
+```
 
-## 三種方式的比較
+設定中只剩下 `lab-docker`，而且沒有 `security_opt`。`unregister` 不刪除 GitLab 中的 runner ([gitlab-runner unregister](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister))，所以在 **Settings** > **CI/CD** > **Runners** 刪除 `lab-buildkit` 與 `lab-dind`，讓 token 失效。
 
-| 方式 | 需要 privileged | 主機風險 | 層快取 | 適用情境 |
-| --- | --- | --- | --- | --- |
-| Docker-in-Docker | 是 | 高 | 每個 job 獨立，需要 registry 快取 | 隔離的 VM，需要完整 Docker CLI |
-| socket 綁定 | 否 | 等同主機 root | 共用主機快取 | 單一可信任專案的專用主機 |
-| Buildah 或 BuildKit rootless | 否 | 低 | 需要 registry 快取 | 共用 runner 與 Kubernetes |
+{/* lab: hook=delete-runner name=lab-buildkit */}
 
-官方說明請參考 [Use Docker to build Docker images](https://docs.gitlab.com/ci/docker/using_docker_build/) 與 [Docker-in-Docker](https://docs.gitlab.com/ci/docker/docker_in_docker/)。
+{/* lab: hook=delete-runner name=lab-dind */}
+
+刪除 runner 建立的 volume，這個練習拉取的映像檔與 `Dockerfile`。label 會選到這台 VM 上所有 runner 的 volume，包含 `lab-docker` 的 cache，下一個 job 會重新建立它:
+
+{/* lab: id=cleanup-docker */}
+
+```sh
+docker volume ls --quiet --filter label=com.gitlab.gitlab-runner.managed=true | xargs -r docker volume rm
+docker image rm moby/buildkit:v0.35.2-rootless docker:28-cli docker:28-dind
+rm ~/runner-lab/Dockerfile
+```
+
+在 **Deploy** > **Container registry** 刪除這個專案的 image repository，連同其中的 tag。
+
+{/* lab: hook=project-action id=delete-registry do=delete-registry */}
 
 ## 延伸挑戰
 
-- 為 Docker-in-Docker 加入 `--cache-from` 使用 registry 中的映像檔作為層快取，量測第二次建置的時間。
-- 用 BuildKit rootless 模式改寫 `build-buildah`，參考 [Build Docker images with BuildKit](https://docs.gitlab.com/ci/docker/using_buildkit/)。
+- 為 BuildKit 加上 `--export-cache` 與 `--import-cache`，把建置快取放在 registry，比較第一次與第二次建置的時間。參考 [Use caching in rootless mode](https://docs.gitlab.com/ci/docker/using_buildkit/#use-caching-in-rootless-mode)。
+- 以 Docker 的 [預設 seccomp profile](https://docs.docker.com/engine/security/seccomp/) 為基礎，寫一個只多允許 BuildKit 需要的系統呼叫的 profile，取代 `seccomp=unconfined`。

@@ -1,106 +1,574 @@
 ---
 title: 監控與疑難排解
-description: 啟用 Prometheus 指標，讀取 runner 記錄，以及 job pending，權限錯誤與憑證錯誤等常見問題的排查步驟。
+description: 啟用 Prometheus 指標，讀取 runner 記錄與 debug 記錄，並重現和修正 job pending，設定檔錯誤與權限錯誤等常見問題。
 sidebar:
   label: 監控與疑難排解
   order: 5
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
+  requires:
+    - ci/gitlab-runner/labs/02-shell-executor
 ---
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
 :::
+
+job 失敗時，原因可能在 job 的腳本，也可能在 runner。腳本的錯誤在 GitLab 的 job log，runner 取得 job，讀取設定與連線到 GitLab 的錯誤在 runner 主機的記錄。本指南開啟這台主機上的指標與記錄，再逐一重現常見的錯誤並修正它們。
+
+代價有兩個。指標端點沒有身分驗證，能連到它的人都能讀取 runner 的內部狀態 ([Configuration of the metrics HTTP server](https://docs.gitlab.com/runner/monitoring/#configuration-of-the-metrics-http-server))。debug 記錄包含 job 的所有變數與 secret ([Enable debug logging mode](https://docs.gitlab.com/runner/faq/#enable-debug-logging-mode))，所以只在排查時短暫開啟。沒有 Prometheus 或其他工具定期讀取指標時，不要開啟端點，記錄已經足夠排查單一主機的問題。
+
+GitLab.com 的 hosted runner 由 GitLab 管理，你看不到它的主機，所以本指南只適用於自己管理的 runner。
+
+## 先決條件
+
+- 一台可以拋棄的 Linux 主機，以套件安裝 GitLab Runner，並以 systemd 服務執行。安裝方式見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- 這台主機已經註冊一個 runner。之後預期輸出中的 runner 數量包括它。
+- 主機裝有 Docker Engine，`curl` 與 `git`。你有 `sudo` 權限，而且帳號能直接執行 `docker`。
+- 一個 GitLab 專案，你在其中有 Maintainer 角色，預設分支是 `main`。
+
+下列步驟會故意弄壞 runner 的設定，並重新啟動服務。重新啟動會中止執行中的 job，因為 runner 收到 `SIGTERM` 時中止它們 ([Signals](https://docs.gitlab.com/runner/commands/#signals))。不要在執行正式 job 的主機上重現錯誤。
+
+## 準備
+
+在同一個 shell 中執行本指南的所有指令。預期輸出中的 `…` 代表省略的文字。`GITLAB_URL` 填入你的 GitLab 網址，使用 GitLab.com 時是 `https://gitlab.com`。備份設定檔，清理時用它還原:
+
+{/* lab: id=variables replace="https://gitlab.example.com http://gitlab.example.com" */}
+
+```sh
+GITLAB_URL="https://gitlab.example.com"
+sudo cp -p /etc/gitlab-runner/config.toml /etc/gitlab-runner/config.toml.before
+```
+
+以 `git clone <專案的網址> ~/runner-debug` 取得專案。`mkdir -p` 對已經存在的目錄沒有作用:
+
+```sh
+mkdir -p ~/runner-debug && cd ~/runner-debug
+```
+
+在專案的 **Settings** > **CI/CD** > **Runners** 建立兩個 project runner，都不要選擇 **Run untagged**。第一個的 tag 與說明是 `debug-shell`，第二個是 `debug-docker`。
+
+{/* lab: hook=create-runner name=debug-shell tags=debug-shell secret=debug-shell */}
+
+{/* lab: hook=create-runner name=debug-docker tags=debug-docker secret=debug-docker */}
+
+單獨執行下列指令，貼上 `debug-shell` 的 token 再按 Enter:
+
+{/* lab: id=shell-token stdin=@secret:debug-shell */}
+
+```sh
+read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+```
+
+以 shell executor 註冊它。這種 job 直接在主機上執行，所有 job 共用 `gitlab-runner` 帳號:
+
+{/* lab: id=shell-register */}
+
+```sh
+sudo --preserve-env=CI_SERVER_TOKEN gitlab-runner register \
+  --non-interactive \
+  --url "$GITLAB_URL" \
+  --executor shell \
+  --description debug-shell
+unset CI_SERVER_TOKEN
+```
+
+```text
+Verifying runner... is valid …
+Runner registered successfully. …
+Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+```
+
+再單獨執行一次，貼上 `debug-docker` 的 token:
+
+{/* lab: id=docker-token stdin=@secret:debug-docker */}
+
+```sh
+read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+```
+
+{/* lab: id=docker-register */}
+
+```sh
+sudo --preserve-env=CI_SERVER_TOKEN gitlab-runner register \
+  --non-interactive \
+  --url "$GITLAB_URL" \
+  --executor docker \
+  --docker-image alpine:3.22 \
+  --description debug-docker
+unset CI_SERVER_TOKEN
+```
+
+```text
+Verifying runner... is valid …
+Runner registered successfully. …
+Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+```
 
 ## 啟用指標
 
-runner 內建 Prometheus 指標端點。在 `config.toml` 的全域區段設定 `listen_address`，未指定連接埠時預設為 `9252`:
+在 `config.toml` 的最上方加入 `listen_address`。它是全域設定，寫在 `[[runners]]` 之後會變成那個區段的鍵。修改其他大部分的設定不需要重新啟動，`listen_address` 需要 ([Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/)):
 
-```toml title="config.toml"
-concurrent = 4
-listen_address = "127.0.0.1:9252"
-```
-
-修改 `listen_address` 後需要重新啟動 runner。指標位於 `/metrics` 路徑:
+{/* lab: id=enable-metrics */}
 
 ```sh
-curl -s http://127.0.0.1:9252/metrics | grep '^gitlab_runner_'
+sudo sed -i '1i listen_address = "127.0.0.1:9252"' /etc/gitlab-runner/config.toml
+sudo systemctl restart gitlab-runner
+curl --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:9252/metrics | grep -E '^gitlab_runner_(concurrent|limit|version_info)'
 ```
 
-:::danger[不要公開指標端點]
-指標端點沒有身分驗證。綁定在內部位址，或只允許 Prometheus 所在的主機連線。
-:::
+```text
+gitlab_runner_concurrent 1
+…
+gitlab_runner_version_info{…version="19.5.3"} 1
+```
 
-常用指標:
+`127.0.0.1` 只接受本機的連線。Prometheus 在另一台主機時，改成內部網路的位址，並以防火牆只允許 Prometheus 連線。runner 在容器中執行時，`127.0.0.1` 是容器自己的位址，主機連不到。這時設為 `:9252`，並在 `docker run` 加上 `-p 127.0.0.1:9252:9252`，只發布到主機的 loopback，原理見 [容器網路](/handbook/zh-tw/containers/engines/concepts/networking/)。
+
+執行一個 job，看指標如何變化。建立 `.gitlab-ci.yml`，commit 到 `main` 並推送:
+
+{/* lab: file=/home/lab/runner-debug/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+sleeper:
+  tags: [debug-shell]
+  timeout: 5 minutes
+  script:
+    - sleep 45
+```
+
+{/* lab: hook=pipeline id=sleeper-running ci=/home/lab/runner-debug/.gitlab-ci.yml until=running job=sleeper */}
+
+在 job 執行時讀取 `gitlab_runner_jobs`:
+
+{/* lab: id=metrics-running */}
+
+```sh
+sleep 5
+curl -s http://127.0.0.1:9252/metrics | grep '^gitlab_runner_jobs{'
+```
+
+```text
+…
+gitlab_runner_jobs{…runner_name="debug-shell",…state="running",…} 1
+```
+
+執行中的 job 是值為 `1` 的那一行，`state`，`stage` 與 `executor_stage` 說明它進行到哪裡。沒有 job 時，runner 仍然輸出 `state="idle"`，值為 `0`。
+
+{/* lab: hook=pipeline id=sleeper-done last=yes jobs="sleeper:success" */}
 
 | 指標 | 用途 |
 | --- | --- |
-| `gitlab_runner_concurrent` | 目前的 `concurrent` 設定值 |
-| `gitlab_runner_limit` | 各 runner 設定的 `limit` 值 |
-| `gitlab_runner_jobs_running_total` | 目前正在執行的 job 數，依 runner 分組 |
-| `gitlab_runner_request_concurrency_exceeded_total` | 取 job 請求超過 `request_concurrency` 的次數 |
-| `gitlab_runner_errors_total` | runner 記錄中的錯誤數 |
-| `gitlab_runner_version_info` | runner 版本，可用來追蹤升級進度 |
+| `gitlab_runner_jobs` | 目前執行中的 job 數，依 runner，狀態與階段分開 |
+| `gitlab_runner_concurrent` | `concurrent` 的設定值 |
+| `gitlab_runner_limit` | 每個 runner 的 `limit` 設定值，`0` 代表沒有限制 |
+| `gitlab_runner_jobs_total` | 啟動之後處理過的 job 總數 |
+| `gitlab_runner_failed_jobs_total` | 失敗的 job 數，依 `failure_reason` 分開 |
+| `gitlab_runner_job_queue_duration_seconds` | job 等待 runner 的時間分布 |
+| `gitlab_runner_errors_total` | 警告以上的記錄行數，依 `level` 分開 |
 
-正在執行的 job 數接近 `concurrent` 而且 GitLab 中有大量 pending job 時，代表需要擴展。指標的完整列表請參考 [Monitoring GitLab Runner](https://docs.gitlab.com/runner/monitoring/)。
+`gitlab_runner_jobs` 的總和長時間等於 `gitlab_runner_concurrent`，而且等待時間變長時，這台主機的容量不夠，處理方式見 [併發與擴展](/handbook/zh-tw/ci/gitlab-runner/guides/scaling/)。所有指標的說明以 `curl -s http://127.0.0.1:9252/metrics | grep '^# HELP'` 列出。Prometheus 的抓取設定見 [Monitor GitLab Runner usage](https://docs.gitlab.com/runner/monitoring/)。
 
 ## 讀取記錄
 
+安裝方式決定記錄在哪裡 ([View the logs](https://docs.gitlab.com/runner/faq/#view-the-logs)):
+
 | 安裝方式 | 指令 |
 | --- | --- |
-| Linux 套件 (systemd) | `journalctl --unit=gitlab-runner.service -n 100 --no-pager` |
-| 容器 | `docker logs gitlab-runner` |
-| Kubernetes (Helm) | `kubectl logs deployment/gitlab-runner -n gitlab-runner` |
+| Linux 套件 | `sudo journalctl --unit=gitlab-runner.service -n 100 --no-pager` |
+| 容器 | `docker logs --tail 100 gitlab-runner` |
+| Kubernetes | `kubectl logs <runner 的 Pod>` |
 
-需要更多細節時，把全域的 `log_level` 設為 `debug`。也可以暫時停止服務，在前景以除錯模式執行:
+不屬於 `systemd-journal`，`adm` 或 `wheel` 群組的帳號讀不到系統 journal ([journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html))，所以第一個指令使用 `sudo`。列出與 job 有關的記錄。runner 預設在記錄中加上顏色控制碼 ([`log_format`](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-global-section))，`sed` 移除它們，`grep` 才找得到 `job=`:
+
+{/* lab: id=job-log-lines */}
 
 ```sh
-sudo gitlab-runner stop
-sudo gitlab-runner --debug run
+sudo journalctl --unit=gitlab-runner.service --since "15 minutes ago" --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g' | grep 'job=' | tail -n 5
 ```
 
-:::caution
-使用 shell executor 時，前景以 root 執行 `gitlab-runner run` 會讓 job 以 root 身分執行。除錯時改用 `log_level = "debug"`。
+```text
+…
+Submitting job to coordinator...ok … job=… job-status=success …
+…
+```
+
+`job=` 的數字是 job 的 ID，與 GitLab 中 job 頁面網址結尾的數字相同。以它搜尋，就能找到一個 job 在 runner 端的所有記錄。
+
+### 記錄中的警告: job 等很久才開始
+
+這台主機的 runner 數量多於 `concurrent`，runner 在載入設定時就記錄了警告:
+
+{/* lab: id=long-polling-warning */}
+
+```sh
+sudo journalctl --unit=gitlab-runner.service --since "15 minutes ago" --no-pager -o cat | grep 'Worker starvation bottleneck' | tail -n 1
+```
+
+```text
+  - Worker starvation bottleneck: 'concurrent' setting (1) is less than number of runners (3)
+```
+
+runner 依自己的設定記錄這個警告，不論 GitLab 有沒有開啟 long polling。GitLab 預設關閉它 ([Slow job pickup](https://docs.gitlab.com/ci/runners/long_polling/#slow-job-pickup))，開啟時，沒有 job 的請求會停留一段時間。`concurrent` 小於 runner 的數量時，正在等待的請求會占住 worker，其他 runner 的 job 就算已經存在也沒有人取得 ([Long polling issues](https://docs.gitlab.com/runner/configuration/advanced-configuration/#long-polling-issues))。把 `concurrent` 設為 runner 的數量加 1。它也是這台主機同時執行的 job 上限，所以先確認 CPU 與記憶體足夠:
+
+{/* lab: id=raise-concurrent */}
+
+```sh
+RUNNERS=$(sudo grep -c '^\[\[runners\]\]' /etc/gitlab-runner/config.toml)
+sudo sed -i "s/^concurrent = .*/concurrent = $((RUNNERS + 1))/" /etc/gitlab-runner/config.toml
+sleep 10
+curl -s http://127.0.0.1:9252/metrics | grep '^gitlab_runner_concurrent'
+```
+
+```text
+gitlab_runner_concurrent 4
+```
+
+沒有重新啟動，指標已經是新的值。runner 每 3 秒檢查一次設定檔，改變時重新載入。
+
+## 開啟 debug 記錄
+
+一般記錄看不出原因時，再把 `log_level` 改為 `debug`。它也是全域設定，不需要重新啟動。
+
+:::danger[debug 記錄包含 secret]
+debug 記錄包含 job 可以使用的所有變數與 secret，GitLab 的遮罩只作用在 job log，不作用在 runner 的記錄 ([Enable debug logging mode](https://docs.gitlab.com/runner/faq/#enable-debug-logging-mode))。開啟之前，先停止把這台主機的記錄送到其他系統。
 :::
 
-## 排查流程
+{/* lab: id=debug-on */}
 
-遇到問題時依序檢查:
+```sh
+sudo sed -i '1i log_level = "debug"' /etc/gitlab-runner/config.toml
+sleep 10
+sudo journalctl --unit=gitlab-runner.service --since "1 minute ago" --no-pager -o cat | grep -o 'Feeding runners to channel' | sort -u
+```
 
-1. `gitlab-runner verify`: runner 能否用目前的 token 連到 GitLab。
-2. GitLab UI 中 runner 的狀態: `online`，`offline` 或 `stale`，是否被暫停。
-3. job 的 tags 與 runner 的 tags 是否相符，job 所在的分支是否符合 Protected 設定。
-4. runner 記錄中的錯誤訊息。
-5. job log 最上方的 runner 名稱，executor 與映像檔資訊。
+```text
+Feeding runners to channel
+```
 
-## 常見問題
+這一行只在 debug 等級出現，代表新的等級已經生效。重現問題之後立刻關閉:
 
-### job 一直 pending
+{/* lab: id=debug-off */}
 
-- 沒有符合 tags 的 runner: 比對 job 的 `tags` 與 runner 的 tags。job 沒有 tags 時，確認 runner 啟用了 **Run untagged jobs**。
-- runner 是 Protected，但 job 在未受保護的分支上執行。
-- runner 已經達到 `concurrent` 或 `limit` 上限。
-- runner 是 `offline`: 檢查服務是否在執行，以及主機能否連到 GitLab。
+```sh
+sudo sed -i '/^log_level = "debug"$/d' /etc/gitlab-runner/config.toml
+sudo grep '^log_level' /etc/gitlab-runner/config.toml || echo "log_level removed"
+```
 
-### Permission denied: `/var/run/docker.sock`
+```text
+log_level removed
+```
 
-- 確認 `gitlab-runner` 使用者在 `docker` 群組中，或改用 rootless Docker 或 Podman 的 socket。
-- 在啟用 SELinux 的系統上，檢查 audit 記錄中是否有拒絕紀錄，必要時在掛載參數加上 `:Z`。
+已經寫入 journal 的 debug 記錄還在，分享記錄之前先檢查內容。
 
-### x509: certificate signed by unknown authority
+不要以 `gitlab-runner --debug run` 在前景執行來代替。以 root 執行它時，shell executor 的 job 也以 root 執行，留下的檔案擁有者會改變，之後很難恢復 ([In the command line](https://docs.gitlab.com/runner/faq/#in-the-command-line))。
 
-自架 GitLab 使用私有 CA 時，runner 需要信任這個 CA。把 CA 憑證放在 `/etc/gitlab-runner/certs/` 下，以 GitLab 主機名稱命名，例如 `gitlab.example.com.crt`，或在 `[[runners]]` 中用 `tls-ca-file` 指定。詳細作法請參考 [Self-signed certificates](https://docs.gitlab.com/runner/configuration/tls-self-signed/)。
+job 腳本的問題使用另一個開關: 在 job 設定 `CI_DEBUG_TRACE: "true"`。它把每個指令與所有變數寫進 job log，看得到 log 的人就看得到 secret ([Enable debug logging](https://docs.gitlab.com/ci/variables/variables_troubleshooting/#enable-debug-logging))。
 
-### Job failed (system failure): preparing environment
+## 常見錯誤
 
-shell executor 最常見的原因是 `gitlab-runner` 使用者的 shell 設定檔，例如 `.bash_logout` 中的 `clear` 指令。移除或註解這些指令。啟用 SELinux 的系統也可能造成這個錯誤。
+先判斷錯誤屬於哪一邊。job 停在 `pending` 時，沒有 runner 取得它，看 tags 與 runner 的狀態。job 開始後失敗時，先看 job log 的最後幾行。job 沒有開始，而且 runner 不是 `online` 時，看 runner 的記錄。
 
-### pull access denied 或映像檔拉取失敗
+### job 一直停在 pending
 
-- 確認映像檔名稱與 tag 正確。
-- 私有 registry 需要在 CI/CD 變數 `DOCKER_AUTH_CONFIG` 中提供認證，或在 runner 主機上設定。
-- 檢查 `pull_policy` 與 `allowed_images` 是否阻擋了這個映像檔。
+把 `.gitlab-ci.yml` 換成下列內容，commit 並推送。沒有 runner 有 `debug-gpu` 這個 tag:
 
-### Docker Hub 的拉取次數限制
+{/* lab: file=/home/lab/runner-debug/.gitlab-ci.yml */}
 
-大量 job 從 Docker Hub 拉取映像檔時可能遇到 rate limit。使用 GitLab Dependency Proxy，自架 registry mirror，或把常用映像檔複製到自己的 registry。
+```yaml title=".gitlab-ci.yml"
+hello:
+  tags: [debug-shell, debug-gpu]
+  timeout: 5 minutes
+  script:
+    - echo "hello from $CI_RUNNER_DESCRIPTION"
+```
 
-更多問題請參考 [Troubleshooting GitLab Runner](https://docs.gitlab.com/runner/faq/)。
+{/* lab: hook=pipeline id=pending ci=/home/lab/runner-debug/.gitlab-ci.yml until=settled jobs="hello:pending" */}
+
+job 停在 `pending`。`debug-shell` 有其中一個 tag，但 runner 要有 job 列出的所有 tag 才能執行它 ([How the runner uses tags](https://docs.gitlab.com/ci/runners/configure_runners/#how-the-runner-uses-tags))。runner 的記錄中沒有這個 job，因為 GitLab 沒有把它交給 runner。沒有符合的 runner 時，GitLab 在 1 小時後讓 job 失敗 ([Job dropped after being stuck](https://docs.gitlab.com/ci/jobs/job_troubleshooting/#job-dropped-after-being-stuck-or-exceeding-its-timeout))。
+
+取消這個 pipeline，刪除多出的 tag:
+
+{/* lab: hook=project-action do=cancel-pipelines */}
+
+{/* lab: id=fix-tags */}
+
+```sh
+sed -i 's/, debug-gpu//' .gitlab-ci.yml
+```
+
+commit 並推送，`hello` 成功:
+
+{/* lab: hook=pipeline id=pending-fixed ci=/home/lab/runner-debug/.gitlab-ci.yml jobs="hello:success" trace="hello from debug-shell" */}
+
+```text
+hello from debug-shell
+```
+
+tags 相符而 job 仍然 `pending` 時，依序檢查下列原因:
+
+| 原因 | 檢查方式 |
+| --- | --- |
+| job 沒有 tags | runner 要啟用 **Run untagged jobs** |
+| runner 是 Protected | job 要在受保護的分支或 tag 上，見 [類型，tags 與存取控制](/handbook/zh-tw/ci/gitlab-runner/concepts/runner-scopes/) |
+| runner 被暫停 | 在 **Settings** > **CI/CD** > **Runners** 恢復它 |
+| 已經達到 `concurrent` 或 `limit` | 比較 `gitlab_runner_jobs` 與這兩個設定的指標 |
+| runner 停止執行 | 在主機執行 `sudo gitlab-runner status` |
+
+GitLab 顯示 `online` 不能排除最後一個原因。runner 在最近 2 小時內連線過就是 `online`，服務剛停止時也一樣 ([Runner statuses](https://docs.gitlab.com/ci/runners/runners_scope/#runner-statuses))。
+
+### 修改 config.toml 之後沒有生效
+
+TOML 的鍵屬於它上方最近的表格。下列指令把 `[runners.feature_flags]` 放在 `name` 之後，於是 `url` 與 `token` 等鍵都變成 feature flag，設定檔無法載入。先留一份正確的設定:
+
+{/* lab: id=break-config */}
+
+```sh
+sudo cp -p /etc/gitlab-runner/config.toml /etc/gitlab-runner/config.toml.good
+sudo sed -i '/name = "debug-docker"/a\  [runners.feature_flags]\n    FF_NETWORK_PER_BUILD = true' /etc/gitlab-runner/config.toml
+sleep 10
+systemctl is-active gitlab-runner
+```
+
+```text
+active
+```
+
+服務還在執行，並沿用舊的設定，所以從服務的狀態看不出問題。錯誤在記錄中:
+
+{/* lab: id=config-error-log */}
+
+```sh
+sudo journalctl --unit=gitlab-runner.service --since "1 minute ago" --no-pager -o cat | grep 'Failed to load config' | tail -n 1
+```
+
+```text
+ERROR: Failed to load config decoding configuration file: toml: line … (last key "runners.feature_flags.…"): incompatible types: …
+```
+
+如果這時重新啟動服務，runner 沒有舊的設定可用，會在載入設定時結束 ([multi.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/commands/multi.go#L247-250))。所以每次修改之後，重新啟動之前，先以 `lint` 檢查檔案 ([gitlab-runner lint](https://docs.gitlab.com/runner/commands/#gitlab-runner-lint)):
+
+{/* lab: id=lint-broken exit=nonzero */}
+
+```sh
+sudo gitlab-runner lint --config /etc/gitlab-runner/config.toml
+```
+
+```text
+…
+FATAL: decoding config: decoding configuration file: toml: line … (last key "runners.feature_flags.…"): incompatible types: …
+```
+
+還原設定，把表格放到 `debug-docker` 所有一般的鍵之後，也就是它的 `[runners.docker]` 之前:
+
+{/* lab: id=fix-config */}
+
+```sh
+sudo mv /etc/gitlab-runner/config.toml.good /etc/gitlab-runner/config.toml
+sudo sed -i '/name = "debug-docker"/,/\[runners.docker\]/ s/^  \[runners.docker\]/  [runners.feature_flags]\n    FF_NETWORK_PER_BUILD = true\n  [runners.docker]/' /etc/gitlab-runner/config.toml
+sudo gitlab-runner lint --config /etc/gitlab-runner/config.toml
+```
+
+```text
+…
+Configuration file is valid.
+```
+
+`lint` 只檢查檔案。`verify` 再以每個 runner 的 token 連線到 GitLab，每個 runner 都要有 `is valid`:
+
+{/* lab: id=verify-config */}
+
+```sh
+sudo gitlab-runner verify
+```
+
+```text
+…
+Verifying runner... is valid …
+Verifying runner... is valid …
+Verifying runner... is valid …
+```
+
+### shell executor 在 preparing environment 失敗
+
+shell executor 以 login shell 執行 job，所以會讀取 `gitlab-runner` 帳號的 `~/.profile`，結束時也會執行 `~/.bash_logout`。`~/.bash_logout` 中失敗的指令會讓 job 失敗。以清除螢幕的 `clear` 重現它，job 沒有終端機可以清除:
+
+{/* lab: id=break-logout */}
+
+```sh
+echo clear | sudo tee /home/gitlab-runner/.bash_logout >/dev/null
+```
+
+不改 `.gitlab-ci.yml`，在 **Build** > **Pipelines** 選擇 **New pipeline**，對 `main` 再執行一次。剛才成功的 `hello` 現在失敗。
+
+{/* lab: hook=pipeline id=logout-failed last=yes again=yes status=failed jobs="hello:failed" trace="TERM environment variable not set.|ERROR: Job failed: prepare environment: exit status 1. Check https://docs.gitlab.com/runner/shells/#shell-profile-loading for more information" */}
+
+job log 的最後幾行是:
+
+```text
+TERM environment variable not set.
+
+ERROR: Job failed: prepare environment: exit status 1. Check https://docs.gitlab.com/runner/shells/#shell-profile-loading for more information
+```
+
+刪除這個檔案:
+
+{/* lab: id=fix-logout */}
+
+```sh
+sudo rm /home/gitlab-runner/.bash_logout
+```
+
+再執行一次 pipeline，`hello` 成功。
+
+{/* lab: hook=pipeline id=logout-fixed last=yes again=yes jobs="hello:success" */}
+
+套件建立帳號時不複製 `/etc/skel`，正是為了避開這個問題 ([issue 1379](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/1379))。自己建立的執行帳號通常會有發行版的 `.bash_logout`，把其中清除螢幕的指令改為註解 ([Shell profile loading](https://docs.gitlab.com/runner/shells/#shell-profile-loading))。
+
+### shell executor 的 job 連不到 Docker socket
+
+把 `.gitlab-ci.yml` 換成下列內容，commit 並推送:
+
+{/* lab: file=/home/lab/runner-debug/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+alpine-release:
+  tags: [debug-shell]
+  timeout: 5 minutes
+  script:
+    - docker run --rm alpine:3.22 cat /etc/alpine-release
+```
+
+{/* lab: hook=pipeline id=socket-denied ci=/home/lab/runner-debug/.gitlab-ci.yml status=failed jobs="alpine-release:failed" trace='docker: permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Head "http://%2Fvar%2Frun%2Fdocker.sock/_ping": dial unix /var/run/docker.sock: connect: permission denied.' */}
+
+job 失敗，log 中有:
+
+```text
+docker: permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Head "http://%2Fvar%2Frun%2Fdocker.sock/_ping": dial unix /var/run/docker.sock: connect: permission denied.
+```
+
+job 以 `gitlab-runner` 帳號執行，它不能寫入 root 與 `docker` 群組擁有的 socket。把帳號加入 `docker` 群組能消除錯誤，但也讓每個 job 都取得主機的 root 權限 ([Use the shell executor](https://docs.gitlab.com/ci/docker/using_docker_build/#use-the-shell-executor))，所以不要這樣做。
+
+job 只是需要在某個映像檔中執行指令時，交給 Docker executor。只有 runner 行程連線到 socket，job 不需要權限:
+
+{/* lab: file=/home/lab/runner-debug/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+alpine-release:
+  tags: [debug-docker]
+  image: alpine:3.22
+  timeout: 5 minutes
+  script:
+    - cat /etc/alpine-release
+```
+
+commit 並推送，job 成功。
+
+{/* lab: hook=pipeline id=socket-fixed ci=/home/lab/runner-debug/.gitlab-ci.yml jobs="alpine-release:success" */}
+
+job 要建置映像檔時，見 [練習 6](/handbook/zh-tw/ci/gitlab-runner/labs/06-build-images/)。
+
+Docker executor 本身連不到 socket 時，錯誤來自 runner 行程。在啟用 SELinux 的發行版上，先查 audit 記錄有沒有拒絕的項目 ([Permission Denied](https://docs.gitlab.com/runner/faq/#i-get-permission-denied-when-accessing-the-varrundockersock))。
+
+### 映像檔拉取失敗
+
+把 `image` 改成不存在的 tag，commit 並推送:
+
+{/* lab: id=break-image */}
+
+```sh
+sed -i 's/image: alpine:3.22/image: alpine:no-such-tag/' .gitlab-ci.yml
+```
+
+{/* lab: hook=pipeline id=pull-failed ci=/home/lab/runner-debug/.gitlab-ci.yml status=failed jobs="alpine-release:failed" */}
+
+job log 中有:
+
+```text
+ERROR: Job failed: failed to pull image "alpine:no-such-tag" with specified policies [always]: Error response from daemon: manifest for alpine:no-such-tag not found: manifest unknown: manifest unknown …
+```
+
+拉取由主機的 Docker 執行，所以在 runner 主機上以 `docker pull` 拉取同一個名稱，可以排除 job 的影響。名稱正確而拉取仍然失敗時，可能的原因有:
+
+- 私有 registry 需要登入資訊。以 CI/CD 變數 `DOCKER_AUTH_CONFIG` 提供它 ([Access an image from a private container registry](https://docs.gitlab.com/ci/docker/using_docker_images/#access-an-image-from-a-private-container-registry))。
+- registry 限制拉取次數，或主機的 Docker 不信任它的憑證。設定 mirror 與 CA 的方式見 [設定容器引擎](/handbook/zh-tw/containers/engines/guides/configure-the-engine/)。
+
+`allowed_images` 不允許的映像檔不會進入拉取這一步，job log 會寫明映像檔不在允許的清單中，見 [Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/)。
+
+改回正確的 tag:
+
+{/* lab: id=fix-image */}
+
+```sh
+sed -i 's/image: alpine:no-such-tag/image: alpine:3.22/' .gitlab-ci.yml
+```
+
+### runner 不信任 GitLab 的憑證
+
+本指南沒有重現這個錯誤。GitLab 的憑證由私有 CA 簽發時，註冊或取得 job 會因為 `x509: certificate signed by unknown authority` 失敗 ([官方的說明](https://docs.gitlab.com/runner/configuration/tls-self-signed/))。以 root 執行的 runner 讀取 `/etc/gitlab-runner/certs/<GitLab 的主機名稱>.crt`，把 CA 憑證放在那裡，或在 `[[runners]]` 以 `tls-ca-file` 指定路徑 ([Self-signed certificates](https://docs.gitlab.com/runner/configuration/tls-self-signed/#supported-options-for-self-signed-certificates-targeting-the-gitlab-server))。不要用 `GIT_SSL_NO_VERIFY` 略過檢查。
+
+job 容器與主機的 Docker 不會因此信任這個 CA。讓主機，runner 與 job 都信任它的完整步驟見 [連到私有 CA GitLab 的 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/)。
+
+## 確認結果
+
+commit 改回的 `.gitlab-ci.yml` 並推送，job 成功。
+
+{/* lab: hook=pipeline id=final ci=/home/lab/runner-debug/.gitlab-ci.yml jobs="alpine-release:success" */}
+
+指標記錄了剛才重現的失敗。`failure_reason` 說明每一次失敗的類型:
+
+{/* lab: id=failed-jobs */}
+
+```sh
+curl -s http://127.0.0.1:9252/metrics | grep '^gitlab_runner_failed_jobs_total' | grep -oE 'failure_reason="[^"]*"|runner_name="[^"]*"|[0-9]+$' | paste - - -
+```
+
+```text
+failure_reason="runner_configuration_error"	runner_name="debug-docker"	1
+failure_reason="script_failure"	runner_name="debug-shell"	2
+```
+
+`script_failure` 代表 job 的指令以失敗的結束碼結束，專案的測試失敗也屬於這一類。設定警示時排除它，管理 runner 的人就不會因為測試失敗收到通知。代價是主機的問題也不會觸發警示: 上面的 Docker socket 與 `.bash_logout` 都算在這兩次 `script_failure` 中，因為 shell executor 把準備階段的失敗也歸為這一類。
+
+## 清理
+
+取消註冊兩個 runner，再以備份還原設定檔。還原也移除 `listen_address`，所以指標端點會關閉。要保留它時，還原後重新加入那一行:
+
+{/* lab: id=cleanup-runner */}
+
+```sh
+sudo gitlab-runner unregister --name debug-shell
+sudo gitlab-runner unregister --name debug-docker
+sudo mv /etc/gitlab-runner/config.toml.before /etc/gitlab-runner/config.toml
+sudo gitlab-runner lint --config /etc/gitlab-runner/config.toml
+sudo systemctl restart gitlab-runner
+cd ~ && rm -rf ~/runner-debug
+```
+
+```text
+…
+Unregistering runner manager from GitLab succeeded … runner_name=debug-shell
+…
+Unregistering runner manager from GitLab succeeded … runner_name=debug-docker
+…
+Configuration file is valid.
+```
+
+`unregister` 不刪除 GitLab 中的 runner ([gitlab-runner unregister](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister))。在 **Settings** > **CI/CD** > **Runners** 刪除 `debug-shell` 與 `debug-docker`，讓 token 失效。
+
+{/* lab: hook=delete-runner name=debug-shell */}
+
+{/* lab: hook=delete-runner name=debug-docker */}
+
+還原專案的 `.gitlab-ci.yml`，或刪除它。留著 `debug-docker` 這個 tag 時，之後的每次推送都會產生停在 `pending` 的 job。
+
+刪除 Docker executor 留下的 volume 與映像檔，包括 helper 映像檔。label 會選到這台主機上所有 runner 的 cache volume，還有其他 runner 時略過第一行:
+
+{/* lab: id=cleanup-docker */}
+
+```sh
+docker volume ls --quiet --filter label=com.gitlab.gitlab-runner.managed=true | xargs -r docker volume rm
+docker image ls --format '{{.Repository}}:{{.Tag}}' | grep gitlab-runner-helper | xargs -r docker image rm
+docker image rm alpine:3.22
+```
