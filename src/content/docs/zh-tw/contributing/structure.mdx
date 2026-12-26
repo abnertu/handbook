@@ -11,7 +11,7 @@ import { FileTree, Steps } from '@astrojs/starlight/components';
 
 ## 目錄與網址
 
-每個 Markdown 或 MDX 檔案對應一個網址。`src/content/docs/` 之下的檔案路徑去掉副檔名，前面加上 `/handbook/`，結尾加上 `/` 就是網址。`index.mdx` 的網址是所在目錄的網址。下圖中標為規劃中的目錄還不存在。
+每個 Markdown 或 MDX 檔案對應一個網址。`src/content/docs/` 之下的檔案路徑去掉副檔名，前面加上 `/handbook/`，結尾加上 `/` 就是網址。`index.mdx` 的網址是所在目錄的網址。
 
 <FileTree>
   - src/content/docs/
@@ -33,7 +33,7 @@ import { FileTree, Steps } from '@astrojs/starlight/components';
             - config-toml.mdx
           - labs/ 實作練習
             - 01-register-runner.mdx
-        - pipeline-config/ 手冊: CI 設定撰寫，規劃中
+        - pipeline-config/ 手冊: CI 設定
           - index.mdx
       - containers/ 領域: 容器
         - engines/ 手冊: 容器引擎
@@ -144,7 +144,7 @@ export default defineConfig({
 
   6. 所有頁面都寫完並通過檢查後，在 `astro.config.mjs` 的領域群組下新增手冊子群組並設定 `collapsed: true`，領域群組不存在時一併新增。每個頁面類型是一個子群組，群組的 `items` 中放一個 `autogenerate` 項目。新頁面在這一步之前不在側邊欄中，但網址與站內搜尋都找得到。
 
-  7. 在首頁 `src/content/docs/zh-tw/index.mdx` 與 `README.md` 的手冊列表加上新手冊。拿掉本頁目錄樹中新手冊的 "規劃中"。領域的第一本手冊發布時，也拿掉領域的 "規劃中"。再執行一次步驟 5 的檢查。
+  7. 在首頁 `src/content/docs/zh-tw/index.mdx` 與 `README.md` 的手冊列表加上新手冊。本頁的目錄樹以 "規劃中" 標示還沒有發布的手冊或領域，標示過的在發布時拿掉。再執行一次步驟 5 的檢查。
 </Steps>
 
 ## 新增一種語言

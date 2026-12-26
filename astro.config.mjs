@@ -29,6 +29,29 @@ export default defineConfig({
 					label: 'CI 持續整合',
 					items: [
 						{
+							label: 'CI 設定: GitLab CI 與 GitHub Actions',
+							collapsed: true,
+							items: [
+								{ slug: 'ci/pipeline-config' },
+								{
+									label: '概念',
+									items: [{ autogenerate: { directory: 'ci/pipeline-config/concepts' } }],
+								},
+								{
+									label: '操作指南',
+									items: [{ autogenerate: { directory: 'ci/pipeline-config/guides' } }],
+								},
+								{
+									label: '參考',
+									items: [{ autogenerate: { directory: 'ci/pipeline-config/reference' } }],
+								},
+								{
+									label: '實作練習',
+									items: [{ autogenerate: { directory: 'ci/pipeline-config/labs' } }],
+								},
+							],
+						},
+						{
 							label: 'GitLab Runner 與 Executor',
 							collapsed: true,
 							items: [

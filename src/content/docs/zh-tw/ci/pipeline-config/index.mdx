@@ -1,0 +1,68 @@
+---
+title: "CI 設定: GitLab CI 與 GitHub Actions"
+description: 從空白檔案寫出一份在 push，合併請求與 tag 上各做對的事的 CI 設定，並學會判斷 cache，artifact，secret 與每個檢查該怎麼用。
+sidebar:
+  label: 概觀
+  order: 0
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+CI 設定決定三件事: 哪些事件執行哪些 job，job 之間傳遞什麼，以及每個 job 拿得到哪些權限。寫錯時常常沒有錯誤訊息，檢查只是沒有執行，或發布在不該發布的時候執行。本手冊並列 GitLab CI 與 GitHub Actions，因為兩者的概念大多相同，預設行為卻不同。
+
+## 讀者
+
+本手冊寫給會使用 Git 與 Linux shell，要為自己的專案撰寫或維護 CI 設定的開發者。讀完後，你能從空白檔案寫出一份設定，讓檢查在分支與合併請求執行，發布只在 tag 執行，說出每個檢查為什麼存在，並在兩個平台之間搬移設定。
+
+## 適用版本
+
+可執行的頁面在 Debian 13.8 的 VM 中實機執行，最後執行日期為 2026-12-26:
+
+| 軟體 | 版本 | 用途 |
+| --- | --- | --- |
+| GitLab CE 與 GitLab Runner | 19.5.3 | 執行每一份 `.gitlab-ci.yml` |
+| Podman | 5.4.2 | 在 push 之前執行 job 的指令，執行 act 的 job 容器 |
+| Docker Engine | 26.1.5 | 執行 act 的 job 容器 |
+| act | 0.2.99 | 在本機執行 GitHub Actions workflow |
+| actionlint | 1.7.12 | 檢查 workflow 的語法 |
+
+act 不是 GitHub 的 runner。沒有在 GitHub 上驗證的部分，頁面會寫明。GitHub Actions 的說明以 2026-12-26 的官方文件為準。
+
+:::caution[版本差異]
+GitLab 的文件網站預設顯示最新版，其中的關鍵字可能不適用於 19.5。內容與你的環境不符時，以對應版本的官方文件為準。
+:::
+
+## 學習路徑
+
+1. 先讀 **概念**，從 [pipeline 的模型](/handbook/zh-tw/ci/pipeline-config/concepts/pipeline-model/) 開始，再讀 job 之間的狀態，信任邊界與什麼值得檢查。
+2. 依 **操作指南** 寫出第一份設定，再處理 cache 與 artifact，分支與 tag，重用設定與 push 前驗證。
+3. 需要查詢關鍵字或兩個平台的差別時使用 **參考**。
+4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
+
+<CardGrid>
+  <LinkCard title="寫 .gitlab-ci.yml" description="從四個 job 開始，依序加入 needs，rules，extends 與 include。" href="/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/" />
+
+  <LinkCard title="撰寫 GitHub Actions workflow" description="最小權限，時間上限，job 輸出，matrix 與 concurrency。" href="/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/" />
+
+  <LinkCard title="平台對照" description="兩個平台的關鍵字對照，以及無法直接對應的部分。" href="/handbook/zh-tw/ci/pipeline-config/reference/platform-comparison/" />
+
+  <LinkCard title="練習 1: 第一個 GitLab pipeline" description="看到檔案沒有跟著 job 傳遞而失敗，再以 artifact 修正。" href="/handbook/zh-tw/ci/pipeline-config/labs/01-first-gitlab-pipeline/" />
+</CardGrid>
+
+## 本手冊不涵蓋
+
+- runner 的安裝，註冊與 executor，見 [GitLab Runner 與 Executor](/handbook/zh-tw/ci/gitlab-runner/)。
+- 部署到特定平台的作法，例如 Kubernetes 或雲端服務。
+- GitLab 與 GitHub 以外的 CI 平台。
+- 在 CI 中使用 Nix，見 [Nix 進階](/handbook/zh-tw/nix/advanced/)。
+
+## 參考來源
+
+各頁面在相關段落直接連到對應的官方文件。主要來源如下:
+
+- [CI/CD YAML syntax reference](https://docs.gitlab.com/ci/yaml/)
+- [GitLab CI/CD 官方文件](https://docs.gitlab.com/ci/)
+- [Workflow syntax for GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+- [Secure use reference](https://docs.github.com/en/actions/reference/security/secure-use)
+- [actionlint](https://github.com/rhysd/actionlint)
+- [act](https://github.com/nektos/act)
