@@ -509,8 +509,10 @@ function checkNix(file, node, wrapper, problems) {
 /**
  * Tags that an application defines for its own YAML files. The Compose merge tags remove or
  * replace a value of an earlier file (https://docs.docker.com/reference/compose-file/merge/).
+ * GitLab CI reads `!reference` as the value of another job
+ * (https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags).
  */
-const YAML_TAGS = new Set(['!reset', '!override']);
+const YAML_TAGS = new Set(['!reset', '!override', '!reference']);
 
 /**
  * Whether a YAML warning is only an application tag that the parser does not know.

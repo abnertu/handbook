@@ -257,6 +257,12 @@ test('the Compose merge tags pass and an unknown tag is reported', async () => {
 	assert.match(found[0] ?? '', /^\d+: yaml: Unresolved tag: !overide/);
 });
 
+test('the GitLab CI reference tag passes', async () => {
+	const text = page(['```yaml', 'script:', '  - !reference [.node, before_script]', '```']);
+
+	assert.deepEqual(await problems(text), []);
+});
+
 test('a frontmatter example between --- lines passes', async () => {
 	const text = page(['```yaml title="frontmatter"', '---', 'title: Page', '---', '```']);
 
