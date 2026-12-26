@@ -1,0 +1,391 @@
+---
+title: push 前驗證 CI 設定
+description: 以 GitLab 的 CI Lint API 模擬建立 pipeline，在 job 的映像檔中執行腳本，並以 actionlint 檢查 GitHub Actions workflow。
+sidebar:
+  label: push 前驗證
+  order: 6
+lab:
+  env: gitlab
+  versions: [gitlab, podman]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，Podman 5.4.2，2026-12-26，網頁介面步驟以 API 執行，取代 2 個讀者自訂值
+:::
+
+`needs` 指向一個被 `rules` 排除的 job 時，YAML 的語法正確，GitLab 卻無法建立 pipeline。只靠 push 找這種錯誤，每試一次就多一個 commit。本指南在 push 之前做三種檢查: CI Lint API 檢查 GitLab 的設定，在 job 的映像檔中執行腳本，actionlint 檢查 GitHub 的 workflow。
+
+代價是 CI Lint API 需要連線到 GitLab，以及一個 `api` scope 的 token，這個 token 能讀寫它範圍內的整個 API ([Access token scopes](https://docs.gitlab.com/security/tokens/access_token_scopes/))。三種檢查都不取代 pipeline: 它們不測試 runner，secret，cache 與 job 之間傳遞的檔案。偶爾才改一次設定時，直接推到一個分支，看那裡的 pipeline 就夠了。
+
+## 先決條件
+
+- 一個 GitLab 專案，以及一個使用 Docker executor，接受沒有 tag 的 job 的 runner。
+- 一個 scope 為 `api` 的 token，角色能在預設分支建立 pipeline。優先使用這個專案的 [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/)。GitLab.com 的 project access token 需要 Premium 或 Ultimate，Free 方案改用 [personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/)，它能讀寫你可以存取的所有專案。把到期日設成幾天後，這個 token 只在本機使用。
+- `curl`，`python3` 與 Podman。actionlint 的下載檔是 Linux x86_64 版。
+
+{/* lab: hook=ready-runner */}
+
+{/* lab: hook=api-token */}
+
+## 準備設定與腳本
+
+`check_version` 確認 `VERSION` 是一個發布用的版本號，`build` 在它之後執行:
+
+```sh
+mkdir -p ~/ci-check/scripts
+cd ~/ci-check
+echo 1.4.0 >VERSION
+```
+
+{/* lab: file=/home/lab/ci-check/scripts/check-version.sh */}
+
+```sh title="scripts/check-version.sh"
+#!/bin/sh
+# Fails unless VERSION holds a release version, such as 1.4.0.
+set -eu
+grep -Pq '^\d+\.\d+\.\d+$' VERSION
+echo "version $(cat VERSION) is valid"
+```
+
+{/* lab: file=/home/lab/ci-check/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+stages: [test, build]
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH
+
+default:
+  image: docker.io/library/alpine:3.22
+
+check_version:
+  stage: test
+  timeout: 5 minutes
+  script:
+    - sh scripts/check-version.sh
+
+build:
+  stage: build
+  needs: [check_version]
+  timeout: 5 minutes
+  script:
+    - mkdir dist
+    - cp VERSION dist/
+  artifacts:
+    paths: [dist/]
+    expire_in: 1 day
+```
+
+第二個檔案有一個錯誤: `check_version` 只在預設分支以外執行，`build` 卻在每個分支都需要它。
+
+{/* lab: file=/home/lab/ci-check/broken-needs.yml */}
+
+```yaml title="broken-needs.yml"
+stages: [test, build]
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH
+
+default:
+  image: docker.io/library/alpine:3.22
+
+check_version:
+  stage: test
+  timeout: 5 minutes
+  rules:
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+  script:
+    - sh scripts/check-version.sh
+
+build:
+  stage: build
+  needs: [check_version]
+  timeout: 5 minutes
+  script:
+    - mkdir dist
+    - cp VERSION dist/
+  artifacts:
+    paths: [dist/]
+    expire_in: 1 day
+```
+
+## 以 CI Lint API 檢查 GitLab 的設定
+
+把網址與專案路徑換成自己的值。API 的路徑中，專案路徑的 `/` 要編碼成 `%2F` ([Namespaced paths](https://docs.gitlab.com/api/rest/#namespaced-paths)):
+
+{/* lab: replace="https://gitlab.example.com http://gitlab.example.com my-group/my-project root/lab" */}
+
+```sh
+GITLAB_URL=https://gitlab.example.com
+PROJECT=my-group/my-project
+PROJECT_ID=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PROJECT")
+```
+
+執行下列指令，貼上 token 後按 Enter。`-s` 讓 token 不顯示在畫面上，token 也不會進入 shell 的歷史紀錄，因為它不是指令的一部分:
+
+{/* lab: stdin=@secret:api-token */}
+
+```sh
+read -rs GITLAB_TOKEN
+```
+
+同一台主機的其他使用者能以 `ps` 讀到行程的參數，curl 的手冊也要求機密資料不寫在指令列 ([curl 的 `--user`](https://curl.se/docs/manpage.html#-u))，所以不要把 token 寫在 `curl --header` 之後。下面的函式把含有 token 的標頭寫進 `curl` 的 stdin，`--config -` 讓 `curl` 從那裡讀取選項 ([curl 的 `--config`](https://curl.se/docs/manpage.html#-K))。`printf` 是 shell 的內建指令 (`type printf` 確認這一點)，所以 token 也不是某個 `printf` 行程的參數。`GITLAB_TOKEN` 沒有 `export`，所以子行程的環境變數中也沒有它。
+
+```sh
+type printf
+lint() {
+  python3 -c '
+import json, sys
+content = open(sys.argv[1], encoding="utf-8").read()
+request = {"content": content, "dry_run": sys.argv[2] == "simulate", "include_jobs": True}
+if sys.argv[3]:
+    request["ref"] = sys.argv[3]
+print(json.dumps(request))
+' "$1" "$2" "${3:-}" >request.json || return
+  printf 'header = "PRIVATE-TOKEN: %s"\n' "$GITLAB_TOKEN" |
+    curl --config - --silent --show-error --fail-with-body --output response.json \
+      --header "Content-Type: application/json" --data @request.json \
+      "$GITLAB_URL/api/v4/projects/$PROJECT_ID/ci/lint" || return
+  python3 -c '
+import json, sys
+result = json.load(open("response.json", encoding="utf-8"))
+print("valid:", result["valid"])
+for message in result["errors"]:
+    print("error:", message)
+for message in result["warnings"]:
+    print("warning:", message)
+print("jobs:", ", ".join(job["name"] for job in result.get("jobs") or []))
+sys.exit(0 if result["valid"] else 1)
+'
+}
+```
+
+```text
+printf is a shell builtin
+```
+
+API 對錯誤的設定也回應 HTTP 200，結果在 `valid` 欄位 ([lint.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/lib/api/lint.rb#L76-L93))，所以函式依 `valid` 決定結束碼。只看 `curl` 的結束碼時，錯誤的設定會被當成通過。
+
+第二個參數選擇檢查的方式。`static` 只做靜態檢查，`simulate` 設定 `dry_run`，在預設分支模擬一次 push 事件的 pipeline 建立 ([Validate CI/CD configuration](https://docs.gitlab.com/api/lint/#validate-cicd-configuration)，[Simulate a pipeline](https://docs.gitlab.com/ci/yaml/lint/#simulate-a-pipeline))。先模擬正確的檔案:
+
+```sh
+lint .gitlab-ci.yml simulate
+```
+
+```text
+valid: True
+jobs: check_version, build
+```
+
+`response.json` 的 `merged_yaml` 是合併 `include` 之後的設定，可以用來確認共用檔的內容進了哪個 job。這裡只看前五行:
+
+```sh
+python3 -c 'import json; print(json.load(open("response.json"))["merged_yaml"])' | head -n 5
+```
+
+```text
+---
+stages:
+- ".pre"
+- test
+- build
+```
+
+再以靜態檢查讀有錯誤的檔案:
+
+```sh
+lint broken-needs.yml static
+```
+
+```text
+valid: True
+jobs: check_version, build
+```
+
+靜態檢查回報 `valid: True`，因為它不計算 `rules`，兩個 job 在它看來都存在。模擬才會在預設分支上排除 `check_version`，找到錯誤:
+
+{/* lab: exit=1 */}
+
+```sh
+lint broken-needs.yml simulate
+```
+
+```text
+valid: False
+error: 'build' job needs 'check_version' job, but 'check_version' does not exist in the pipeline. This might be because of the only, except, or rules keywords. To need a job that sometimes does not exist in the pipeline, use needs:optional.
+jobs:
+```
+
+模擬只涵蓋一種情況: 一個 ref 上的 push 事件。函式的第三個參數指定其他已存在的分支或 tag，例如 `lint .gitlab-ci.yml simulate my-branch`，但是合併請求與排程的 pipeline 不在模擬範圍內。
+
+`include:local` 的檔案從 GitLab 上的專案讀取，不是從本機讀取。靜態檢查一律讀取預設分支上的版本，模擬讀取指定的 ref 上的版本 ([lint.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/lib/gitlab/ci/lint.rb#L49-L62))。所以修改共用檔時，先把它 push 到一個分支，再對那個分支執行 `simulate`。`response.json` 的 `includes` 列出 API 讀取的檔案。
+
+## 在 job 的映像檔中執行腳本
+
+CI Lint 不執行 `script`。先在本機執行檢查版本的腳本:
+
+```sh
+sh scripts/check-version.sh
+```
+
+```text
+version 1.4.0 is valid
+```
+
+再以 job 的映像檔執行同一個腳本。`:ro` 讓容器不能修改工作目錄:
+
+{/* lab: exit=nonzero */}
+
+```sh
+podman run --rm --volume "$PWD:/work:ro" --workdir /work \
+  docker.io/library/alpine:3.22 sh scripts/check-version.sh
+```
+
+```text
+…
+grep: unrecognized option: P
+…
+```
+
+省略的部分是下載映像檔的訊息與 BusyBox `grep` 的用法說明。本機的 `grep` 是 GNU grep，支援 `-P`。Alpine 的 `grep` 來自 BusyBox，沒有這個選項。改用兩者都支援的 `-E`:
+
+{/* lab: file=/home/lab/ci-check/scripts/check-version.sh */}
+
+```sh title="scripts/check-version.sh"
+#!/bin/sh
+# Fails unless VERSION holds a release version, such as 1.4.0.
+set -eu
+grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' VERSION
+echo "version $(cat VERSION) is valid"
+```
+
+```sh
+podman run --rm --volume "$PWD:/work:ro" --workdir /work \
+  docker.io/library/alpine:3.22 sh scripts/check-version.sh
+```
+
+```text
+version 1.4.0 is valid
+```
+
+這個容器與 job 的差別:
+
+- 沒有 `CI_COMMIT_BRANCH` 等 [預先定義的變數](https://docs.gitlab.com/ci/variables/#predefined-cicd-variables)。腳本使用它們時，以 `podman run` 的 `--env` 逐一傳入。
+- 沒有 service 容器，cache 與前面 job 的 artifact。
+- 掛載的是工作目錄，所以沒有 commit 的檔案也在其中。job 取得的是 commit 的內容，忘記加入 Git 的檔案只在 job 中找不到。
+
+## 推送並確認結果
+
+commit `.gitlab-ci.yml`，`scripts/check-version.sh` 與 `VERSION`，然後 push。pipeline 有 `check_version` 與 `build`，兩者都成功，與模擬列出的 job 相同。
+
+{/* lab: hook=pipeline id=validated ci=/home/lab/ci-check/.gitlab-ci.yml files="scripts/check-version.sh=/home/lab/ci-check/scripts/check-version.sh|VERSION=/home/lab/ci-check/VERSION" jobs="check_version:success|build:success" trace="version 1.4.0 is valid" */}
+
+## 以 actionlint 檢查 GitHub 的 workflow
+
+[actionlint](https://github.com/rhysd/actionlint) 在本機檢查 workflow，不需要 token。下載固定的版本並核對 SHA-256，這個值來自該版本的 [checksums 檔](https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_checksums.txt):
+
+```sh
+curl --fail --location --silent --show-error --output actionlint.tar.gz \
+  https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check
+tar -xzf actionlint.tar.gz actionlint
+mkdir -p .github/workflows
+```
+
+```text
+actionlint.tar.gz: OK
+```
+
+以 GitHub Actions 寫出相同的兩個 job:
+
+{/* lab: file=/home/lab/ci-check/.github/workflows/validate.yml check=actionlint */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check_version:
+    name: Check Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Version
+        run: sh scripts/check-version.sh
+
+  build:
+    name: Build
+    needs: check_version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          mkdir dist
+          cp VERSION dist/
+
+      - name: Upload Build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          retention-days: 1
+```
+
+沒有問題時，actionlint 不輸出任何內容，結束碼是 `0`:
+
+```sh
+./actionlint .github/workflows/validate.yml && echo "no problems"
+```
+
+```text
+no problems
+```
+
+把 `needs` 的 job 名稱拼錯，actionlint 指出位置，結束碼是 `1`:
+
+{/* lab: exit=1 */}
+
+```sh
+sed 's/needs: check_version/needs: chek_version/' .github/workflows/validate.yml >broken-workflow.yml
+./actionlint -no-color broken-workflow.yml
+```
+
+```text
+broken-workflow.yml:25:3: job "build" needs job "chek_version" which does not exist in this workflow [job-needs]
+   |
+25 |   build:
+   |   ^~~~~~
+```
+
+actionlint 只在找得到 `shellcheck` 指令時檢查 `run` 的腳本 ([Usage](https://github.com/rhysd/actionlint/blob/914e7df21a07ef503a81201c76d2b11c789d3fca/docs/usage.md))。更多錯誤的例子見 [練習 3: 檢查 workflow](/handbook/zh-tw/ci/pipeline-config/labs/03-lint-a-workflow/)。
+
+[act](https://nektosact.com/) 在本機的容器中執行 workflow，用途與上面的 `podman run` 相同。它忽略 `permissions`，`concurrency` 與 `timeout-minutes` ([Unsupported functionality](https://nektosact.com/not_supported.html))，所以這三項只能在 GitHub 上確認。
+
+## 清理
+
+```sh
+unset GITLAB_TOKEN
+cd ~ && rm -rf ~/ci-check
+```
+
+不再使用這個 token 時撤銷它。Project access token 在專案的 **Settings** > **Access tokens**。Personal access token 在個人設定的 **Access** > **Personal access tokens** ([Revoke a personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/#revoke-a-personal-access-token))。

@@ -1,0 +1,333 @@
+---
+title: 重用 CI 設定
+description: 以 GitLab 的 include 與隱藏 job，以及 GitHub 的 reusable workflow 與 composite action 共用設定，並讓路徑條件包含共用檔。
+sidebar:
+  label: 重用設定
+  order: 5
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行
+:::
+
+同一段 CI 設定複製到三個 job 之後，修正一個錯誤要改三次，漏掉的那一份繼續以舊的方式執行。共用檔讓修正只發生一次，代價是一次修改同時影響每個使用者，而且讀一個 job 要打開兩個以上的檔案。只有兩個 job 共用一兩行時，直接寫兩次。
+
+共用檔還帶來一個不會報錯的問題: job 以路徑條件決定要不要執行時，條件若沒有列出共用檔，修改共用檔就不會執行受影響的 job。本指南先重現這個問題再修正。例子以 `sh -n` 檢查 `src/` 與 `tools/` 中 shell 腳本的語法，兩個平台各寫一份設定。
+
+## 先決條件
+
+- 一個 GitLab 專案，以及一個使用 Docker executor，接受沒有 tag 的 job 的 runner。
+- 讀過 [寫 .gitlab-ci.yml](/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/) 與 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。
+
+{/* lab: hook=ready-runner */}
+
+## 準備要檢查的腳本
+
+在專案的工作目錄建立兩個腳本，這裡以 `~/reuse` 為例:
+
+```sh
+mkdir -p ~/reuse/src ~/reuse/tools ~/reuse/ci
+cd ~/reuse
+```
+
+{/* lab: file=/home/lab/reuse/src/greet.sh */}
+
+```sh title="src/greet.sh"
+#!/bin/sh
+echo "hello"
+```
+
+{/* lab: file=/home/lab/reuse/tools/clean.sh */}
+
+```sh title="tools/clean.sh"
+#!/bin/sh
+rm -rf dist
+```
+
+## GitLab: 把共用的部分移到另一個檔案
+
+名稱以 `.` 開頭的 job 是隱藏 job，GitLab 不執行它，其他 job 以 `extends` 或 `!reference` 取用它的內容 ([Optimize GitLab CI/CD configuration files](https://docs.gitlab.com/ci/yaml/yaml_optimization/#use-extends-to-reuse-configuration-sections))。把映像檔，時間上限與檢查的指令放進隱藏 job。GitLab 19.5 的 `default` 不支援 `timeout` ([19.5 的 `timeout`](https://docs.gitlab.com/19.5/ci/yaml/#timeout))，所以共用的時間上限要經由 `extends` 傳給 job:
+
+{/* lab: file=/home/lab/reuse/ci/shared.yml */}
+
+```yaml title="ci/shared.yml"
+.check_scripts:
+  image: docker.io/library/alpine:3.22
+  timeout: 10 minutes
+  before_script:
+    - echo "shared setup 1"
+  script:
+    - |
+      for script in "$DIRECTORY"/*.sh; do
+        sh -n "$script"
+        echo "checked $script"
+      done
+  rules:
+    - when: on_success
+```
+
+`.gitlab-ci.yml` 以 `include:local` 引用這個檔案。路徑從 repository 的根目錄算起，GitLab 讀取同一個分支上的版本 ([`include:local`](https://docs.gitlab.com/ci/yaml/#includelocal)):
+
+{/* lab: file=/home/lab/reuse/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+include:
+  - local: /ci/shared.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+check_tools:
+  extends: .check_scripts
+  variables:
+    DIRECTORY: tools
+
+check_src:
+  extends: .check_scripts
+  variables:
+    DIRECTORY: src
+  before_script:
+    - !reference [.check_scripts, before_script]
+    - echo "src setup"
+  rules:
+    - changes:
+        - src/**/*
+```
+
+`extends` 合併 hash，但是不合併陣列: 相同的鍵以 job 自己的值為準 ([Merge details](https://docs.gitlab.com/ci/yaml/yaml_optimization/#merge-details))。所以 `check_src` 的 `rules` 取代共用的 `rules`。它的 `before_script` 若只寫 `echo "src setup"`，共用的準備步驟就會消失，`!reference` 把那一段放回陣列中，它能取用 `include` 進來的檔案 ([`!reference` tags](https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags))。
+
+`workflow:rules` 留在 `.gitlab-ci.yml`。官方文件說明，合併請求 pipeline 需要的 `rules` 必須直接寫在 `.gitlab-ci.yml`，`include` 的檔案中的不算 ([Configure merge request pipelines](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#configure-merge-request-pipelines))。
+
+commit 這四個檔案並 push。兩個 job 都執行，`check_src` 的 log 有 `shared setup 1`，`src setup` 與 `checked src/greet.sh`。
+
+{/* lab: hook=pipeline id=first ci=/home/lab/reuse/.gitlab-ci.yml files="ci/shared.yml=/home/lab/reuse/ci/shared.yml|src/greet.sh=/home/lab/reuse/src/greet.sh|tools/clean.sh=/home/lab/reuse/tools/clean.sh" jobs="check_tools:success|check_src:success" trace="shared setup 1|src setup|checked src/greet.sh|checked tools/clean.sh" */}
+
+## GitLab: 讓 rules:changes 包含共用檔
+
+修改共用檔:
+
+```sh
+sed -i 's/shared setup 1/shared setup 2/' ci/shared.yml
+grep -n 'shared setup' ci/shared.yml
+```
+
+```text
+5:    - echo "shared setup 2"
+```
+
+commit 並 push。pipeline 成功，但是其中只有 `check_tools`。`check_src` 的 `before_script` 也來自這個檔案，它卻沒有以新的內容執行過。
+
+{/* lab: hook=pipeline id=shared-change-missed ci=/home/lab/reuse/.gitlab-ci.yml files="ci/shared.yml=/home/lab/reuse/ci/shared.yml|src/greet.sh=/home/lab/reuse/src/greet.sh|tools/clean.sh=/home/lab/reuse/tools/clean.sh" jobs="check_tools:success" absent="check_src" trace="shared setup 2" */}
+
+`rules:changes` 只比對檔案的路徑，不知道 job 的設定來自哪些檔案。把 `.gitlab-ci.yml` 與 `ci/` 加進 `check_src` 的清單:
+
+{/* lab: file=/home/lab/reuse/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+include:
+  - local: /ci/shared.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+check_tools:
+  extends: .check_scripts
+  variables:
+    DIRECTORY: tools
+
+check_src:
+  extends: .check_scripts
+  variables:
+    DIRECTORY: src
+  before_script:
+    - !reference [.check_scripts, before_script]
+    - echo "src setup"
+  rules:
+    - changes:
+        - .gitlab-ci.yml
+        - ci/**/*
+        - src/**/*
+```
+
+commit 並 push。這次改到 `.gitlab-ci.yml`，所以兩個 job 都執行。
+
+{/* lab: hook=pipeline id=list-fixed ci=/home/lab/reuse/.gitlab-ci.yml files="ci/shared.yml=/home/lab/reuse/ci/shared.yml|src/greet.sh=/home/lab/reuse/src/greet.sh|tools/clean.sh=/home/lab/reuse/tools/clean.sh" jobs="check_tools:success|check_src:success" */}
+
+再只修改共用檔一次:
+
+```sh
+sed -i 's/shared setup 2/shared setup 3/' ci/shared.yml
+```
+
+commit 並 push。`check_src` 現在會執行，log 中有 `shared setup 3`。
+
+{/* lab: hook=pipeline id=shared-change-found ci=/home/lab/reuse/.gitlab-ci.yml files="ci/shared.yml=/home/lab/reuse/ci/shared.yml|src/greet.sh=/home/lab/reuse/src/greet.sh|tools/clean.sh=/home/lab/reuse/tools/clean.sh" job=check_src jobs="check_tools:success|check_src:success" trace="shared setup 3|checked src/greet.sh" */}
+
+比較的對象依 pipeline 的種類而不同。分支 pipeline 與該分支的上一個 commit 比較，合併請求 pipeline 與目標分支比較，新分支的第一條 pipeline，以及 tag，排程與手動執行這類沒有 push 事件的 pipeline，則一律視為有變更 ([`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges))。所以在分支 pipeline 中，修改 `src/` 的 commit 失敗之後，下一個只改文件的 commit 沒有 `check_src`，它的 pipeline 可以成功。
+
+## GitLab: 引用其他專案的檔案
+
+`include:project` 引用同一個 GitLab 上另一個專案的檔案，以 `ref` 指定版本。沒有 `ref` 時，GitLab 使用那個專案的 `HEAD`，對方的下一個 commit 就會改變這裡的 pipeline，而且不會有通知。官方文件把它比作引用第三方套件，並把完整的 40 字元 commit SHA 列為最穩定的 `ref` ([`include:project`](https://docs.gitlab.com/ci/yaml/#includeproject))。執行 pipeline 的使用者對私有的來源專案至少要有 Reporter 角色。
+
+固定 SHA 的代價是每次更新都要在使用它的專案中改一次 `ref`。這個改動出現在 `.gitlab-ci.yml` 中，所以上一節的清單也涵蓋它。
+
+## GitHub: 選擇 reusable workflow 或 composite action
+
+GitHub 有兩種重用的單位，差別在於重用的是整個 job 還是 job 中的幾個步驟 ([Reusable workflows versus composite actions](https://docs.github.com/en/actions/concepts/workflows-and-actions/reusing-workflow-configurations#reusable-workflows-versus-composite-actions)):
+
+| | reusable workflow | composite action |
+| --- | --- | --- |
+| 內容 | 一個以上的 job | 一組步驟，不能含有 job |
+| 檔案 | `.github/workflows/` 下的一個檔案 | 一個目錄中的 `action.yml` |
+| 呼叫的位置 | job 的 `uses` | 步驟的 `uses` |
+| runner | 由被呼叫的 workflow 指定 | 使用呼叫它的 job 的 runner |
+| log | 每個 job 與步驟分開記錄 | 記錄成一個步驟 |
+
+要重用時間上限，權限與 runner 時，使用 reusable workflow。只重用步驟，而且前後還要接其他步驟時，使用 composite action，因為呼叫 reusable workflow 的 job 不能再加步驟。下面的例子兩者都用: composite action 檢查一個目錄，reusable workflow 提供執行它的 job。
+
+## GitHub: 寫出三個檔案
+
+```sh
+mkdir -p .github/workflows .github/actions/check-shell-syntax
+```
+
+composite action 的每個 `run` 步驟都要指定 `shell` ([`runs.steps[*].shell`](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runsstepsshell)):
+
+{/* lab: file=/home/lab/reuse/.github/actions/check-shell-syntax/action.yml */}
+
+```yaml title=".github/actions/check-shell-syntax/action.yml"
+name: Check Shell Syntax
+description: Check the syntax of each shell script in one directory.
+inputs:
+  directory:
+    description: Directory that holds the scripts
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check Shell Syntax
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.directory }}
+      run: |
+        for script in "$DIRECTORY"/*.sh; do
+          sh -n "$script"
+          echo "checked $script"
+        done
+```
+
+reusable workflow 以 `workflow_call` 觸發，並宣告它的輸入:
+
+{/* lab: file=/home/lab/reuse/.github/workflows/check-scripts.yml check=actionlint */}
+
+```yaml title=".github/workflows/check-scripts.yml"
+name: Check Scripts
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: Directory that holds the scripts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check_scripts:
+    name: Check Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Shell Syntax
+        uses: ./.github/actions/check-shell-syntax
+        with:
+          directory: ${{ inputs.directory }}
+```
+
+呼叫它的 workflow 決定何時執行:
+
+{/* lab: file=/home/lab/reuse/.github/workflows/validate.yml check=actionlint */}
+
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - src/**
+      - tools/**
+      - .github/workflows/validate.yml
+      - .github/workflows/check-scripts.yml
+      - .github/actions/check-shell-syntax/**
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  check_src:
+    name: Check Src
+    uses: ./.github/workflows/check-scripts.yml
+    with:
+      directory: src
+
+  check_tools:
+    name: Check Tools
+    uses: ./.github/workflows/check-scripts.yml
+    with:
+      directory: tools
+```
+
+{/* lab: hook=act id=reuse-act workflow=/home/lab/reuse/.github/workflows/validate.yml event=push files=".github/workflows/check-scripts.yml=/home/lab/reuse/.github/workflows/check-scripts.yml|.github/actions/check-shell-syntax/action.yml=/home/lab/reuse/.github/actions/check-shell-syntax/action.yml|src/greet.sh=/home/lab/reuse/src/greet.sh|tools/clean.sh=/home/lab/reuse/tools/clean.sh" trace="checked src/greet.sh|checked tools/clean.sh" */}
+
+這三個檔案以 [act](https://nektosact.com/) 0.2.99 在本機執行過，log 中有 `checked src/greet.sh` 與 `checked tools/clean.sh`。act 不是 GitHub 的 runner，這次執行也沒有測試 `paths`。
+
+- 時間上限寫在被呼叫的 workflow。呼叫的 job 只能使用 `uses`，`with`，`secrets`，`needs`，`if`，`permissions` 等列出的鍵，其中沒有 `timeout-minutes` ([Supported keywords](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#supported-keywords-for-jobs-that-call-a-reusable-workflow))。
+- 被呼叫的 workflow 只能降低呼叫者傳入的 `GITHUB_TOKEN` 權限，不能提高 (同一節)。它需要寫入權限時，由呼叫的 job 的 `permissions` 給它。
+- 呼叫者在 workflow 層級設定的 `env` 不會傳進被呼叫的 workflow ([Limitations](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#limitations-of-reusable-workflows))，所以目錄以 `inputs` 傳入。
+- 引用其他 repository 的 reusable workflow 或 action 時，以 commit SHA 固定版本，理由見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。
+
+`./` 開頭的 action 路徑從 runner 的工作目錄讀取，所以要先執行 `actions/checkout`。GitHub 的文件現在建議以 `$/` 引用同一個 repository 的 action，它不需要先 checkout ([`$/path/to/action`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-using-an-action-in-the-same-repository-as-the-workflow-at-the-running-commit-recommended))。actionlint 1.7.12 把 `$/` 當成格式錯誤，GitHub Enterprise Server 也不支援它，所以這裡使用 `./`。
+
+## GitHub: 讓 paths 包含被引用的檔案
+
+`paths` 決定整個 workflow 要不要執行，至少一個變更的檔案符合時才執行 ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。它與 `rules:changes` 有相同的盲點，所以 `validate.yml` 的清單除了 `src/**` 與 `tools/**`，還列出三個設定檔: workflow 自己，被呼叫的 workflow 與 action 的目錄。`&paths` 與 `*paths` 是 YAML anchor 與 alias，讓兩個事件使用同一份清單。
+
+被 `paths` 略過的 workflow 不回報結果，它的檢查停在 `Pending`。這個檢查是合併的必要條件時，pull request 就不能合併 (同一節)。
+
+列舉的清單要在每次新增相依的檔案時更新。相反的寫法是先納入全部檔案，再排除確定不影響結果的路徑，漏列時的後果是多執行一次，而不是少執行一次。Nacre 的 [test-deployment-lifecycle.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 採用這種寫法: 清單以 `**` 開始，以 `!docs/**` 等排除路徑，以 `!.github/**` 排除所有 workflow，最後再加回這個 workflow 自己與它使用的兩個 composite action。`paths` 依順序判定，所以加回的項目要放在排除的項目之後。
+
+## 確認結果
+
+- GitLab: 只修改 `ci/shared.yml` 的 commit 產生的 pipeline 有 `check_src` 與 `check_tools`。
+- GitHub: 只修改 `.github/actions/check-shell-syntax/action.yml` 的 pull request 會執行 Validate。本頁沒有在 GitHub 上執行這一項。
+
+本站的部署是另一個 reusable workflow 的例子: [deploy-pages.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/deploy-pages.yml) 呼叫 [validate.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/validate.yml)，建置的 job 以 `needs: validate` 等待它，所以部署前的檢查與 pull request 的檢查是同一份設定。
+
+要在 push `.gitlab-ci.yml` 之前看到合併 `include` 之後的設定，見 [push 前驗證設定](/handbook/zh-tw/ci/pipeline-config/guides/validate-before-push/)。共用檔要先 push 到一個分支，GitLab 才讀得到它的新內容。
+
+## 清理
+
+```sh
+cd ~ && rm -rf ~/reuse
+```

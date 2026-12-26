@@ -1,0 +1,108 @@
+---
+title: GitLab CI 與 GitHub Actions 對照
+description: GitLab CI 與 GitHub Actions 的概念與語法對照表，以及搬移設定時無法直接對應的部分。
+sidebar:
+  label: 平台對照
+  order: 3
+---
+
+GitLab CI 與 GitHub Actions 的多數關鍵字能找到對應，但是同一列的兩個關鍵字不一定有相同的預設行為。搬移設定時，先查表找到關鍵字，再讀 [無法直接對應的部分](#無法直接對應的部分)。
+
+每個平台的完整語法見 [GitLab CI 關鍵字速查](/handbook/zh-tw/ci/pipeline-config/reference/gitlab-ci-keywords/) 與 [GitHub Actions 語法速查](/handbook/zh-tw/ci/pipeline-config/reference/github-actions-syntax/)。名詞的意思見 [pipeline 的模型](/handbook/zh-tw/ci/pipeline-config/concepts/pipeline-model/)。
+
+## 檔案與觸發
+
+| 項目 | GitLab CI | GitHub Actions |
+| --- | --- | --- |
+| 設定檔 | 根目錄的 `.gitlab-ci.yml`，[專案設定](https://docs.gitlab.com/ci/pipelines/settings/#specify-a-custom-cicd-configuration-file) 可以改路徑 | [`.github/workflows/`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#about-yaml-syntax-for-workflows) 下的每個 `.yml` 或 `.yaml` 檔 |
+| 決定是否執行 | [`workflow:rules`](https://docs.gitlab.com/ci/yaml/#workflowrules) 決定整條 pipeline，[`rules`](https://docs.gitlab.com/ci/yaml/#rules) 決定每個 job | [`on`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#on) 決定整個 workflow，[`jobs.<job_id>.if`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idif) 決定每個 job |
+| 分支的 push | [`if: $CI_COMMIT_BRANCH`](https://docs.gitlab.com/ci/jobs/job_rules/#common-if-clauses-with-predefined-variables) | [`on.push.branches`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore) |
+| tag 的 push | [`if: $CI_COMMIT_TAG`](https://docs.gitlab.com/ci/jobs/job_rules/#common-if-clauses-with-predefined-variables) | [`on.push.tags`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore) |
+| 合併請求或 pull request | [`if: $CI_PIPELINE_SOURCE == "merge_request_event"`](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#configure-merge-request-pipelines) | [`on.pull_request`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) |
+| 變更的檔案 | [`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges)，每個 job 各自設定 | [`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore)，整個 workflow 一份 |
+| 排程 | 在 [Pipeline schedules](https://docs.gitlab.com/ci/pipelines/schedules/) 建立，不寫在設定檔中 | [`on.schedule`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule)，使用預設分支的最新 commit |
+| 從網頁手動執行 | [`if: $CI_PIPELINE_SOURCE == "web"`](https://docs.gitlab.com/ci/jobs/job_rules/#ci_pipeline_source-predefined-variable) | [`on.workflow_dispatch`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch) |
+| 等待人工啟動的 job | [`when: manual`](https://docs.gitlab.com/ci/yaml/#when) | 沒有直接對應，最接近的是 environment 的 [required reviewers](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#required-reviewers) |
+
+## job 與執行環境
+
+| 項目 | GitLab CI | GitHub Actions |
+| --- | --- | --- |
+| 指令 | [`script`](https://docs.gitlab.com/ci/yaml/#script)，一組指令 | [`steps`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idsteps)，每一步是 `run` 或 `uses` |
+| 相依 | [`needs`](https://docs.gitlab.com/ci/yaml/#needs) 與 [`stages`](https://docs.gitlab.com/ci/yaml/#stages) | [`needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds) |
+| 選擇 runner | [`tags`](https://docs.gitlab.com/ci/yaml/#tags) | [`runs-on`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) |
+| 執行的映像檔 | [`image`](https://docs.gitlab.com/ci/yaml/#image) | [`container`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontainer)，沒有設定時步驟直接在 runner 的主機上執行 |
+| 附屬的容器 | [`services`](https://docs.gitlab.com/ci/yaml/#services) | [`services`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idservices) |
+| matrix | [`parallel:matrix`](https://docs.gitlab.com/ci/yaml/#parallelmatrix)，最多 200 種組合 | [`strategy.matrix`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrix)，每次執行最多 256 個 job |
+| 時間上限 | [`timeout`](https://docs.gitlab.com/19.5/ci/yaml/#timeout)，寫在每個 job，19.5 的 `default` 不支援它。沒有設定時依 [專案設定](https://docs.gitlab.com/ci/pipelines/settings/#set-a-limit-for-how-long-jobs-can-run)，預設 60 分鐘 | [`timeout-minutes`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes)，預設 360 分鐘 |
+| 允許失敗 | [`allow_failure`](https://docs.gitlab.com/ci/yaml/#allow_failure) | [`continue-on-error`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontinue-on-error) |
+| 取消過時的執行 | [`interruptible`](https://docs.gitlab.com/ci/yaml/#interruptible) 與專案的 [Auto-cancel redundant pipelines](https://docs.gitlab.com/ci/pipelines/settings/#auto-cancel-redundant-pipelines) | [`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency) 與 `cancel-in-progress: true` |
+| 一次只執行一個 | [`resource_group`](https://docs.gitlab.com/ci/yaml/#resource_group) | [`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency) 與 `queue: max` |
+
+## 資料，變數與權限
+
+| 項目 | GitLab CI | GitHub Actions |
+| --- | --- | --- |
+| 取得程式碼 | runner 依 [`GIT_STRATEGY`](https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy) 準備 | 以 [`actions/checkout`](https://github.com/actions/checkout) 步驟取得 |
+| artifact | [`artifacts`](https://docs.gitlab.com/ci/yaml/#artifacts) | [`actions/upload-artifact` 與 `actions/download-artifact`](https://docs.github.com/en/actions/tutorials/store-and-share-data) |
+| cache | [`cache`](https://docs.gitlab.com/ci/yaml/#cache) | [`actions/cache`](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching) |
+| 設定檔中的變數 | [`variables`](https://docs.gitlab.com/ci/yaml/#variables) | [`env`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#env) |
+| 機密值 | [CI/CD 變數](https://docs.gitlab.com/ci/variables/#define-a-cicd-variable-in-the-ui)，可以設為 [protected](https://docs.gitlab.com/ci/variables/#protect-a-cicd-variable) | [secret](https://docs.github.com/en/actions/concepts/security/secrets)，可以放在 [environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) 中 |
+| job 的 token | [`CI_JOB_TOKEN`](https://docs.gitlab.com/ci/jobs/ci_job_token/) | [`GITHUB_TOKEN`](https://docs.github.com/en/actions/concepts/security/github_token)，以 [`permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions) 限制 |
+| OIDC token | [`id_tokens`](https://docs.gitlab.com/ci/yaml/#id_tokens) | [`permissions`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions) 的 `id-token: write` |
+| 部署目標 | [`environment`](https://docs.gitlab.com/ci/yaml/#environment) | [`environment`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idenvironment) |
+
+## 重用與驗證
+
+| 項目 | GitLab CI | GitHub Actions |
+| --- | --- | --- |
+| 同一個檔案內 | [`extends`](https://docs.gitlab.com/ci/yaml/#extends)，[`!reference`](https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags) 與 YAML anchor | [YAML anchor](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#yaml-anchors-and-aliases) |
+| 重用 job | [`include`](https://docs.gitlab.com/ci/yaml/#include) 的檔案或 [CI/CD component](https://docs.gitlab.com/ci/components/) | [reusable workflow](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows) |
+| 重用步驟 | [`!reference`](https://docs.gitlab.com/ci/yaml/yaml_optimization/#reference-tags) 取用另一個 job 的 `script` | [composite action](https://docs.github.com/en/actions/tutorials/create-actions/create-a-composite-action) |
+| push 前驗證 | [CI Lint](https://docs.gitlab.com/ci/yaml/lint/)，需要連線到 GitLab | [actionlint](https://github.com/rhysd/actionlint)，在本機執行，不是 GitHub 的產品 |
+
+## 無法直接對應的部分
+
+下列差異不會造成語法錯誤，照表替換關鍵字後，設定仍能執行，但是行為不同。
+
+### 沒有 needs 的 job
+
+GitLab 的 job 沒有 `needs` 時，等前一個 stage 的 job 都成功才開始 ([`stages`](https://docs.gitlab.com/ci/yaml/#stages))。GitHub 沒有 stage，job 預設平行執行 ([`jobs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobs))。把 GitLab 的設定搬到 GitHub 時，每個由 stage 決定的順序都要改寫成 `needs`，漏掉時，發布的 job 會與檢查同時開始。
+
+### 一條 pipeline 與多個 workflow
+
+GitLab 的一條 pipeline 包含設定檔中所有符合條件的 job，彼此能用 `needs`。GitHub 的一個事件可以啟動多個 workflow，`needs` 只能指向同一個 workflow 的 job。要讓部署等待另一個檔案中的檢查，把檢查寫成 reusable workflow，再由部署的 workflow 呼叫，作法見 [重用 CI 設定](/handbook/zh-tw/ci/pipeline-config/guides/reuse-configuration/)。
+
+GitLab 最接近 "獨立執行的另一份設定" 的是 [child pipeline](https://docs.gitlab.com/ci/pipelines/downstream_pipelines/#parent-child-pipelines)。trigger job 預設在 child pipeline 建立後就顯示成功，要加上 [`trigger:strategy`](https://docs.gitlab.com/ci/yaml/#triggerstrategy) 才反映它的結果。
+
+### 指令之間的 shell 狀態
+
+GitLab 把 `before_script` 與 `script` 接在一起，在同一個 shell 中執行 ([`before_script`](https://docs.gitlab.com/ci/yaml/#before_script))，所以 `cd` 與變數在後面的指令仍然有效。GitHub 的每個 `run` 是新的行程與 shell ([`run`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsrun))，只有同一個 `run` 內的指令共用狀態。要把變數傳給後面的步驟，寫入 [`GITHUB_ENV`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#setting-an-environment-variable)。
+
+### 排隊的部署
+
+`resource_group` 讓其他 job 排隊等待，新的 job 不會取代等待中的 job。預設不保證順序，要由舊到新部署時，以 API 把 process mode 設為 `oldest_first` ([Resource group](https://docs.gitlab.com/ci/resource_groups/#process-modes))。專案啟用 **Prevent outdated deployment jobs** 時，較新的部署已經開始之後，較舊的部署 job 會失敗 ([Prevent outdated deployment jobs](https://docs.gitlab.com/ci/environments/deployment_safety/#prevent-outdated-deployment-jobs))。GitHub 的 `concurrency` 預設只保留一個等待中的執行，新的執行會取消等待中的那一個。三次部署連續排入時，GitLab 依 `oldest_first` 執行三次，GitHub 可能只執行第一次與最後一次。每一次都要執行時加上 `queue: max`，最多 100 個執行可以等待，它不能與 `cancel-in-progress: true` 一起使用 ([`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency))。actionlint 1.7.12 還不認得 `queue`，會回報錯誤。
+
+### 檔案的取得
+
+GitLab 的 job 預設已經有 repository 的內容，並取得前面 stage 所有 job 的 artifact ([`dependencies`](https://docs.gitlab.com/ci/yaml/#dependencies))。使用 `needs` 的 job 只取得清單中 job 的 artifact ([`needs:artifacts`](https://docs.gitlab.com/ci/yaml/#needsartifacts))。GitHub 的 job 兩者都要以步驟取得。反方向搬移時，GitLab 的 job 可能下載不需要的 artifact，以 `dependencies: []` 停用。
+
+### 機密值的範圍
+
+GitLab 把所有 CI/CD 變數設為 job 的環境變數 ([Use CI/CD variables in job scripts](https://docs.gitlab.com/ci/variables/job_scripts/))，job 中的每個程式都讀得到。GitHub 只有在 workflow 明確引用 secret 時才讀取它 ([Secrets](https://docs.github.com/en/actions/concepts/security/secrets))。從 GitHub 搬到 GitLab 時，原本只給一個步驟的 secret 會出現在整個 job 中，[Environment scope](https://docs.gitlab.com/ci/environments/#limit-the-environment-scope-of-a-cicd-variable) 能把專案的變數限制在使用該 environment 的 job，但是不能限制在一個指令。group 的變數要設定 environment scope，需要 Premium 或 Ultimate ([Environment scope](https://docs.gitlab.com/ci/variables/#environment-scope))。
+
+### job token 的權限
+
+`GITHUB_TOKEN` 的權限寫在 workflow 中，每個 job 可以不同。`CI_JOB_TOKEN` 取得觸發 pipeline 的使用者的存取層級，但是能用的資源比 personal access token 少，其他專案要把來源專案加入 allowlist ([CI/CD job token](https://docs.gitlab.com/ci/jobs/ci_job_token/))。`permissions` 因此沒有對應的 `.gitlab-ci.yml` 關鍵字。兩者的風險見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。
+
+### 變更檔案的條件
+
+`rules:changes` 只加入或排除一個 job，`paths` 略過整個 workflow。沒有 push 事件的 pipeline，例如 tag 與排程，`rules:changes` 一律成立 ([`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges))。GitHub 不對 tag 的 push 計算 `paths` ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。被 `paths` 略過的必要檢查停在 `Pending`，會擋住合併 (同一節)。
+
+### cache 的更新
+
+GitHub 的 cache 不能修改，要更新內容就要使用新的 key ([Dependency caching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching))。GitLab 的 job 以同一個 key 儲存時覆寫舊的內容 ([Archive and extraction workflow](https://docs.gitlab.com/ci/caching/#archive-and-extraction-workflow))。固定的 key 在 GitLab 會持續更新，搬到 GitHub 後會停在第一次儲存的內容。
+
+### 部署前的核准
+
+GitHub 的 environment 有 required reviewers，在 Free，Pro 與 Team 方案只能用於公開的 repository ([Required reviewers](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#required-reviewers))。GitLab 對應的 [deployment approvals](https://docs.gitlab.com/ci/environments/deployment_approvals/) 需要 Premium 或 Ultimate。Free 方案能把部署的 job 本身設為 `when: manual`，它等待有權合併到該分支的人啟動 job ([Run a manual job](https://docs.gitlab.com/ci/jobs/job_control/#run-a-manual-job))，但是不能指定由誰核准。
