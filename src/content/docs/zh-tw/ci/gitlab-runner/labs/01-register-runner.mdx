@@ -1,104 +1,236 @@
 ---
 title: "練習 1: 註冊容器 runner"
-description: 在 Docker 中執行 GitLab Runner，以 runner authentication token 註冊，並執行第一個 job。
+description: 在 Docker 中執行 GitLab Runner，以 runner authentication token 註冊，並確認每個 job 都在新的容器中執行。
 sidebar:
   label: "1. 註冊容器 runner"
   order: 1
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
 :::
+
+runner 容器本身不執行 job 的指令。它透過主機的 Docker socket，為每個 job 另外建立容器。這個練習註冊這樣的 runner，再執行同一個 job 兩次，確認第一次留下的檔案不會出現在第二次。練習 3 到 6 會繼續使用這個 runner。
 
 ## 目標
 
 完成後你能:
 
-- 在容器中執行 GitLab Runner，並讓設定在容器重建後保留。
-- 在 GitLab 建立 project runner，並以 runner authentication token 註冊。
+- 在容器中執行 GitLab Runner，並把設定保存在主機。
+- 在 GitLab 建立 project runner，並註冊它，不讓 token 出現在指令參數中。
 - 從 job log 確認 job 由你的 runner 執行。
+- 確認 job 寫入容器的檔案不會留給下一個 job。
 
 ## 先決條件
 
-- 一個 GitLab.com 帳號，以及一個你有 Maintainer 角色的空專案，以下稱為練習專案。
-- 一台安裝 Docker Engine，可以拋棄的 Linux VM，可以連到 `https://gitlab.com`。練習 6 會在同一個 runner 容器中建立 privileged runner，不要使用想保留的主機。
-- 基本的 `git` 操作。
+- 一個以 README 初始化的 GitLab 專案，以下稱為練習專案。預設分支是 `main`，而且你有 Maintainer 角色。GitLab.com 或自己架設的 GitLab 都可以。
+- 一台可以拋棄的 Linux VM，裝有 Docker Engine 與 `git`，連得到 GitLab。你有 `sudo` 權限，而且帳號能直接執行 `docker`，例如屬於 `docker` 群組。這個群組等同 root 權限 ([Manage Docker as a non-root user](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user))。
+- 基本的 `git` 操作: clone，commit 與 push。
+
+:::danger[不要使用想保留的主機]
+這個練習把 Docker socket 掛載到 runner 容器，能控制 socket 的行程等於擁有主機的 root 權限 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))。練習 6 還會在同一個 runner 容器中加上 privileged runner。
+:::
 
 ## 步驟
 
 <Steps>
-  1. 在練習專案中停用 GitLab.com 的 instance runners，確保 job 只會交給你的 runner。開啟 **Settings** > **CI/CD** > **Runners**，關閉 **Turn on instance runners for this project**。
+  1. 設定 GitLab 的網址，並在同一個 shell 中執行之後的指令。使用 GitLab.com 時填入 `https://gitlab.com`:
 
-  2. 在同一個頁面選擇 **Create project runner**。tags 填入 `lab,docker`，不要勾選 Run untagged，說明填入 `lab-docker`，然後選擇 **Create runner**。複製 `glrt-` 開頭的 token。
+     {/* lab: id=variables replace="https://gitlab.example.com http://gitlab.example.com" */}
 
-  3. 在主機上啟動 runner 容器:
+     ```sh
+     GITLAB_URL="https://gitlab.example.com"
+     ```
+
+     之後的預期輸出中，`…` 代表省略的文字。
+
+  2. 以 `git clone <專案的網址> ~/runner-lab` 取得練習專案。`mkdir -p` 對已經存在的目錄沒有作用:
+
+     ```sh
+     mkdir -p ~/runner-lab
+     ```
+
+  3. 啟動 runner 容器。`/srv/gitlab-runner/config` 保存設定，所以刪除並重建容器不會遺失註冊:
+
+     {/* lab: id=start */}
 
      ```sh
      sudo mkdir -p /srv/gitlab-runner/config
      docker run -d --name gitlab-runner --restart always \
        -v /srv/gitlab-runner/config:/etc/gitlab-runner \
        -v /var/run/docker.sock:/var/run/docker.sock \
-       gitlab/gitlab-runner:latest
+       gitlab/gitlab-runner:v19.5.3
+     docker exec gitlab-runner gitlab-runner --version
      ```
 
-  4. 輸入 token 並註冊。`read -rs` 讓 token 不會顯示在螢幕上，也不會留在 shell 歷史記錄:
+     ```text
+     …
+     Version:      19.5.3
+     Git revision: 33227fd4
+     Git branch:   19-5-stable
+     GO version:   go1.26.10
+     Built:        2026-11-05T14:38:04Z
+     OS/Arch:      linux/amd64
+     ```
+
+     GitLab 是其他版本時，把 `v19.5.3` 換成 major 與 minor 版本相同的 tag ([GitLab Runner versions](https://docs.gitlab.com/runner/#gitlab-runner-versions))。
+
+  4. 在練習專案開啟 **Settings** > **CI/CD**，展開 **Runners**，選擇 **Create project runner**。在 **Tags** 輸入 `lab,docker`，不要選擇 **Run untagged**，在 **Runner description** 輸入 `lab-docker`，再選擇 **Create runner**。複製 `glrt-` 開頭的 token。
+
+     {/* lab: hook=create-runner name=lab-docker tags=lab,docker secret=lab-docker */}
+
+  5. 單獨執行下列指令，貼上 token 再按 Enter。`read -rs` 不顯示輸入的內容，shell 的歷史紀錄中也只有這一行指令:
+
+     {/* lab: id=token stdin=@secret:lab-docker */}
 
      ```sh
-     read -rs RUNNER_TOKEN
-     docker exec gitlab-runner gitlab-runner register \
+     read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+     ```
+
+  6. 註冊 runner。`docker exec -e` 後面只有變數名稱，所以 token 不會出現在指令參數中:
+
+     {/* lab: id=register */}
+
+     ```sh
+     docker exec -e CI_SERVER_TOKEN gitlab-runner gitlab-runner register \
        --non-interactive \
-       --url "https://gitlab.com/" \
-       --token "$RUNNER_TOKEN" \
-       --executor "docker" \
-       --docker-image alpine:latest \
-       --description "lab-docker"
-     unset RUNNER_TOKEN
+       --url "$GITLAB_URL" \
+       --executor docker \
+       --docker-image alpine:3.22 \
+       --description lab-docker
+     unset CI_SERVER_TOKEN
      ```
 
-  5. 檢查產生的設定檔，找出 `concurrent`，`[[runners]]` 與 `[runners.docker]` 區段:
+     ```text
+     Verifying runner... is valid …
+     Runner registered successfully. …
+     Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+     ```
+
+  7. 檢查產生的設定檔。`sed` 遮住 token，因為 `config.toml` 以明文保存它:
+
+     {/* lab: id=config */}
 
      ```sh
-     sudo cat /srv/gitlab-runner/config/config.toml
+     sudo sed -E 's/(token = ").*/\1[MASKED]"/' /srv/gitlab-runner/config/config.toml
      ```
 
-  6. 在練習專案中新增 `.gitlab-ci.yml` 並推送:
+     ```text
+     concurrent = 1
+     …
+     [[runners]]
+       name = "lab-docker"
+       url = "…"
+     …
+       token = "[MASKED]"
+     …
+       executor = "docker"
+     …
+       [runners.docker]
+     …
+         image = "alpine:3.22"
+         privileged = false
+     …
+         volumes = ["/cache"]
+     …
+     ```
+
+     `concurrent` 是整個 runner 行程同時執行的 job 上限，`[[runners]]` 是剛才註冊的 runner，`[runners.docker]` 是它的 Docker executor 設定。每個欄位的意義見 [config.toml 參考](/handbook/zh-tw/ci/gitlab-runner/reference/config-toml/)。
+
+  8. 在練習專案的目錄建立 `.gitlab-ci.yml`:
+
+     {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
 
      ```yaml title=".gitlab-ci.yml"
      hello:
-       tags:
-         - lab
+       tags: [lab, docker]
+       timeout: 5 minutes
        script:
-         - echo "runner=$CI_RUNNER_DESCRIPTION executor=docker"
-         - cat /etc/os-release
-         - hostname
+         - echo "runner=$CI_RUNNER_DESCRIPTION"
+         - grep "^ID=" /etc/os-release
+         - test ! -e /left-behind && echo "clean container"
+         - touch /left-behind
      ```
+
+     job 只會交給同時有 `lab` 與 `docker` 兩個 tag 的 runner ([How the runner uses tags](https://docs.gitlab.com/ci/runners/configure_runners/#how-the-runner-uses-tags))。GitLab.com 的 hosted runner 使用 `saas-linux-small-amd64` 這類 tag ([Hosted runners on Linux](https://docs.gitlab.com/ci/runners/hosted_runners/linux/))，所以不會執行這個 job。
+
+  9. commit 到 `main` 並推送，在 **Build** > **Pipelines** 等待 `hello` 完成。
+
+     {/* lab: hook=pipeline id=first-run ci=/home/lab/runner-lab/.gitlab-ci.yml jobs="hello:success" trace="runner=lab-docker|ID=alpine|clean container" */}
+
+  10. 在 **Build** > **Pipelines** 選擇 **New pipeline**，對 `main` 再執行一次相同的 job。
+
+      {/* lab: hook=pipeline id=second-run last=yes again=yes jobs="hello:success" trace="runner=lab-docker|ID=alpine|clean container" */}
 </Steps>
 
 ## 確認結果
 
-- GitLab 的 **Settings** > **CI/CD** > **Runners** 中，`lab-docker` 顯示為 `online`。
-- `docker exec gitlab-runner gitlab-runner verify` 顯示 `Verifying runner... is valid`。
-- `hello` job 成功，job log 開頭顯示 `Running with gitlab-runner 19.5` 與 `on lab-docker`，輸出中的 `/etc/os-release` 是 Alpine Linux。
-- `hostname` 每次執行都不同，因為每個 job 都使用新的容器。
+確認 runner 能以設定中的 token 連線到 GitLab。輸出中要有 `is valid`:
+
+{/* lab: id=verify */}
+
+```sh
+docker exec gitlab-runner gitlab-runner verify
+```
+
+```text
+Verifying runner... is valid …
+```
+
+在 **Settings** > **CI/CD** > **Runners**，`lab-docker` 的狀態是 `online`。
+
+{/* lab: hook=runner-status name=lab-docker */}
+
+兩次 job 的 log 都有下列三行:
+
+```text
+runner=lab-docker
+ID=alpine
+clean container
+```
+
+- `runner=lab-docker` 是建立 runner 時輸入的說明，代表 job 由你的 runner 執行。
+- `ID=alpine` 來自 job 容器的 `/etc/os-release`，也就是註冊時指定的 `alpine:3.22`。
+- 第二次仍然印出 `clean container`。第一次建立的 `/left-behind` 只在第一個 job 的容器中，第二個 job 使用另一個容器。
 
 ## 清理
 
-後續練習會繼續使用這個 runner 與容器。完成全部練習後再執行下列清理。
+:::caution[要繼續做練習 2 到 6 時先不要清理]
+練習 2 使用練習專案與 `~/runner-lab`，練習 3 到 6 還使用這個 runner 與 `gitlab-runner` 容器。完成它們之後再執行本節。
+:::
+
+取消註冊，再刪除容器，設定與本機的 clone:
+
+{/* lab: id=cleanup-runner */}
 
 ```sh
 docker exec gitlab-runner gitlab-runner unregister --all-runners
 docker rm -f gitlab-runner
 sudo rm -rf /srv/gitlab-runner
+cd ~ && rm -rf ~/runner-lab
 ```
 
-最後在 GitLab 中刪除練習建立的所有 runner。
+刪除 runner 建立的 Docker volume 與這個練習拉取的映像檔。label 會選到這台 VM 上所有 runner 的 volume:
 
-參考: [Run GitLab Runner in a container](https://docs.gitlab.com/runner/install/docker/)，[Registering runners](https://docs.gitlab.com/runner/register/)。
+{/* lab: id=cleanup-docker */}
+
+```sh
+docker volume ls --quiet --filter label=com.gitlab.gitlab-runner.managed=true | xargs -r docker volume rm
+docker image ls --format '{{.Repository}}:{{.Tag}}' | grep gitlab-runner-helper | xargs -r docker image rm
+docker image rm alpine:3.22 gitlab/gitlab-runner:v19.5.3
+```
+
+`unregister` 只移除 runner manager，不刪除 GitLab 中的 runner ([gitlab-runner unregister](https://docs.gitlab.com/runner/commands/#gitlab-runner-unregister))。在 **Settings** > **CI/CD** > **Runners** 刪除 `lab-docker`，讓 token 失效。練習專案不再使用時，在 GitLab 刪除它。
+
+{/* lab: hook=delete-runner name=lab-docker */}
 
 ## 延伸挑戰
 
-- 把 `gitlab/gitlab-runner:latest` 換成固定版本的 tag，並寫一個升級 runner 的步驟，確保升級後設定仍然存在。
-- 修改 job 的 `tags` 為 `other`，觀察 job 的狀態與 GitLab 顯示的訊息。
-- 用 Runners API 建立 runner，取代步驟 2 的 UI 操作。
+- 刪除 `gitlab-runner` 容器，再以同一個指令重建它。不重新註冊，確認 `hello` 仍然成功。
+- 把 job 的 `tags` 改為 `[other]`，觀察 job 的狀態與 GitLab 顯示的訊息。
+- 用 [API](https://docs.gitlab.com/api/users/#create-a-runner-linked-to-a-user) 建立 runner，取代網頁介面的步驟。

@@ -1,58 +1,123 @@
 ---
 title: "練習 2: shell executor 與狀態殘留"
-description: 以 Linux 套件安裝 runner 並使用 shell executor，觀察建置目錄，執行身分與 job 之間的狀態殘留。
+description: 以 Linux 套件安裝 runner 並使用 shell executor，觀察執行帳號，建置目錄與 job 之間的狀態殘留。
 sidebar:
   label: "2. shell executor"
   order: 2
+lab:
+  env: gitlab-docker
+  versions: [docker, gitlab]
+  requires:
+    - ci/gitlab-runner/labs/01-register-runner
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，GitLab 19.5.3，2026-12-26，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
 :::
+
+shell executor 以同一個主機帳號執行所有的 job，所以一個 job 能改變下一個 job 的環境。這個練習讓第一個 job 修改 `~/.profile`，再看第二個 job 不需要做任何事就取得它設定的變數。
 
 ## 目標
 
 完成後你能:
 
 - 以 Linux 套件安裝 runner，並註冊 shell executor。
-- 說出 shell executor 的執行身分，建置目錄與快取目錄。
-- 示範為什麼 shell executor 不適合不可信任的專案。
+- 說出 shell executor 的執行帳號與建置目錄。
+- 示範一個 job 如何影響後面的 job，並說明為什麼只能讓信任的專案使用這種 runner。
 
 ## 先決條件
 
-- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/) 的練習專案。
-- 一台可以拋棄的 Debian 或 Ubuntu VM。不要在個人電腦或正式主機上做這個練習。
+- 完成 [練習 1](/handbook/zh-tw/ci/gitlab-runner/labs/01-register-runner/) 的步驟，使用同一個練習專案與 `~/runner-lab`。
+- 一台可以拋棄的 Debian 或 Ubuntu VM，裝有 `curl`，你有 `sudo` 權限。可以使用練習 1 的 VM。使用另一台時，還要安裝 `git`，並把練習專案 clone 到 `~/runner-lab`。在同一台 VM 上，套件的設定在 `/etc/gitlab-runner`，容器的設定在 `/srv/gitlab-runner/config`，兩個 runner 互不影響。
+
+:::danger[不要使用想保留的主機]
+job 的指令直接在主機上執行，能讀取 `gitlab-runner` 帳號讀得到的所有檔案。安裝套件也會刪除主機上所有沒有使用的 Docker 自訂網路，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/#安裝)。
+:::
 
 ## 步驟
 
 <Steps>
-  1. 在 VM 上安裝 runner:
+  1. 設定 GitLab 的網址，並在同一個 shell 中執行之後的指令。使用 GitLab.com 時填入 `https://gitlab.com`。之後的預期輸出中，`…` 代表省略的文字:
+
+     {/* lab: id=variables replace="https://gitlab.example.com http://gitlab.example.com" */}
 
      ```sh
-     curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
-     less script.deb.sh
-     sudo bash script.deb.sh
-     sudo apt install gitlab-runner
+     GITLAB_URL="https://gitlab.example.com"
      ```
 
-  2. 在練習專案中建立新的 project runner，tags 填入 `lab,shell`，說明填入 `lab-shell`，複製 token。
+  2. 下載套件庫設定腳本，看它會改動什麼:
 
-  3. 註冊 shell executor:
+     {/* lab: id=script */}
 
      ```sh
-     read -rs RUNNER_TOKEN
-     sudo gitlab-runner register \
+     curl --fail --location "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" --output ~/script.deb.sh
+     grep -nE 'apt-get install|_url=|source_file=|keyring_dir=' ~/script.deb.sh
+     ```
+
+     確認之後，執行它並安裝 runner:
+
+     {/* lab: id=install */}
+
+     ```sh
+     sudo bash ~/script.deb.sh
+     sudo apt-get install -y gitlab-runner=19.5.3-1 gitlab-runner-helper-images=19.5.3-1
+     ```
+
+     GitLab 是其他版本時，換成 major 與 minor 版本相同的套件。`apt-cache madison gitlab-runner` 列出可以安裝的版本。
+
+  3. 套件建立了 `gitlab-runner` 帳號，之後的 job 都以它執行。查看它的群組與家目錄:
+
+     {/* lab: id=account */}
+
+     ```sh
+     id gitlab-runner
+     sudo ls -A /home/gitlab-runner
+     ```
+
+     ```text
+     uid=…(gitlab-runner) gid=…(gitlab-runner) groups=…(gitlab-runner)
+     ```
+
+     系統分配的編號在每台主機不同。家目錄是空的，所以第二行指令沒有輸出。
+
+     不要把這個帳號加入 `docker` 群組，否則每個 job 都能取得主機的 root 權限 ([Manage Docker as a non-root user](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user))。
+
+  4. 在練習專案建立另一個 project runner，方式與練習 1 相同。在 **Tags** 輸入 `lab,shell`，不要選擇 **Run untagged**，在 **Runner description** 輸入 `lab-shell`，再複製 token。
+
+     {/* lab: hook=create-runner name=lab-shell tags=lab,shell secret=lab-shell */}
+
+  5. 單獨執行下列指令，貼上 token 再按 Enter:
+
+     {/* lab: id=token stdin=@secret:lab-shell */}
+
+     ```sh
+     read -rs CI_SERVER_TOKEN && export CI_SERVER_TOKEN
+     ```
+
+  6. 註冊 shell executor。`--preserve-env` 讓 `sudo` 傳遞這個環境變數，token 不會出現在指令參數中:
+
+     {/* lab: id=register */}
+
+     ```sh
+     sudo --preserve-env=CI_SERVER_TOKEN gitlab-runner register \
        --non-interactive \
-       --url "https://gitlab.com/" \
-       --token "$RUNNER_TOKEN" \
-       --executor "shell" \
-       --description "lab-shell"
-     unset RUNNER_TOKEN
+       --url "$GITLAB_URL" \
+       --executor shell \
+       --description lab-shell
+     unset CI_SERVER_TOKEN
      ```
 
-  4. 把 `.gitlab-ci.yml` 改成兩個依序執行的 job。第一個 job 在建置目錄外留下一個檔案，第二個 job 讀取它:
+     ```text
+     Verifying runner... is valid …
+     Runner registered successfully. …
+     Configuration (with the authentication token) was saved in "/etc/gitlab-runner/config.toml"
+     ```
+
+  7. 把練習專案的 `.gitlab-ci.yml` 換成兩個依序執行的 job:
+
+     {/* lab: file=/home/lab/runner-lab/.gitlab-ci.yml */}
 
      ```yaml title=".gitlab-ci.yml"
      stages:
@@ -62,44 +127,93 @@ import { Steps } from '@astrojs/starlight/components';
      leave-state:
        stage: first
        tags: [lab, shell]
+       timeout: 5 minutes
        script:
-         - id
+         - echo "account=$(id -un)"
          - pwd
-         - echo "left by job $CI_JOB_ID" > /tmp/lab-shell-state
-         - echo 'export LAB_INJECTED=1' >> ~/.bashrc
+         - echo "left by an earlier job" >/tmp/lab-shell-state
+         - echo "export LAB_INJECTED=1" >>~/.profile
 
      read-state:
        stage: second
        tags: [lab, shell]
+       timeout: 5 minutes
        script:
          - cat /tmp/lab-shell-state
-         - grep LAB_INJECTED ~/.bashrc
-         - ls ~/builds
+         - echo "LAB_INJECTED=$LAB_INJECTED"
      ```
 
-  5. 推送並等待 pipeline 完成。
+     `read-state` 沒有設定 `LAB_INJECTED`，也沒有讀取 `~/.profile`。
+
+  8. commit 到 `main` 並推送，等待兩個 job 都成功。
+
+     {/* lab: hook=pipeline id=state ci=/home/lab/runner-lab/.gitlab-ci.yml jobs="leave-state:success|read-state:success" */}
 </Steps>
 
 ## 確認結果
 
-- `id` 的輸出類似 `uid=999(gitlab-runner)`，括號中是 `gitlab-runner`，不是 root。
-- `pwd` 顯示建置目錄位於 `/home/gitlab-runner/builds/` 下。
-- `read-state` 成功讀到 `left by job` 與 `LAB_INJECTED`。這證明前一個 job 可以影響下一個 job，包括修改 shell 的啟動設定。
-- 在 VM 上執行 `sudo ls /home/gitlab-runner/builds`，可以看到所有專案的原始碼都留在主機上。
+`leave-state` 的 log 印出執行帳號，接著是以 `/home/gitlab-runner/builds/` 開頭的建置目錄。job 不是以 root 執行，但所有專案的 job 都使用這個帳號:
+
+{/* lab: hook=pipeline id=leave-state-log last=yes job=leave-state trace="account=gitlab-runner" */}
+
+```text
+account=gitlab-runner
+```
+
+`read-state` 的 log 印出前一個 job 留下的內容:
+
+{/* lab: hook=pipeline id=read-state-log last=yes job=read-state trace="left by an earlier job|LAB_INJECTED=1" */}
+
+```text
+left by an earlier job
+LAB_INJECTED=1
+```
+
+第一行證明建置目錄以外的檔案會留給下一個 job。第二行的影響更大: shell executor 以 login shell 執行 job，先讀取 `~/.profile` 這類設定檔 ([Shell profile loading](https://docs.gitlab.com/runner/shells/#shell-profile-loading))，所以前一個 job 寫入的指令會在後面每個 job 中執行。寫入的內容可以是任何指令，不限於設定變數，而且後面的 job 可能屬於另一個專案。
+
+pipeline 結束後，這些檔案與專案的原始碼仍然在主機上:
+
+{/* lab: id=left-on-host */}
+
+```sh
+cat /tmp/lab-shell-state
+sudo cat /home/gitlab-runner/.profile
+sudo find /home/gitlab-runner/builds -name .gitlab-ci.yml
+```
+
+```text
+left by an earlier job
+export LAB_INJECTED=1
+/home/gitlab-runner/builds/…/.gitlab-ci.yml
+```
+
+`…` 代表省略的 runner 代碼與專案路徑。
+
+因此官方文件只建議在自己信任的主機上，為信任的使用者執行 shell executor ([Security](https://docs.gitlab.com/runner/executors/shell/#security))。練習 1 的 Docker executor 為每個 job 建立新的容器，job 寫入容器的檔案不會留下。
 
 ## 清理
 
+取消註冊，移除套件，再刪除套件留下的帳號，設定與 job 留下的檔案。job 的 login shell 讓 systemd 為這個帳號啟動了使用者服務，要先停止它，否則 `userdel` 以 `user gitlab-runner is currently used by process` 失敗。`userdel --remove` 同時刪除家目錄中的 `.profile` 與 `builds`:
+
+{/* lab: id=cleanup */}
+
 ```sh
-sudo sed -i '/LAB_INJECTED/d' /home/gitlab-runner/.bashrc
-sudo rm -f /tmp/lab-shell-state
-sudo gitlab-runner unregister --name "lab-shell"
+sudo gitlab-runner unregister --name lab-shell
+sudo apt-get purge -y gitlab-runner gitlab-runner-helper-images
+sudo systemctl stop "user@$(id -u gitlab-runner).service"
+sudo userdel --remove gitlab-runner
+sudo rm -rf /etc/gitlab-runner /tmp/lab-shell-state
+sudo rm -f /etc/apt/sources.list.d/runner_gitlab-runner.list /etc/apt/keyrings/runner_gitlab-runner-archive-keyring.gpg
+rm -f ~/script.deb.sh
 ```
 
-在 GitLab 中刪除 `lab-shell` runner。不再需要時直接刪除整台 VM。
+在 GitLab 的 **Settings** > **CI/CD** > **Runners** 刪除 `lab-shell`，讓 token 失效。
 
-參考: [Install GitLab Runner using the official repositories](https://docs.gitlab.com/runner/install/linux-repository/)，[Shell executor](https://docs.gitlab.com/runner/executors/shell/)。
+{/* lab: hook=delete-runner name=lab-shell */}
+
+保留 `lab-docker` runner，`gitlab-runner` 容器與 `~/runner-lab`，後面的練習會使用它們。
 
 ## 延伸挑戰
 
-- 在 `config.toml` 的 `[[runners]]` 中加入 `FF_ENABLE_JOB_CLEANUP=1` 的 `environment` 設定，重新執行 pipeline，比較 `ls ~/builds` 的結果。哪些殘留仍然存在?
-- 寫一份簡短的評估: 在什麼條件下你會允許團隊使用 shell executor? 對照 [安全強化](/handbook/zh-tw/ci/gitlab-runner/guides/security/) 的建議。
+- 在 `config.toml` 的 `[[runners]]` 啟用 [`FF_ENABLE_JOB_CLEANUP`](https://docs.gitlab.com/runner/configuration/feature-flags/)，再執行一次 pipeline。哪些殘留消失，哪些仍然存在?
+- 列出你會允許團隊使用 shell executor 的條件，再與 [安全強化](/handbook/zh-tw/ci/gitlab-runner/guides/security/) 的建議比較。
