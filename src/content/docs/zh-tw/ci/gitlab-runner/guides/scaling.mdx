@@ -7,70 +7,140 @@ sidebar:
 ---
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+依官方文件核對: GitLab Runner 19.5.3，2026-12-26，未實機執行: 自動擴展需要雲端帳號
 :::
 
-runner 能同時執行多少 job，由 `config.toml` 中的三個設定共同決定。設錯其中一個，最常見的結果是 job 一直 pending，或主機資源被耗盡。
+`config.toml` 沒有寫 `concurrent` 時，runner manager 一次只執行一個 job，其他 job 都停在 pending。提高它的代價是 job 開始爭用同一台主機的 CPU，記憶體與磁碟。主機放不下時才需要更多機器，代價變成多台主機的 cache 與設定要保持一致，或是一個要付費與維護的雲端機器群組。
+
+所以先依主機的資源決定 `concurrent`，再決定要不要擴展。pending 的原因是 tags 不符，或是沒有可用的 runner 時，這些設定都沒有幫助，見 [監控與疑難排解](/handbook/zh-tw/ci/gitlab-runner/guides/monitoring-troubleshooting/)。
+
+## 先決條件
+
+- 一個已經註冊的 runner，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- 能修改 runner 主機上的 `config.toml`。以 root 執行的 runner 使用 `/etc/gitlab-runner/config.toml`。
+- 自動擴展另外需要雲端帳號或 Kubernetes 叢集。
 
 ## 三個併發設定
 
+併發數是同時執行的 job 數。
+
 | 設定 | 位置 | 預設 | 意義 |
 | --- | --- | --- | --- |
-| `concurrent` | 全域 | 必填，不能為 `0` | 整個 runner manager 同時執行的 job 上限，涵蓋所有 `[[runners]]` |
-| `limit` | `[[runners]]` | `0`，不限制 | 這個 runner 設定同時執行的 job 上限 |
-| `request_concurrency` | `[[runners]]` | `1` | 這個 runner 設定同時向 GitLab 發出的取 job 請求數 |
+| `concurrent` | 全域 | `1`，不能設為 `0` | 這個 runner manager 同時執行的 job 上限，涵蓋所有 `[[runners]]` |
+| `limit` | `[[runners]]` | `0`，不限制 | 這個 `[[runners]]` 同時執行的 job 上限 |
+| `request_concurrency` | `[[runners]]` | `1` | 這個 `[[runners]]` 同時向 GitLab 發出的取 job 請求數上限 |
 
-實際能同時執行的 job 數是 `concurrent` 與各 runner 的 `limit` 中較小的那個。例如下列設定最多同時執行 6 個 job，其中 docker runner 最多 4 個，shell runner 最多 2 個:
+每個 `[[runners]]` 不超過自己的 `limit`，全部加起來不超過 `concurrent`。下列設定中兩個 `limit` 的總和是 8，但主機最多同時執行 6 個 job:
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 concurrent = 6
 
 [[runners]]
-  name = "docker-runner"
+  name = "docker-build"
   executor = "docker"
   limit = 4
   request_concurrency = 2
 
 [[runners]]
-  name = "shell-runner"
-  executor = "shell"
-  limit = 2
+  name = "docker-test"
+  executor = "docker"
+  limit = 4
+  request_concurrency = 2
 ```
 
-- `concurrent` 小於所有 `limit` 的總和時，各 runner 設定會互相競爭 `concurrent` 的名額。
-- `request_concurrency` 大於 `1` 可以讓 job 較多時更快取得新 job，但會增加對 GitLab 的請求量。job 很多卻一直 pending 時，可以觀察 `gitlab_runner_request_concurrency_exceeded_total` 指標再調整。
-- 修改 `config.toml` 後 runner 會自動重新載入設定，不需要重新啟動服務。全域的 `listen_address` 與 `[session_server]` 區段例外，修改後需要重新啟動。
+`docker-build` 執行 4 個 job 時，`docker-test` 只剩 2 個名額。需要為某個 runner 保留名額時，降低其他 runner 的 `limit`，讓總和不超過 `concurrent`。
 
-設定的完整說明請參考 [Advanced configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/)。
+`limit` 由每個 runner manager 各自計算。兩台主機使用同一個 token，各自設定 `limit = 4` 時，合計最多 8 個 job。
+
+設定的完整說明見 [The global section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-global-section) 與 [The `[[runners]]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runners-section)。
+
+### request_concurrency 與 long polling
+
+GitLab 啟用 long polling 時，取 job 的請求會停留一段時間，等待新的 job，GitLab 文件的範例是 50 秒。`request_concurrency` 是 `1` 時，這段時間內這個 `[[runners]]` 不能發出第二個請求，job 因此延後開始。runner 偵測到這類設定時，在記錄中印出下列警告，並附上建議的值:
+
+```text
+CONFIGURATION: Long polling issues detected.
+```
+
+下列三種設定會觸發警告 ([Long polling issues](https://docs.gitlab.com/runner/configuration/advanced-configuration/#long-polling-issues)):
+
+- `concurrent` 小於 `[[runners]]` 的數量。
+- `request_concurrency` 是 `1`。
+- `limit` 是 `1` 或 `2`，而且 `request_concurrency` 是 `1`。
+
+`request_concurrency` 是上限，不是固定的請求數。預設啟用的 `FF_USE_ADAPTIVE_REQUEST_CONCURRENCY` 依取得 job 的成功率，在 1 與這個上限之間調整實際的請求數 ([Feature flags](https://docs.gitlab.com/runner/configuration/feature-flags/))。
+
+指標 `gitlab_runner_request_concurrency_exceeded_total` 計算超過上限的請求。沒有 job 時，停留中的請求也占用名額，這個計數仍然會增加，所以只在 job 同時停在 pending 時才提高 `request_concurrency`。
 
 ## 決定 concurrent 的值
 
-先估算單一 job 需要的資源，再除以主機的可用資源。例如一台 8 vCPU，16 GB 記憶體的主機，典型 job 需要 2 vCPU 與 3 GB 記憶體，`concurrent` 設為 4 比較安全，並保留資源給 Docker daemon 與作業系統。
+以單一 job 的上限估算，不要以平均值估算，因為最壞的情況是每個 job 都用到上限。一台 8 vCPU，16 GB 記憶體的主機，每個 job 需要 2 vCPU 與 3 GB 記憶體時，`concurrent = 4` 最多用掉 8 vCPU 與 12 GB。記憶體還留 4 GB 給 Docker daemon 與作業系統，CPU 則全部用完。
 
-Docker 與 Kubernetes executor 可以限制每個 job 的資源，讓估算更可靠:
+Docker executor 預設不限制 job 的資源，一個 job 就能讓這個估算失效。把估算的值寫成上限:
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 [runners.docker]
   cpus = "2"
   memory = "3g"
+  service_cpus = "1"
+  service_memory = "1g"
 ```
+
+`cpus` 與 `memory` 不包括 service 容器。service 使用 `service_cpus` 與 `service_memory`，每個 service 各自計算 ([The `[runners.docker]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersdocker-section))。job 帶一個這樣的 service 時，每個 job 要算 3 vCPU 與 4 GB，上面的主機就只能用 `concurrent = 2`。
+
+Kubernetes executor 以 `cpu_request`，`memory_request`，`cpu_limit` 與 `memory_limit` 設定 build 容器的資源，見 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。shell executor 沒有對應的設定 ([The `[[runners]]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runners-section))。
+
+## 套用與確認
+
+runner 每 3 秒檢查 `config.toml` 是否修改過，並自動重新載入。[下列設定](https://docs.gitlab.com/runner/configuration/advanced-configuration/) 例外:
+
+| 設定 | 修改後 |
+| --- | --- |
+| `listen_address` | 重新啟動 runner |
+| `[session_server]` | 可能需要重新啟動 runner |
+| `[runners.autoscaler]` | 不會重新載入，`[[runners.autoscaler.policy]]` 除外 |
+
+新的設定檔無法解析時，執行中的 runner 繼續使用舊的設定，job 照常執行，所以錯誤不容易發現。每次修改後以 `verify` 載入一次設定檔:
+
+```sh
+sudo gitlab-runner verify
+```
+
+runner 在容器中執行時，在容器內執行相同的指令，例如 `docker exec gitlab-runner gitlab-runner verify`。
+
+設定了 `listen_address` 時，比較 `gitlab_runner_jobs` 與 `gitlab_runner_concurrent`，`gitlab_runner_limit` 兩個指標。執行中的 job 數長時間等於上限，而且還有 job 停在 pending，才代表容量不足 ([Monitoring runners](https://docs.gitlab.com/runner/fleet_scaling/#monitoring-runners))。
 
 ## 擴展方式
 
-| 方式 | 作法 | 適用情境 | 限制 |
+| 方式 | 作法 | 前提 | 代價 |
 | --- | --- | --- | --- |
-| 垂直擴展 | 換更大的主機，提高 `concurrent` | 負載穩定，job 數量可預測 | 單點故障，閒置時浪費資源 |
-| 水平擴展 | 多台主機註冊同一個 runner 或不同 runner | 需要高可用，負載中等 | 需要分散式快取，主機數固定 |
-| 自動擴展 | Docker Autoscaler，Instance executor 或 Kubernetes executor | 負載變化大，雲端環境 | 設定較複雜，啟動新機器有延遲 |
+| 垂直擴展 | 換更大的主機，提高 `concurrent` | 一台主機放得下尖峰的 job | 主機故障時所有 job 停止，離峰時資源閒置 |
+| 水平擴展 | 在多台主機上執行 runner manager | 主機數固定，尖峰可以預測 | 每台主機的 `config.toml` 要保持一致，本機的 cache 不共用 |
+| 自動擴展 | Docker Autoscaler，Instance 或 Kubernetes executor | 雲端帳號或 Kubernetes 叢集 | 沒有閒置的機器時，job 要等新機器啟動 |
 
-- 水平擴展時，同一個 runner authentication token 可以部署到多台主機，GitLab 會把每台主機視為該 runner 的一個 manager。
-- 多台主機之間的快取不會自動共享，需要設定 [分散式快取](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
-- 自動擴展的細節請參考 [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/) 與 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。
+負載穩定的單一團隊使用垂直擴展就夠了。需要在一台主機維護時繼續執行 job，就至少使用兩台。離峰與尖峰的 job 數差距大到閒置主機的費用高於維護自動擴展的成本時，才使用自動擴展。
+
+### 水平擴展
+
+同一個 runner authentication token 可以用在多台主機。GitLab 把它們顯示成同一個 runner，以 `system_id` 區分每個 runner manager，tags 與其他設定只需要在 GitLab 維護一份 ([Reusing a runner configuration](https://docs.gitlab.com/runner/fleet_scaling/#reusing-a-runner-configuration))。以映像檔複製主機時，不要把 `config.toml` 旁邊的 `.runner_system_id` 放進映像檔，否則 GitLab 分不出是哪一台主機執行了 job。
+
+- runner 取得 job 後立刻再取下一個，直到達到上限，所以 job 可能集中在其中一台。`[[runners]]` 的 `strict_check_interval = true` 讓 runner 遵守 `check_interval`，job 分布較平均，代價是 job 可能等得更久 ([How `check_interval` works](https://docs.gitlab.com/runner/configuration/advanced-configuration/#how-check_interval-works))。
+- 每台主機的 cache 是分開的。job 換到另一台主機時沒有 cache 可用，除非設定 [分散式 cache](/handbook/zh-tw/ci/gitlab-runner/guides/cache-artifacts/)。
+
+### 自動擴展
+
+使用 Docker Autoscaler 或 Instance executor 時，`concurrent` 設為 `max_instances` 乘以 `capacity_per_instance`。設得更小時，有些機器永遠用不到。每個 `[[runners]]` 要有自己的雲端機器群組，共用時多個 runner manager 會發出互相衝突的擴展指令 ([Docker Autoscaler executor](https://docs.gitlab.com/runner/executors/docker_autoscaler/#dedicated-autoscaling-groups-for-each-runner-configuration))。
+
+機器的容量，重複使用次數與閒置數量見 [Docker Autoscaler 與 Instance executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)，在叢集中執行見 [Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/)。
 
 ## 常見問題
 
-**job 一直 pending，但 runner 是 online**: 先確認 tags 是否符合。tags 正確時，檢查 runner 是否已經達到 `concurrent` 或 `limit` 上限，可以在 runner 主機上用 `journalctl --unit=gitlab-runner.service` 查看是否有正在執行的 job。
+### runner 是 online，job 仍然 pending
 
-**提高 concurrent 後沒有變快**: 瓶頸可能在主機的 CPU，磁碟 I/O 或網路。觀察主機資源使用率，必要時改用水平或自動擴展。
+先比對 job 與 runner 的 tags。tags 相符時，在 runner 主機以 `sudo journalctl --unit=gitlab-runner.service` 找前面的 long polling 警告，並確認執行中的 job 數是否已經達到 `concurrent` 或 `limit`。
 
-**job 開始前等待很久**: 檢查 `check_interval` 是否被設成很大的值，以及 runner 記錄中是否出現 long polling 相關的警告。
+`check_interval` 也會延後 job。它的預設值是 3 秒，由所有 `[[runners]]` 分攤: 設為 10 秒並有兩個 `[[runners]]` 時，runner 每 5 秒輪流替其中一個發出請求。
+
+### 提高 concurrent 之後，pipeline 沒有變快
+
+更多 job 同時執行，但每個 job 分到的 CPU 與磁碟 I/O 變少。比較提高前後單一 job 的執行時間: 變長代表主機已經是瓶頸，把 `concurrent` 調回去，再改用更大的主機或更多台主機。

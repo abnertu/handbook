@@ -7,68 +7,128 @@ sidebar:
 ---
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5，2026-11-12，未實機執行: 尚未以 lab 工具執行
+依官方文件核對: GitLab Runner 19.5.3，2026-12-26，未實機執行: 政策建議，沒有單一可執行的流程
 :::
 
-runner 執行的是任何有權限推送程式碼的人所寫的腳本。安全設計的前提是: job 中的程式碼可能是惡意的，runner 要限制它能接觸到的主機，網路與憑證。
+能推送程式碼到專案的人，就能讓 runner 執行任意指令。GitLab 的文件以 Developer 角色為界線: 有這個角色的人就可能危害 runner 所在的環境，不論是否有意 ([Security for self-managed runners](https://docs.gitlab.com/runner/security/))。所以 runner 的設定要假設 job 的內容不可信任，限制它接觸得到的主機，網路與憑證。
+
+每一層隔離都有代價: 依信任等級拆開 runner 需要更多主機，每個 job 使用新的 VM 要等機器啟動，限制映像檔會擋下原本能執行的 job。只有自己能推送的專案，主機上也沒有其他服務或憑證時，一個非 privileged 的 Docker executor 就夠了。多個專案共用 runner，或 job 拿得到部署憑證時，才值得付出其他代價。
+
+## 先分開信任等級
+
+一個 job 帶著哪些 secret，由誰啟動，在 GitLab 端決定，見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。runner 端要做的是讓不同信任等級的 job 不在同一台主機上執行:
+
+- 執行外部貢獻者程式碼的 runner，不要與持有部署憑證的 runner 共用主機。
+- 部署用的 runner 在 GitLab 勾選 **Protected**，只執行 protected 分支與 protected tag 的 job ([Prevent runners from revealing sensitive information](https://docs.gitlab.com/ci/runners/configure_runners/#prevent-runners-from-revealing-sensitive-information))。
+- 專案專用的 runner 勾選 **Lock to current projects**，避免它被啟用到其他專案 ([Prevent a project runner from being enabled for other projects](https://docs.gitlab.com/ci/runners/runners_scope/#prevent-a-project-runner-from-being-enabled-for-other-projects))。
+
+tags 不是安全設定。能修改 `.gitlab-ci.yml` 的人可以寫上任何 tag，所以只靠 tag 不能阻止功能分支的 job 使用部署用的 runner。
 
 ## 各 executor 的風險
 
-| executor | 隔離程度 | 主要風險 |
+| executor | job 之間的界線 | job 能接觸到的東西 |
 | --- | --- | --- |
-| shell | 無，job 直接在主機上執行 | job 可以讀取主機上 `gitlab-runner` 使用者能讀的所有檔案，前一個 job 可以留下惡意檔案 |
-| docker | 容器隔離 | 在非 privileged 模式下可視為安全。privileged 模式或掛載 Docker socket 會讓 job 取得主機控制權 |
-| kubernetes | Pod 隔離 | privileged 容器，`hostPath` 掛載與過大的 service account 權限 |
-| docker-autoscaler，instance | 每個 job 可以使用全新的 VM | 機器重複使用時，前一個 job 可能影響下一個 job |
+| shell | 沒有，所有 job 使用同一個帳號 | 這個帳號能讀寫的所有檔案，包括其他專案的程式碼與 `~/.profile` |
+| docker | 每個 job 有自己的容器。持久的 volume 依專案，同時執行的編號與是否為 protected ref 分開 | 主機的 kernel，主機上已有的映像檔 (`pull_policy` 不是 `always`，或以 digest 指定時)，以及預設 bridge 網路上的其他容器 |
+| kubernetes | 每個 job 一個 Pod | 節點的 kernel，叢集的網路 ([預設沒有隔離](https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-two-sorts-of-pod-isolation))，以及 [Pod 的 service account](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/#權限與安全) 的權限 |
+| docker-autoscaler，instance | `max_use_count = 1` 與 `capacity_per_instance = 1` 時，每個 job 一台 VM | 這台 VM，它連得到的網路，以及沒有限制時的雲端 metadata 端點。提高其中一個值時，job 就會接觸到其他 job 用過或正在用的機器 |
 
-官方對 shell executor 的說明是: 執行 job 會對 runner 主機與網路帶來高度安全風險，只用於可信任的建置。詳細說明請參考 [Security for self-managed runners](https://docs.gitlab.com/runner/security/)。
+shell executor 只用於可信任的建置。它的 job 能竊取同一台主機上其他專案的程式碼 ([Usage of Shell executor](https://docs.gitlab.com/runner/security/#usage-of-shell-executor))，寫入 `~/.profile` 的內容也會在下一個 job 的 login shell 中執行，見 [練習 2](/handbook/zh-tw/ci/gitlab-runner/labs/02-shell-executor/)。
+
+Docker executor 在非 privileged 模式下，由 namespaces，減少過的 capabilities，seccomp 以及發行版的 LSM (例如 AppArmor) 把 job 和主機分開，見 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)。官方文件認為這個模式可以視為安全，並建議以非 root 使用者執行 job，同時在容器中停用 sudo，或以 `cap_drop` 移除 `SETUID` 與 `SETGID` ([Usage of Docker executor](https://docs.gitlab.com/runner/security/#usage-of-docker-executor))。Docker daemon 仍然以 root 執行。要讓逃脫容器的 job 只取得一般帳號的權限，改用 [rootless Podman](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)。
+
+預設 bridge 網路上的容器可以互相連線 ([Docker 的 bridge 網路](https://docs.docker.com/engine/network/drivers/bridge/#differences-between-user-defined-bridges-and-the-default-bridge))，所以同時執行的 job 連得到彼此的 service。啟用 `FF_NETWORK_PER_BUILD` 後，每個 job 使用自己的網路 ([Create a network for each job](https://docs.gitlab.com/runner/executors/docker/#create-a-network-for-each-job))。
 
 ## privileged 模式
 
-`privileged = true` 讓 build 容器與所有 service 容器取得主機的完整權限，等於關閉容器的安全機制。Docker-in-Docker 需要 privileged 模式，這是它最大的代價。容器的安全機制由哪些 kernel 功能組成，見 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)。
+`privileged = true` 讓 build 容器與所有 service 容器取得主機的全部 capabilities 與裝置。job 可以掛載主機的磁碟，取得主機的 root 權限，等於關閉容器的安全機制 ([Usage of Docker executor](https://docs.gitlab.com/runner/security/#usage-of-docker-executor))。Docker-in-Docker 需要這個模式。
 
-- 只在專用，短生命週期的 VM 上使用 privileged runner，例如 `max_use_count = 1` 的 Docker Autoscaler。
-- privileged runner 設為 **Protected**，只執行受保護分支的 job。
-- 不需要 Docker 時，改用 Buildah 或 BuildKit rootless 模式建置映像檔，詳見 [實作練習: 建置容器映像檔](/handbook/zh-tw/ci/gitlab-runner/labs/06-build-images/)。
+必須使用時，同時做到下列兩件事 ([Reduce the security risk of using privileged containers](https://docs.gitlab.com/runner/security/#reduce-the-security-risk-of-using-privileged-containers)):
+
+- 只在隔離且用完即丟的 VM 上執行，例如 `max_use_count = 1` 的 [Docker Autoscaler](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/)。
+- 使用專用的 runner，並勾選 **Protected**。這時能取得主機 root 權限的人，縮小到能推送或合併到 protected 分支，或能建立 protected tag 的人。
 
 ## Docker socket 綁定
 
-把 `/var/run/docker.sock` 掛載進 job 容器，可以讓 job 使用主機的 Docker daemon，不需要 privileged 模式。但 job 可以透過 socket 啟動一個掛載主機根目錄的容器，實際上取得主機 root 權限。官方文件也說明這種作法實質上關閉了容器的安全機制。dockerd 與它的 socket 為什麼等同 root 權限，見 [引擎架構](/handbook/zh-tw/containers/engines/concepts/engine-architecture/)。
+把 `/var/run/docker.sock` 掛載到 job 容器，job 就能使用主機的 Docker daemon，不需要 privileged 模式。主機並沒有因此更安全: job 可以透過 socket 啟動一個掛載主機根目錄的容器，取得主機的 root 權限，原因見 [引擎架構](/handbook/zh-tw/containers/engines/concepts/engine-architecture/)。GitLab 的文件也說明這個作法實際上關閉了容器的安全機制，job 還能刪除 runner 自己的容器 ([Known issues with Docker socket binding](https://docs.gitlab.com/ci/docker/using_docker_build/#known-issues-with-docker-socket-binding))。
 
-只有在下列條件都成立時才使用 socket 綁定:
+只有在下列條件都成立時才使用:
 
-- runner 是專案專屬的 project runner，並且鎖定在目前專案。
-- 所有能推送程式碼的人都是可信任的。
+- runner 是專案專用的 project runner，並勾選 **Lock to current projects**。
+- 所有能推送程式碼的人，本來就可以擁有這台主機的 root 權限。
 - 主機上沒有其他服務或憑證。
+
+manager 容器掛載 socket 是另一回事。以容器執行的 runner 需要它來建立 job 容器，但 job 容器拿不到，除非 `[runners.docker]` 的 `volumes` 也列出它。
+
+## 不使用 privileged 建置映像檔
+
+rootless BuildKit 與 Buildah 不需要 Docker daemon，也不需要 privileged，但在 Docker 預設的 seccomp 與 AppArmor profile 下無法執行。在 Docker Engine 26.1.5 上，下列設定實測可以建置，少表中任何一項都失敗:
+
+| 工具 | `security_opt` | 其他 |
+| --- | --- | --- |
+| `moby/buildkit:rootless` | `seccomp=unconfined`，`apparmor=unconfined` | job 變數 `BUILDKITD_FLAGS=--oci-worker-no-process-sandbox` |
+| Buildah 1.46.1 | `seccomp=unconfined`，`apparmor=unconfined` | `devices` 加入 `/dev/fuse` |
+
+Buildah 以 `STORAGE_DRIVER=vfs` 實測，沒有測試其他 storage driver。
+
+```toml title="config.toml (節錄)"
+[runners.docker]
+  privileged = false
+  security_opt = ["seccomp=unconfined", "apparmor=unconfined"]
+```
+
+與 privileged 相比，job 沒有額外的 capabilities，除了表中的 `/dev/fuse` 也沒有主機的裝置。代價是這個 runner 的每個 job 都能使用預設 profile 擋下的系統呼叫，kernel 有漏洞時更容易被利用。所以為建置使用專用的 runner 與 tag，不要在執行一般 job 的 runner 上關閉 profile。
+
+GitLab 的文件不建議使用 `seccomp=unconfined`，而是以自訂的 seccomp profile 只允許 BuildKit 需要的系統呼叫 ([BuildKit 的疑難排解](https://docs.gitlab.com/ci/docker/using_buildkit/#error-forkexec-procselfexe-operation-not-permitted))。`security_opt` 接受 `seccomp=` 加上 profile 的路徑，runner manager 讀取這個檔案，所以 manager 在容器中執行時，路徑是容器內的路徑。代價是這份 profile 要自己撰寫，並隨 BuildKit 的版本維護。
+
+建置的完整步驟見 [練習 6: 建置容器映像檔](/handbook/zh-tw/ci/gitlab-runner/labs/06-build-images/)。
 
 ## 映像檔拉取政策
 
-`pull_policy` 預設為 `always`。在共用 runner 上使用 `if-not-present` 時，一個專案拉下來的私有映像檔會留在主機上，其他專案的 job 可以不經授權直接使用它。共用 runner 請使用 `always` 或 `never`。
+`pull_policy` 的預設值是 `always`。多個專案共用的 runner 不要改成 `if-not-present`: 一個專案拉取的私有映像檔會留在主機上，沒有權限的專案只要寫出相同的名稱就能使用它。`always` 每次都向 registry 拉取，沒有權限的 job 會失敗。`never` 只允許管理者預先下載的映像檔 ([Usage of private Docker images](https://docs.gitlab.com/runner/security/#usage-of-private-docker-images-with-if-not-present-pull-policy))。
 
-用 `allowed_images` 與 `allowed_pull_policies` 限制 job 可以使用的映像檔與政策:
+`allowed_images` 與 `allowed_services` 限制 job 能使用的映像檔。兩者分開設定，只寫 `allowed_images` 時，service 仍然可以使用任何映像檔:
 
-```toml title="config.toml"
+```toml title="config.toml (節錄)"
 [runners.docker]
-  pull_policy = ["always"]
+  image = "alpine:3.22"
+  pull_policy = "always"
   allowed_images = ["registry.example.com/ci/*:*", "alpine:*", "node:*"]
-  allowed_pull_policies = ["always"]
+  allowed_services = ["postgres:*", "redis:*"]
 ```
+
+- 樣式比對的是 `.gitlab-ci.yml` 中寫的名稱，`alpine:*` 不包括 `docker.io/library/alpine:3.22`。
+- `*` 不跨越 `/`，所以 `registry.example.com/ci/*:*` 不包括 `registry.example.com/ci/tools/lint:1`。跨越多層時寫成 `registry.example.com/ci/**/*:*`。`**` 要單獨作為一層，`ci/**:*` 這種寫法與 `*` 相同 ([doublestar 的樣式](https://github.com/bmatcuk/doublestar/blob/a9ad9e0ef4d6b7e4443090e9a7201d847a881711/README.md#patterns))。
+- `image` 設定的預設映像檔一定允許，不必列出。
+- 以 digest 指定且已經在主機上的映像檔，`always` 也不會重新拉取 ([Configure how runners pull images](https://docs.gitlab.com/runner/executors/docker/#configure-how-runners-pull-images))。含有機密的映像檔仍然需要專用的 runner。
+- job 能以 `pull_policy` 關鍵字選擇的政策，預設只有 `config.toml` 中 `pull_policy` 列出的。要允許更多時才設定 `allowed_pull_policies` ([Allow Docker pull policies](https://docs.gitlab.com/runner/executors/docker/#allow-docker-pull-policies))。
 
 ## 保護憑證
 
-- 部署憑證放在 GitLab 的受保護 CI/CD 變數中，搭配 Protected runner 使用。
-- 雲端存取優先使用 OIDC (`id_tokens`) 取得短期憑證，不在 runner 主機上存放長期金鑰。
-- runner 主機的 `config.toml` 包含 runner token，權限設為只有 root 可讀。
-- 不同信任等級的專案使用不同的 runner，例如開源專案的 merge request 與內部部署 job 不共用 runner。
+runner 主機上的檔案，都可能被逃脫隔離的 job 讀取，所以主機上只留 runner 需要的憑證。
+
+- `config.toml` 含有 runner authentication token。取得它的人可以複製出一個 runner，接走原本屬於這個 runner 的 job ([Cloning a runner](https://docs.gitlab.com/runner/security/#cloning-a-runner))，連同 job 的變數。runner 建立這個檔案時權限是 `600`，已經存在的檔案則保留原本的權限 ([config.go](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/33227fd48c5b411d0b49a74e129d187728abcc3b/common/config.go))。手動建立或以設定管理工具部署時，要自己設定相同的權限與擁有者。
+- 不要在共用的 runner 主機上，以執行 runner 的帳號執行 `docker login`。這個帳號的 `~/.docker/config.json` 中的每個憑證，所有 job 都能用來拉取映像檔 ([Usage of Docker credential helpers](https://docs.gitlab.com/runner/security/#usage-of-docker-credential-helpers))。
+- 移除主機上的 SSH 金鑰與雲端金鑰。job 需要雲端權限時，以 `id_tokens` 在 job 中換取短期憑證 ([ID tokens](https://docs.gitlab.com/ci/secrets/id_token_authentication/))。
+
+token 外洩時，在 GitLab 重設它，見 [runner token](/handbook/zh-tw/ci/gitlab-runner/concepts/tokens/)。
 
 ## 網路隔離
 
-- runner 只需要連到 GitLab 與必要的套件來源，用防火牆限制出站連線。
-- 把 runner 放在獨立的網段，不要和資料庫或內部服務放在同一個網段。
-- 監控端點 `listen_address` 沒有身分驗證，只綁定在內部位址，例如 `127.0.0.1:9252`。
+job 能連到 runner 主機連得到的所有位址。把 runner 放在獨立的網段，再限制流量 ([Network segmentation](https://docs.gitlab.com/runner/security/#network-segmentation)):
 
-## 其他檢查項目
+- 只允許 runner 連出到 GitLab，registry 與必要的套件來源，不允許連到資料庫與內部服務。
+- 阻擋 runner 主機之間的流量，以及從網際網路進入的 SSH。
+- 在雲端限制 metadata 端點，避免 job 取得 VM 的雲端身分。
 
-- 共用 runner 上避免使用 `GIT_STRATEGY: fetch`，前一個 job 留下的檔案可能被下一個 job 使用。
-- 靜態主機上的 shell 或 SSH executor 可以啟用 `FF_ENABLE_JOB_CLEANUP`，在 job 結束後清理建置目錄。
-- 定期升級 runner，安全修正只會發布在受支援的版本。
+指標的 `listen_address` 沒有身分驗證 ([Configuration of the metrics HTTP server](https://docs.gitlab.com/runner/monitoring/#configuration-of-the-metrics-http-server))。`:9252` 會在所有介面監聽。Prometheus 在同一台主機時使用 `127.0.0.1:9252`，在其他主機時以防火牆只允許它連入。
+
+## 清除前一個 job 的檔案
+
+`GIT_STRATEGY` 是 `fetch` 時，runner 重複使用前一個 job 的工作目錄。能寫入這個目錄的人，可以留下程式碼讓別人的 pipeline 執行 ([Security risks when using `GIT_STRATEGY: fetch`](https://docs.gitlab.com/runner/security/#security-risks-when-using-git_strategy-fetch-on-shared-environments))。不是所有使用者都可信任時，改用 `clone`，代價是每個 job 都要重新下載 repository。job 能自己設定 `GIT_STRATEGY`，所以專案的預設值擋不住惡意的 job，還是要把這種 job 放到不重複使用的環境。
+
+使用固定主機的 runner 可以啟用 `FF_ENABLE_JOB_CLEANUP`，在每個 job 結束後清理工作目錄 ([Clean up the `.git` folder after each build](https://docs.gitlab.com/runner/security/#clean-up-the-git-folder-after-each-build))。它只處理專案的目錄，shell executor 的 job 寫到 `/tmp` 或家目錄的檔案仍然留著。
+
+## 升級
+
+GitLab 只把安全修正 backport 到目前的穩定版與前兩個每月版本 ([Maintenance policy](https://docs.gitlab.com/policy/maintenance/#patch-releases))。runner 停在更舊的版本時，就不會再收到修正，所以每個月隨 GitLab 一起升級。
