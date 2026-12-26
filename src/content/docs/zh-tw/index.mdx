@@ -1,12 +1,12 @@
 ---
 title: AbnerTu Handbook
-description: 系統化的技術手冊，從原理，操作到實作練習，一次學到專家水準。
+description: CI，容器，虛擬化與 Nix 的繁體中文技術手冊，包含概念，操作指南，參考與實作練習。
 template: splash
 hero:
   tagline: 技術手冊。從原理，操作到實作練習，系統化地學會一項技術。
   actions:
-    - text: 開始閱讀 GitLab Runner
-      link: /handbook/zh-tw/ci/gitlab-runner/
+    - text: 選擇手冊
+      link: /handbook/zh-tw/#手冊
       icon: right-arrow
     - text: 撰寫規範
       link: /handbook/zh-tw/contributing/writing-guide/
@@ -17,20 +17,34 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 ## 手冊
 
+### CI 持續整合
+
 <CardGrid>
-  <LinkCard title="CI 持續整合: CI 設定，GitLab CI 與 GitHub Actions" description="從第一個 pipeline 到 cache，信任邊界，分支與 tag 及重用設定，附 3 個實作練習。" href="/handbook/zh-tw/ci/pipeline-config/" />
+  <LinkCard title="CI 設定: GitLab CI 與 GitHub Actions" description="從第一個 pipeline 到 cache，信任邊界，分支與 tag 及重用設定，附 3 個實作練習。" href="/handbook/zh-tw/ci/pipeline-config/" />
 
-  <LinkCard title="CI 持續整合: GitLab Runner 與 Executor" description="從架構，註冊，executor 選擇到安全與擴展，附 7 個實作練習。" href="/handbook/zh-tw/ci/gitlab-runner/" />
+  <LinkCard title="GitLab Runner 與 Executor" description="從架構，註冊，executor 選擇到安全與擴展，附 7 個實作練習。" href="/handbook/zh-tw/ci/gitlab-runner/" />
+</CardGrid>
 
-  <LinkCard title="容器: 容器引擎，Docker 與 Podman" description="從 namespace 與 cgroup 到映像檔，網路，rootless 與 systemd，附 3 個實作練習。" href="/handbook/zh-tw/containers/engines/" />
+### 容器
 
-  <LinkCard title="容器: Compose，多容器應用" description="compose.yaml 的寫法，啟動順序，變數與覆寫，以及用 Podman 執行，附 1 個實作練習。" href="/handbook/zh-tw/containers/compose/" />
+<CardGrid>
+  <LinkCard title="容器引擎: Docker 與 Podman" description="從 namespace 與 cgroup 到映像檔，網路，rootless 與 systemd，附 3 個實作練習。" href="/handbook/zh-tw/containers/engines/" />
 
-  <LinkCard title="虛擬化: QEMU 與 KVM，虛擬機器" description="從 KVM 與 QEMU 的分工到 cloud-init，拋棄式 VM，網路，libvirt 與效能量測，附 3 個實作練習。" href="/handbook/zh-tw/virtualization/qemu-kvm/" />
+  <LinkCard title="Compose: 多容器應用" description="compose.yaml 的寫法，啟動順序，變數與覆寫，以及用 Podman 執行，附 1 個實作練習。" href="/handbook/zh-tw/containers/compose/" />
+</CardGrid>
 
-  <LinkCard title="Nix: Nix 基礎" description="store 與 derivation，Nix 語言，nix 指令，打包程式與寫 flake，附 2 個實作練習。" href="/handbook/zh-tw/nix/basics/" />
+### 虛擬化
 
-  <LinkCard title="Nix: Nix 進階" description="模組系統，overlay，除錯，check 與 VM 測試，CI 與 Home Manager，附 2 個實作練習。" href="/handbook/zh-tw/nix/advanced/" />
+<CardGrid>
+  <LinkCard title="QEMU 與 KVM: 虛擬機器" description="從 KVM 與 QEMU 的分工到 cloud-init，拋棄式 VM，網路，libvirt 與效能量測，附 3 個實作練習。" href="/handbook/zh-tw/virtualization/qemu-kvm/" />
+</CardGrid>
+
+### Nix
+
+<CardGrid>
+  <LinkCard title="Nix 基礎" description="store 與 derivation，Nix 語言，nix 指令，打包程式與寫 flake，附 2 個實作練習。" href="/handbook/zh-tw/nix/basics/" />
+
+  <LinkCard title="Nix 進階" description="模組系統，overlay，除錯，check 與 VM 測試，CI 與 Home Manager，附 2 個實作練習。" href="/handbook/zh-tw/nix/advanced/" />
 </CardGrid>
 
 ## 貢獻指南
@@ -53,7 +67,7 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
   </Card>
 
   <Card title="參考" icon="document">
-    完整列出設定，指令與欄位，並連到官方文件。
+    列出常用的設定，指令與欄位，並連到官方文件。
   </Card>
 
   <Card title="實作練習" icon="rocket">

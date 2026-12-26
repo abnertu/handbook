@@ -1,6 +1,6 @@
 # AbnerTu Handbook
 
-Technical handbooks in Traditional Chinese, built with Astro and Starlight.
+Technical handbooks in Traditional Chinese on CI, containers, Nix and virtual machines, built with Astro and Starlight.
 
 [![Deploy Pages](https://github.com/abnertu/handbook/actions/workflows/deploy-pages.yml/badge.svg?branch=main)](https://github.com/abnertu/handbook/actions/workflows/deploy-pages.yml?query=branch%3Amain)
 [![Node.js](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fabnertu%2Fhandbook%2Fmain%2Fpackage.json&query=%24.engines.node&label=Node.js&logo=nodedotjs&logoColor=white&color=5FA04E)](https://nodejs.org/)
@@ -13,7 +13,8 @@ The home page of the published site at <https://abnertu.github.io/handbook/>.
 ## What it does
 
 - Each handbook teaches one technology: concepts, how-to guides, reference pages and labs.
-- A prose linter checks each page against the writing guide.
+- Each guide and lab states the environment that its commands ran in, or why they did not run.
+- A prose linter checks the punctuation, the spacing and the banned phrases of each page.
 - The build rejects a broken internal link.
 - Each push to `main` runs the checks, then deploys the site to GitHub Pages.
 
@@ -69,3 +70,7 @@ Read the [writing guide](https://abnertu.github.io/handbook/zh-tw/contributing/w
 ## Deployment
 
 The `Deploy Pages` workflow builds the site with the official Astro GitHub Action. It deploys only after the checks pass.
+
+## License
+
+The code and the configuration are under [GPL-3.0-or-later](LICENSE). The handbook content under `src/content/` is under [CC-BY-SA-4.0](LICENSE-CONTENT).
