@@ -84,7 +84,7 @@ user:[4026532279]
 
 三行依序是 shell，pause 行程與容器第一個行程的 user namespace。
 
-Podman 也提供與 Docker 相容的 REST API ([`podman-system-service(1)`](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html))，但只在需要時啟動。使用者的 `podman.socket` unit 監聽 `$XDG_RUNTIME_DIR/podman/podman.sock`，安裝後預設停用。Compose 這類需要 API 的工具要先啟用它。
+Podman 也提供與 Docker 相容的 REST API ([`podman-system-service(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-system-service.1.html))，但只在需要時啟動。使用者的 `podman.socket` unit 監聽 `$XDG_RUNTIME_DIR/podman/podman.sock`，安裝後預設停用。Compose 這類需要 API 的工具要先啟用它。
 
 ## 引擎停止或重啟時
 
@@ -128,6 +128,6 @@ rootless 容器的 timer 在使用者的 systemd 中，`systemctl --user list-ti
 
 dockerd 把 API，重啟策略，健康檢查與開機啟動集中在一個行程。代價是能寫入 `/run/docker.sock` 的人等同 root，而且沒有 live-restore 時，停止 dockerd 就停止所有容器。
 
-Podman 沒有這個集中的行程，但把健康檢查與開機啟動交給 systemd: 健康檢查是使用者 systemd 中的 timer，開機啟動要靠 `podman-restart.service` 或 systemd unit。使用者的 systemd 只在登入期間執行，啟用 linger 之後才在開機時啟動並在登出後保留 ([`loginctl(1)`](https://man7.org/linux/man-pages/man1/loginctl.1.html))。所以不要在沒有 linger 的帳號上，以 rootless 容器執行需要健康檢查或開機啟動的服務。
+Podman 沒有這個集中的行程，但把健康檢查與開機啟動交給 systemd: 健康檢查是 systemd 的 timer，開機啟動要靠 `podman-restart.service` 或 systemd unit。rootless 容器與它的 timer 都在使用者的 systemd 中。使用者的 systemd 只在登入期間執行，登出後 rootless 容器與 timer 一起停止，啟用 linger 之後才在開機時啟動並在登出後保留 ([`loginctl(1)`](https://man7.org/linux/man-pages/man1/loginctl.1.html))。所以不要在沒有 linger 的帳號上，以 rootless 容器執行登出後仍要執行，需要健康檢查或開機啟動的服務。
 
 日常操作見 [執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/)。
