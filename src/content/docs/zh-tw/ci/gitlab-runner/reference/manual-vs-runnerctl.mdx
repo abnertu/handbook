@@ -1,12 +1,12 @@
 ---
 title: 手動部署與 gitlab-runnerctl 對照
-description: rootless Podman runner 的手動部署指南與 gitlab-runnerctl 0.4.6 逐項對照，以及兩者的差異與何時改用工具。
+description: rootless Podman runner 的手動部署指南與 gitlab-runnerctl v0.11.0 逐項對照，以及兩者的差異，Nacre 的宣告方式與何時改用工具。
 sidebar:
   label: 手動部署與 runnerctl
   order: 3
 ---
 
-[gitlab-runnerctl](https://github.com/abnertu/gitlab-runnerctl/tree/35589371d6dd789cc6b774e20d9f0d53911a47ff) (以下稱 runnerctl) 從每個 runner 一份 TOML 宣告建立與本手冊相同的 rootless Podman runner: 專用帳號，subordinate ID，user manager 中的 manager 容器，以及註冊。本頁以 0.4.6 版的原始碼與測試，對照 [部署](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)，[操作](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/) 與 [私有 CA](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/) 三份指南的每一項能力。
+[gitlab-runnerctl](https://github.com/abnertu/gitlab-runnerctl/tree/b3881398255e2d306bb2aeae14382c0e5a7c8dda) (以下稱 runnerctl) 從每個 runner 一份 TOML 宣告建立與本手冊相同的 rootless Podman runner: 專用帳號，subordinate ID，user manager 中的 manager 容器，以及註冊。本頁以 v0.11.0 的原始碼與測試，對照 [部署](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/)，[操作](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/) 與 [私有 CA](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/) 三份指南的每一項能力。v0.11.0 是 [Nacre](https://github.com/abnertu/nacre) v0.31.0 鎖定的版本 ([flake.lock](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/flake.lock#L33))。
 
 ## 判定
 
@@ -16,53 +16,51 @@ sidebar:
 | 手動可達成 | 本手冊為了對照 runnerctl 補進指南的程序，runnerctl 自動完成同一件事 |
 | 不涵蓋 | 只有 runnerctl 提供，本頁寫出操作者要自己負責的檢查 |
 
-依據一欄是 `lab 實測` 時，指南中對應的檢查在 lab 實測通過。是 `只以閱讀為據` 時，這一列只以 runnerctl 的原始碼與測試為據。runnerctl 也在 lab 的 Arch Linux VM 部署過一次，結果見 [差異](#差異) 的私有 CA 一列。
+依據一欄是 `lab 實測` 時，指南中對應的檢查在 lab 實測通過。是 `只以閱讀為據` 時，這一列只以 runnerctl 的原始碼與測試為據。標示 `lab 實測` 的能力，也以 runnerctl v0.11.0 在 lab 的 Arch Linux VM 執行並檢查過。
 
 ## 對照表
 
 | # | runnerctl 能力 | 判定 | 依據 | 說明章節 | runnerctl 原始碼 |
 | --- | --- | --- | --- | --- | --- |
-| P01 | `validate`: 變更主機前拒絕錯誤的宣告 | 不涵蓋，可以手動檢查 | 只以閱讀為據 | [宣告檢查](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#宣告檢查) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/model.py#L71) |
-| P02 | `plan`: 變更前列出帳號，檔案與 pending 標記的變更 | 不涵蓋 | 只以閱讀為據 | [只有 runnerctl 提供的功能](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#只有-runnerctl-提供的功能) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L795) |
-| P03 | `check`: 執行檔，aardvark-dns 版本與 cgroup v2 | 等同 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L723) |
-| P04 | 專用帳號: 密碼鎖定，沒有附加群組 | 等同 | lab 實測 | [3. 建立專用帳號](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#3-建立專用帳號) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L181) |
-| P05 | 明確分配的 subordinate ID 範圍，`/etc/subuid` 與 `/etc/subgid` 一致 | 等同 | lab 實測 | [4. 分配 subordinate ID](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#4-分配-subordinate-id) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1289) |
-| P06 | linger，user manager 與 `podman.socket` | 等同 | lab 實測 | [5. 啟動 user manager 與 Podman socket](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#5-啟動-user-manager-與-podman-socket) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L861) |
-| P07 | `concurrent = 1`，`FF_NETWORK_PER_BUILD`，socket 只掛到 manager，`privileged = false` | 等同 | lab 實測 | [7. 撰寫 runner 設定](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#7-撰寫-runner-設定) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L898) |
-| P08 | job 容器的 `cpus`，`memory` 與 `shm_size` | 等同 | lab 實測 | [確認結果](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認結果) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/model.py#L234) |
-| P09 | `allowed_images` 與 `allowed_services` | 等同 | lab 實測 | [確認映像檔限制](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認映像檔限制) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/model.py#L237) |
-| P10 | 固定版本的 manager 映像檔與漂移偵測 | 手動可達成 | lab 實測 | [檢查 manager 是否漂移](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#檢查-manager-是否漂移) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1188) |
-| P11 | 私有 CA: 主機信任清單，registry 憑證目錄與 manager 的 CA | 手動可達成 | lab 實測 | [2. 讓主機信任 CA](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/#2-讓主機信任-ca) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L592) |
-| P12 | `required_interface` 與 job 容器的 `dns` | 手動可達成 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L164) |
-| P13 | 變更前探測 GitLab | 手動可達成 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L701) |
-| P14 | 註冊時 token 不出現在指令參數，`config.toml` 權限 `600` | 等同 | lab 實測 | [9. 註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#9-註冊-runner) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1021) |
-| P15 | 重跑時只在內容改變時寫入與重新啟動 | 手動可達成 | lab 實測 | [套用設定變更](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#套用設定變更) | [test_runnerctl.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/tests/test_runnerctl.py#L703) |
-| P16 | 中斷後由 pending 標記接續 | 不涵蓋，指南附判斷表 | 只以閱讀為據 | [中斷後從哪裡重來](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來) | [inspection.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/inspection.py#L146) |
-| P17 | `verify`: 服務，socket，`gitlab-runner verify` 與暫時的 Podman 網路 | 等同 | lab 實測 | [確認結果](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認結果) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1232) |
-| P18 | `status`: 一行狀態 | 手動可達成 | lab 實測 | [檢查狀態](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#檢查狀態) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1310) |
-| P19 | `purge`: 停止並撤回 unit，保留帳號與資料 | 手動可達成 | lab 實測 | [停用 runner 並保留資料](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#停用-runner-並保留資料) | [retirement.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/retirement.py#L506) |
-| P20 | `remove`: 停止帳號的所有行程，在 GitLab 刪除 runner，刪除帳號 | 等同，移除前的拒絕條件不涵蓋 | lab 實測 | [移除 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#移除-runner) | [removal.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/removal.py#L568) |
-| P21 | 同一台主機的多個 runner: UID 與 subordinate ID 不重疊 | 等同 | lab 實測 | [在同一台主機部署第二個 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#在同一台主機部署第二個-runner) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/model.py#L204) |
-| P22 | 重新開機後服務自動恢復 | 等同 | lab 實測 | [重新開機](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#重新開機) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L861) |
-| P23 | 操作鎖與遮蔽憑證的診斷輸出 | 不涵蓋 | 只以閱讀為據 | [只有 runnerctl 提供的功能](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#只有-runnerctl-提供的功能) | [cli.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/cli.py#L110) |
+| P01 | `validate`: 變更主機前拒絕錯誤的宣告 | 不涵蓋，可以手動檢查 | 只以閱讀為據 | [宣告檢查](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#宣告檢查) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L79) |
+| P02 | `plan`: 變更前列出帳號，檔案與 pending 標記的變更 | 不涵蓋 | 只以閱讀為據 | [只有 runnerctl 提供的功能](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#只有-runnerctl-提供的功能) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1122) |
+| P03 | `check`: 執行檔，aardvark-dns 版本與 cgroup v2 | 等同 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1062) |
+| P04 | 專用帳號: 密碼鎖定，沒有附加群組 | 等同 | lab 實測 | [3. 建立專用帳號](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#3-建立專用帳號) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L266) |
+| P05 | 明確分配的 subordinate ID 範圍，`/etc/subuid` 與 `/etc/subgid` 一致 | 等同 | lab 實測 | [4. 分配 subordinate ID](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#4-分配-subordinate-id) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1623) |
+| P06 | linger，user manager 與 `podman.socket` | 等同 | lab 實測 | [5. 啟動 user manager 與 Podman socket](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#5-啟動-user-manager-與-podman-socket) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1188) |
+| P07 | `concurrent = 1`，`FF_NETWORK_PER_BUILD`，socket 只掛到 manager，`privileged = false` | 等同 | lab 實測 | [7. 撰寫 runner 設定](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#7-撰寫-runner-設定) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1231) |
+| P08 | job 容器的 `cpus`，`memory` 與 `shm_size` | 等同 | lab 實測 | [確認結果](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認結果) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L246) |
+| P09 | `allowed_images` 與 `allowed_services` | 等同 | lab 實測 | [確認映像檔限制](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認映像檔限制) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L249) |
+| P10 | 固定版本的 manager 映像檔與漂移偵測 | 手動可達成 | lab 實測 | [檢查 manager 是否漂移](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#檢查-manager-是否漂移) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1522) |
+| P11 | 私有 CA: 主機信任清單，registry 憑證目錄與 manager 的 CA | 手動可達成 | lab 實測 | [2. 讓主機信任 CA](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/#2-讓主機信任-ca) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L928) |
+| P12 | `required_interface` 與 job 容器的 `dns` | 手動可達成 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L249) |
+| P13 | 變更前探測 GitLab | 手動可達成 | lab 實測 | [2. 檢查主機與 GitLab](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#2-檢查主機與-gitlab) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1040) |
+| P14 | 註冊時 token 不出現在指令參數，`config.toml` 權限 `600` | 等同 | lab 實測 | [9. 註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#9-註冊-runner) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1354) |
+| P15 | 重跑時只在內容改變時寫入與重新啟動 | 手動可達成 | lab 實測 | [套用設定變更](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#套用設定變更) | [test_runnerctl.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/tests/test_runnerctl.py#L811) |
+| P16 | 中斷後由 pending 標記接續 | 不涵蓋，指南附判斷表 | 只以閱讀為據 | [中斷後從哪裡重來](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來) | [inspection.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/inspection.py#L175) |
+| P17 | `verify`: 服務，socket，`gitlab-runner verify` 與暫時的 Podman 網路 | 等同 | lab 實測 | [確認結果](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#確認結果) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1566) |
+| P18 | `status`: 一行狀態 | 手動可達成 | lab 實測 | [檢查狀態](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#檢查狀態) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1649) |
+| P19 | `purge`: 停止並撤回 unit，保留帳號與資料 | 手動可達成 | lab 實測 | [停用 runner 並保留資料](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#停用-runner-並保留資料) | [retirement.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/retirement.py#L528) |
+| P20 | `remove`: 停止帳號的所有行程，在 GitLab 刪除 runner，刪除帳號 | 等同，移除前的拒絕條件不涵蓋 | lab 實測 | [移除 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#移除-runner) | [removal.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/removal.py#L591) |
+| P21 | 同一台主機的多個 runner: UID 與 subordinate ID 不重疊 | 等同 | lab 實測 | [在同一台主機部署第二個 runner](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#在同一台主機部署第二個-runner) | [model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L216) |
+| P22 | 重新開機後服務自動恢復 | 等同 | lab 實測 | [重新開機](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#重新開機) | [operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1188) |
+| P23 | 操作鎖與遮蔽憑證的診斷輸出 | 不涵蓋 | 只以閱讀為據 | [只有 runnerctl 提供的功能](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/#只有-runnerctl-提供的功能) | [cli.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/cli.py#L138) |
 
 ## 差異
 
 判定為等同的列，結果相同，但寫法可能不同。下表列出兩邊會產生不同檔案或不同行為的地方。
 
-| 項目 | 指南 | runnerctl 0.4.6 |
+| 項目 | 指南 | runnerctl v0.11.0 |
 | --- | --- | --- |
-| manager 映像檔 | `docker.io/gitlab/gitlab-runner:v19.5.3`，讀者自己更新 tag | 程式內固定為 `v18.10.1`，宣告不能改 |
-| `FF_NETWORK_PER_BUILD` | `[runners.feature_flags]` 中的 `FF_NETWORK_PER_BUILD = true` | `environment = ["FF_NETWORK_PER_BUILD=1"]` |
-| `config.toml` | 保留 `gitlab-runner register` 寫入的內容 | 註冊後重寫整個檔案，只保留 runner ID，token 與 token 的日期 |
-| unit 的相依 | `After=podman.socket` 與 `Requires=podman.socket` | 另外加上 `Wants=network-online.target` 與 `After=network-online.target` ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/model.py#L310-L311)) |
-| `dns` | 設定 job 容器，網路檢查的容器以 `--dns` 使用同一個值 | 同時以 `--dns` 設定 manager 容器與驗證用的容器 |
-| 網路檢查與 `/etc/hosts` | 檢查的容器加上 `--no-hosts`，與 job 容器一樣不讀主機的 `/etc/hosts` | 驗證用的容器沒有 `--no-hosts`，Podman 預設以主機的 `/etc/hosts` 為基礎 ([containers.conf](https://github.com/containers/common/blob/94fe45073b7e2790d8035792d54c32a21b8e9ff7/docs/containers.conf.5.md) 的 `base_hosts_file`)，job 容器則不讀。只寫在主機 `/etc/hosts` 的 GitLab 讓驗證通過，job 卻無法解析 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/operations.py#L1119-L1130))。0.10.2 起，驗證用的容器也加上 `--no-hosts` ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/78eb1d1feaddf8adefb2ff5a740d8a81eab32f48/src/runnerctl/operations.py#L1247-L1250))，這項差異不再存在 |
-| 私有 CA 的檔名 | 信任清單與 `certs.d` 中的檔名由讀者決定，例如 `gitlab-ca.crt` 與 `ca.crt` | 這兩處的副本命名為 `runnerctl-gitlab-runner-<名稱>.crt`，以 `trust extract-compat` 更新信任清單。`certs.d` 的目錄是 GitLab 的主機名稱，不含連接埠。manager 的副本與指南相同，是 `<主機名稱>.crt` |
-| 私有 CA 的撤回 | 停用保留主機信任清單與 `certs.d` 中的 CA。移除時依私有 CA 頁的 [下一步](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/#下一步) 刪除這兩個檔案並更新信任清單，manager 的副本隨帳號的家目錄刪除 | `purge` 刪除 manager，信任清單與 `certs.d` 中的副本 ([inspection.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/inspection.py#L205-L212)，[retirement.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/retirement.py#L483-L490))。`remove` 刪除後兩者，manager 的副本隨家目錄刪除 ([removal.py](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/src/runnerctl/removal.py#L185-L190))。兩者都再執行 `trust extract-compat` |
-| 私有 CA 的驗證 | 網路檢查的容器以 `--user 0` 執行，讀得到 `600` 的 CA 檔 | 驗證容器以 `curlimages/curl` 預設的非 root 使用者 `curl_user` 執行，讀不到 CA 檔。宣告 `gitlab.ca_certificate` 時，`register` 與 `verify` 以 `job network check failed with exit code 77` 失敗。失敗前，註冊與 `gitlab-runner verify` 都已完成。0.10.2 起，驗證容器也以 `--user 0` 執行 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/78eb1d1feaddf8adefb2ff5a740d8a81eab32f48/src/runnerctl/operations.py#L1247-L1250))，這項差異不再存在 |
-| 驗證的判斷 | 讀 `gitlab-runner verify` 的輸出是否有 `is valid` | 看結束碼，`gitlab-runner lint` 存在時也執行它，DNS 查詢失敗時自動改以 IPv4 重試 |
-| 發行版 | 三份指南都在 Debian 實測。私有 CA 頁包含部署的全部設定步驟，也在 Arch Linux 實測 | 只支援 Arch Linux |
+| manager 映像檔 | `docker.io/gitlab/gitlab-runner:v19.5.3`，讀者自己更新 tag | 程式內固定為 `v18.10.1`，宣告不能改 ([config.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/config.py#L19)) |
+| `FF_NETWORK_PER_BUILD` | `[runners.feature_flags]` 中的 `FF_NETWORK_PER_BUILD = true` | `environment = ["FF_NETWORK_PER_BUILD=1"]` ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L238)) |
+| `config.toml` | 保留 `gitlab-runner register` 寫入的內容 | 註冊後重寫整個檔案，只保留 runner ID，token 與 token 的日期 ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L293-L316)) |
+| unit 的相依 | `After=podman.socket` 與 `Requires=podman.socket` | 另外加上 `Wants=network-online.target` 與 `After=network-online.target` ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L331-L332)) |
+| `dns` | 設定 job 容器，網路檢查的容器以 `--dns` 使用同一個值 | 同時以 `--dns` 設定 manager 容器 ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L352-L353)) 與網路檢查的容器 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1462-L1464)) |
+| 私有 CA 的檔名 | 信任清單與 `certs.d` 中的檔名由讀者決定，例如 `gitlab-ca.crt` 與 `ca.crt` | 這兩處的副本命名為 `runnerctl-gitlab-runner-<名稱>.crt`，以 `trust extract-compat` 更新信任清單。`certs.d` 的目錄是 GitLab 的主機名稱，不含連接埠。manager 的副本與指南相同，是 `<主機名稱>.crt` ([inspection.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/inspection.py#L234-L250)) |
+| 私有 CA 的撤回 | 停用保留主機信任清單與 `certs.d` 中的 CA。移除時依私有 CA 頁的 [下一步](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-private-ca/#下一步) 刪除這兩個檔案並更新信任清單，manager 的副本隨帳號的家目錄刪除 | `purge` 刪除 manager，信任清單與 `certs.d` 中的副本 ([retirement.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/retirement.py#L503-L512))。`remove` 刪除後兩者，manager 的副本隨家目錄刪除 ([removal.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/removal.py#L505-L516))。兩者都再執行 `trust extract-compat`。GitLab 換了主機名稱，或宣告不再使用 CA 時，下一次 `reconcile` 刪除舊的副本 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L994-L1003)) |
+| 驗證的判斷 | 讀 `gitlab-runner verify` 的輸出是否有 `is valid` | 看結束碼，`gitlab-runner lint` 存在時也執行它 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1596-L1610))。DNS 查詢失敗時自動改以 IPv4 重試 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1498-L1509)) |
+| 發行版 | 三份指南都在 Debian 實測。私有 CA 頁包含部署的全部設定步驟，也在 Arch Linux 實測 | 支援 Arch Linux 與 NixOS ([config.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/config.py#L79-L103))。在 NixOS 上，帳號與 subordinate ID 由主機的設定建立，沒有 `purge` ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L183-L209)) |
 
 ## 宣告檢查
 
@@ -72,7 +70,7 @@ runnerctl 在變更主機前拒絕下列宣告。手動部署時，在第 1 步�
 - GitLab 的網址與健康檢查網址都是 HTTPS，主機名稱相同。
 - 預設的 job 映像檔寫成含 `/` 的完整名稱，固定 tag 或 digest，不使用 `latest`，並符合 `allowed_images` 的其中一個樣式。
 - `allowed_images` 與 `allowed_services` 的樣式不使用 `latest`。
-- `cpus`，`memory` 與 `shm_size` 都是正數，`dns` 是 IP 位址。
+- `cpus` 是 0.01 到 1000 的十進位數字，`memory` 是正整數加上可省略的單位，例如 `4g`，`shm_size` 是正整數的位元組數，`dns` 是 IP 位址 ([model.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/model.py#L179-L203))。
 - CA 檔存在，副檔名是 `.crt` 或 `.pem`。
 
 ## 只有 runnerctl 提供的功能
@@ -81,12 +79,32 @@ runnerctl 在變更主機前拒絕下列宣告。手動部署時，在第 1 步�
 
 pending 標記是 `config/.reconcile.pending`。runnerctl 在第一個檔案寫入或映像檔拉取之前寫入它，在服務成功收斂後刪除它。中斷後下一次執行看到標記，就重新載入 unit 並重新啟動服務。手動部署時改用操作指南的 [判斷表](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來)。
 
-`reconcile`，`register`，`verify`，`purge` 與 `remove` 都持有 `/run/lock/runnerctl.lock`，所以同一時間只有一個操作執行。鎖被占用時立刻失敗。錯誤訊息只帶執行檔名稱，並遮蔽 `GITLAB_RUNNER_TOKEN`，`CI_SERVER_TOKEN`，代理伺服器變數與 `glrt-` 開頭的 token。手動部署可以用 `flock -n` 包住指令，但 shell 不會遮蔽輸出，所以 token 在環境變數中時不要開啟 `set -x`。
+變更狀態的指令與 `verify` 都持有 `/run/lock/runnerctl.lock`，所以同一時間只有一個操作執行。鎖被占用時立刻失敗。錯誤訊息不帶指令的參數與環境變數，只帶執行檔名稱與結束碼，不涉及憑證的指令另外附上輸出 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L112-L125))。訊息與輸出都遮蔽 `GITLAB_RUNNER_TOKEN`，`CI_SERVER_TOKEN`，代理伺服器變數，網址中的帳號密碼，以及 `glrt-` 與 `glrtr-` 開頭的 token ([diagnostics.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/diagnostics.py#L48-L56))。手動部署可以用 `flock -n` 包住指令，但 shell 不會遮蔽輸出，所以 token 在環境變數中時不要開啟 `set -x`。
+
+`prune-images` 刪除 runner 帳號中沒有宣告的映像檔，`prune-volumes` 刪除 14 天沒有 job 變更過的 cache volume，`--idle-minutes` 可以改變這段時間。有 job 容器執行時，兩者都不刪除任何東西。在 Arch Linux 上要自己排程執行 ([operation.md](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/docs/operation.md#L78-L122))。
+
+## 以 Nacre 宣告 runner
+
+[Nacre](https://github.com/abnertu/nacre) 是以 Nix flake 宣告整台主機的工具，支援 Arch Linux 與 NixOS。它的 `services.gitlabRunner` 模組把 runnerctl 納入主機的部署。下表以 v0.31.0 的文件與原始碼為據，沒有在 lab 實測。
+
+| 項目 | Nacre 負責 | runnerctl 或操作者負責 |
+| --- | --- | --- |
+| 宣告檔 | `configFiles` 列出 runner 的 TOML 檔。Nacre 只把這些檔案，它們的 `extends` 基底與 CA 檔複製到 Nix store ([public-files.nix](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/modules/gitlab-runner/public-files.nix#L62-L106)) | TOML 的格式與規則由 runnerctl 定義 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L20)) |
+| 版本 | `flake.lock` 固定 runnerctl 的 commit，部署與手動執行的 `#runnerctl` 使用同一份程式與全部的宣告檔 ([configured-controller.nix](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/modules/gitlab-runner/configured-controller.nix#L16-L18)) | manager 映像檔的版本由 runnerctl 固定 ([config.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/config.py#L19)) |
+| 檢查 | flake 的 check 執行 `runnerctl validate`，不必登入 runner 主機 ([default.nix](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/platforms/arch/default.nix#L124-L126)) | `preflight` 檢查主機上的帳號，subordinate ID 與檔案 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1113-L1119))，執行檔，網路介面與 GitLab 由 `reconcile` 檢查 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1150-L1152)) |
+| 套件 | 啟用模組時必須同時啟用 Podman ([configuration-assertions.nix](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/lib/configuration-assertions.nix#L329-L334))，並加入 `slirp4netns` ([module.nix](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/modules/gitlab-runner/module.nix#L45-L48))。缺少套件時 `nacre switch` 停止，由 `nacre upgrade system` 安裝 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L43)) | 不安裝套件，只檢查執行檔是否存在 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L1062)) |
+| 部署 | `nacre plan` 列出每個 runner 的變更。部署先對所有 runner 執行 `preflight`，再依名稱順序執行 `reconcile` ([adapter.py](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/modules/gitlab-runner/adapter.py#L90-L101)) | 帳號，subordinate ID，socket，unit，映像檔，鎖與 pending 標記 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L48)) |
+| 註冊 | 部署時不註冊 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L100)) | 操作者對每個 runner 執行 `register` 與 `verify` ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L93-L98)) |
+| 停用與移除 | `enable` 改為 `false` 之後的下一次部署，對上次部署記錄的每個 runner 執行 `purge` ([extensions.py](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/platforms/arch/core/extensions.py#L41-L65))。v0.31.0 的文件寫的是只撤回管理，與原始碼不符，之後已 [更正](https://github.com/abnertu/nacre/commit/523b2afa6205e0207a1db373f4eb2845fe633b6a)。`nacre uninstall` 對宣告的每個 runner 執行 `purge`，保留帳號與註冊 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L104-L105))。模組仍然啟用時，只從 `configFiles` 移除一個檔案不會執行 `purge`，這個 runner 的服務繼續執行並接 job ([adapter.py](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/modules/gitlab-runner/adapter.py#L97-L105)) | 刪除宣告檔之前，操作者先執行 `remove`，看到 `removed` 或 `unchanged` ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L134-L137))，或執行 `purge` 停止服務並保留帳號與註冊 ([removal.md](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/docs/removal.md#L3))。先刪除宣告檔時，`#runnerctl` 不再認得這個 runner，要還原宣告檔才能操作它 ([gitlab-runner.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/gitlab-runner.md#L142-L149)) |
+
+這個模組只用在 Arch Linux。在 Nacre 的 NixOS 平台上啟用 `services.gitlabRunner.enable`，設定無法通過評估 ([nixos.md](https://github.com/abnertu/nacre/blob/31c2b4649e36840bd88900cf5f836f74bce00868/docs/nixos.md#L75))。NixOS 主機改用 runnerctl 自己的 NixOS 模組 ([nixos.md](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/docs/nixos.md#L3))。
 
 ## 何時改用 runnerctl
 
-- runner 主機是 Arch Linux，而且同一台主機有多個 runner: `validate` 一次檢查所有宣告的 UID 與 subordinate ID 範圍。
+- runner 主機是 Arch Linux 或 NixOS，而且同一台主機有多個 runner: `validate` 一次檢查所有宣告的 UID 與 subordinate ID 範圍。
 - 設定常常變更: `reconcile` 只寫入內容不同的檔案，只在需要時重新啟動，並回報 `changed` 或 `unchanged`。
 - 需要可重複的移除: `remove` 不加 `--yes` 時只列出步驟。遇到掛載點或不屬於這個 runner 的帳號與群組時，`remove` 拒絕執行。
 
-下列情況使用手動指南: 主機不是 Arch Linux (0.5.0 起也支援 NixOS，但在 NixOS 上不支援私有 CA)，GitLab 使用私有 CA 而 runnerctl 早於 0.10.2 (驗證會失敗)，或需要 runnerctl 固定版本以外的 manager 映像檔。
+下列情況使用手動指南: 主機不是 Arch Linux 或 NixOS，或需要 runnerctl 固定版本以外的 manager 映像檔。
+
+在 NixOS 上，runnerctl 拒絕 `gitlab.ca_certificate` 這個選項。GitLab 使用私有 CA 時，改在 NixOS 的設定中信任它 ([nixos.md](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/docs/nixos.md#L132))。

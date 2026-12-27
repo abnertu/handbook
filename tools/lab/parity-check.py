@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Check the manual-vs-runnerctl comparison page against runnerctl and two state snapshots.
 
-  parity-check.py table <page.mdx> <matrix.tsv>
+  parity-check.py table <page.mdx> <matrix.tsv> <tag>
       every row P01..P23 appears once, has a verdict, a link to a handbook section and a
-      link to the runnerctl source at the pinned commit; the linked line holds the symbol
+      link to the runnerctl source at the commit of <tag>; the linked line holds the symbol
   parity-check.py diff <state-a> <state-b> <page.mdx>
       the keys that differ between the snapshots equal the keys in the page's difference
       table; each snapshot was taken from the page's current execution hash
 
-Environment: RUNNERCTL_REPO (a clone of gitlab-runnerctl), RUNNERCTL_TAG (default v0.4.6).
+Environment: RUNNERCTL_REPO (a clone of gitlab-runnerctl).
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import labpage as lp
 
-TAG = os.environ.get("RUNNERCTL_TAG", "v0.4.6")
 VERDICTS = ("等同", "手動可達成", "不涵蓋")
 # The proof cell of a row: the guide's check passed in the lab, or the row rests on reading only.
 PROOFS = {"lab": "lab 實測", "read": "只以閱讀為據"}
@@ -53,7 +52,7 @@ def table_rows(text: str) -> list[list[str]]:
     return rows
 
 
-def cmd_table(page_path: Path, matrix_path: Path) -> list[str]:
+def cmd_table(page_path: Path, matrix_path: Path, tag: str) -> list[str]:
     failures = []
     matrix = {}
     for line in matrix_path.read_text().splitlines()[1:]:
@@ -61,7 +60,7 @@ def cmd_table(page_path: Path, matrix_path: Path) -> list[str]:
             ident, path, symbol, proof, _page = line.split("\t")
             matrix[ident] = (path, symbol, PROOFS["read" if proof == "read" else "lab"])
 
-    sha = git("rev-parse", f"{TAG}^{{commit}}").strip()
+    sha = git("rev-parse", f"{tag}^{{commit}}").strip()
     text = page_path.read_text()
     seen: dict[str, int] = {}
     for row in table_rows(text):
@@ -91,7 +90,7 @@ def cmd_table(page_path: Path, matrix_path: Path) -> list[str]:
         path, symbol, _proof = matrix[ident]
         for link_sha, link_path, line_no in sources:
             if link_sha != sha:
-                failures.append(f"{ident}: source link pins {link_sha[:12]}, {TAG} is {sha[:12]}")
+                failures.append(f"{ident}: source link pins {link_sha[:12]}, {tag} is {sha[:12]}")
                 continue
 
             if link_path != path:
@@ -166,8 +165,8 @@ def cmd_diff(a: Path, b: Path, page_path: Path) -> list[str]:
 
 def main() -> int:
     args = sys.argv[1:]
-    if len(args) == 3 and args[0] == "table":
-        failures = cmd_table(Path(args[1]), Path(args[2]))
+    if len(args) == 4 and args[0] == "table":
+        failures = cmd_table(Path(args[1]), Path(args[2]), args[3])
     elif len(args) == 4 and args[0] == "diff":
         failures = cmd_diff(Path(args[1]), Path(args[2]), Path(args[3]))
     else:

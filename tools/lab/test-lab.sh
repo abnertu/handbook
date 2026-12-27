@@ -925,17 +925,17 @@ EOF2
 }
 PARITY=(env RUNNERCTL_REPO="$FAKE" python3 "$HERE/parity-check.py")
 parity_page 不涵蓋 "$SHA" 3 >"$TMP/parity.mdx"
-result "parity table: complete row passes" pass "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: complete row passes" pass "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page "" "$SHA" 3 >"$TMP/parity.mdx"
-result "parity table: blank verdict fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: blank verdict fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page 不涵蓋 "$(printf '%040d' 0)" 3 >"$TMP/parity.mdx"
-result "parity table: wrong commit fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: wrong commit fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page 不涵蓋 "$SHA" 1 >"$TMP/parity.mdx"
-result "parity table: line without the symbol fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: line without the symbol fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page 不涵蓋 "$SHA" 3 "lab 實測" >"$TMP/parity.mdx"
-result "parity table: lab proof on a read row fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: lab proof on a read row fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page 不涵蓋 "$SHA" 3 "" >"$TMP/parity.mdx"
-result "parity table: missing proof fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+result "parity table: missing proof fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv" v0.4.6)"
 parity_page 不涵蓋 "$SHA" 3 >"$TMP/parity.mdx"
 BASE_HASH=$("${RUN[@]}" --hash fx/guides/base | awk '/^exec/{print $2}')
 snapshot() { # dir restart hash
