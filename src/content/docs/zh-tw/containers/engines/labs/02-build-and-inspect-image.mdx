@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-14
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-28
 :::
 
 `podman save --format oci-archive` 把映像檔存成一個 tar 檔，內容依 OCI Image Layout 排列: 每個 blob 以自己內容的 sha256 命名，`index.json` 指向 manifest。拆開它，就能從 `index.json` 一步步走到每一層的檔案，並自己驗證每一個 digest。
@@ -133,9 +133,10 @@ import { Steps } from '@astrojs/starlight/components';
      … hello.txt
      … etc/
      ---------- 0/0 0 … etc/.wh.motd
+     -rwx------ 0/0 0 … etc/resolv.conf
      ```
 
-     `…` 代表省略的權限，擁有者，大小與日期欄位。第一層是 Alpine 的根檔案系統，第二層只有 `hello.txt`。第三層沒有刪除任何東西，它新增了一個 `etc/.wh.motd`: 名稱以 `.wh.` 開頭的檔案是 whiteout，表示下層的 `etc/motd` 在這一層被刪除 ([Whiteouts](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/layer.md#whiteouts))。`etc/motd` 的內容仍在第一層，映像檔不會因為刪除而變小。
+     `…` 代表省略的權限，擁有者，大小與日期欄位。第一層是 Alpine 的根檔案系統，第二層只有 `hello.txt`。第三層沒有刪除任何東西，它新增了一個 `etc/.wh.motd`: 名稱以 `.wh.` 開頭的檔案是 whiteout，表示下層的 `etc/motd` 在這一層被刪除 ([Whiteouts](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/layer.md#whiteouts))。`etc/motd` 的內容仍在第一層，映像檔不會因為刪除而變小。這一層還有一個大小是 0 的 `etc/resolv.conf`，它不是 Containerfile 的指令寫入的。
 
   7. 驗證最後一層的兩個雜湊。manifest 中的 digest 是壓縮後 blob 的 sha256，config 中的 diff_id 是解壓縮後 tar 的 sha256:
 
@@ -161,13 +162,13 @@ import { Steps } from '@astrojs/starlight/components';
      ```
 
      ```text
-     sha256:f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7
-     sha256:f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7
-     sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a3a15ad7f7526b3032a30b
+     sha256:…
+     sha256:…
+     sha256:…
      sha256:…
      ```
 
-     最後一行的 `…` 是 Podman 重新壓縮後的 digest，它與第三行 registry 上的 digest 不同。diff_id 相同，因為解壓縮後的檔案完全相同。digest 不同: 步驟 2 的 `podman save` 印出 `Copying blob sha256:f06a042a…`，複製的是以 diff_id 識別的未壓縮 layer，寫入檔案時才重新壓縮，壓縮的結果與 registry 上的 blob 不同。所以比較兩個映像檔的 layer 是否相同時，要比 diff_id。
+     `…` 是雜湊值，`alpine:3.25` 更新後會改變。前兩行是 registry 與 archive 中的 diff_id，兩者相同，因為解壓縮後的檔案完全相同。後兩行是 digest，registry 上的與 Podman 重新壓縮後的不同: 步驟 2 的 `podman save` 印出 `Copying blob` 與這個 diff_id，複製的是以 diff_id 識別的未壓縮 layer，寫入檔案時才重新壓縮，壓縮的結果與 registry 上的 blob 不同。所以比較兩個映像檔的 layer 是否相同時，要比 diff_id。
 
   9. 以 Docker 建置同一份 Containerfile 並匯出:
 
@@ -185,11 +186,11 @@ import { Steps } from '@astrojs/starlight/components';
      docker/manifest.json
      docker/oci-layout
      docker/repositories
-     "blobs/sha256/f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7",
+     "blobs/sha256/…",
      "mediaType": "application/vnd.oci.image.layer.v1.tar",
      ```
 
-     Docker 25 起，`docker save` 同樣寫出 OCI Image Layout ([Docker Engine 25.0 release notes](https://docs.docker.com/engine/release-notes/25.0/))，另外加上舊格式的 `manifest.json` 與 `repositories`。它的 layer 不壓縮 (`.tar`，沒有 `+gzip`)，所以 layer 的 digest 就是 diff_id: 第一層的檔名正是上一步的 `f06a042a…`。
+     Docker 25 起，`docker save` 同樣寫出 OCI Image Layout ([Docker Engine 25.0 release notes](https://docs.docker.com/engine/release-notes/25.0/))，另外加上舊格式的 `manifest.json` 與 `repositories`。它的 layer 不壓縮 (`.tar`，沒有 `+gzip`)，所以 layer 的 digest 就是 diff_id: 第一層的檔名正是上一步前兩行的 diff_id。
 </Steps>
 
 ## 確認結果
@@ -217,6 +218,8 @@ ls: /etc/motd: No such file or directory
 ```
 
 ## 清理
+
+Podman 拉取的 `docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 刪除。
 
 ```sh
 podman rmi inspect-me
