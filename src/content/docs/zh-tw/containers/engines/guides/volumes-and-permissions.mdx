@@ -11,7 +11,7 @@ lab:
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-28
 :::
 
 容器的寫入層隨容器刪除，要保留的資料要放在掛載點。掛載點有三種:
@@ -104,7 +104,7 @@ bind mount 不改變目錄的擁有者，也不改變權限。
 
 ## 改用具名 volume
 
-具名 volume 是空的時候，引擎在掛載時把映像檔中同一個路徑的內容複製進去，包括擁有者 ([Volumes](https://docs.docker.com/engine/storage/volumes/#mounting-a-volume-over-existing-data))。映像檔的 `/data` 屬於 101，所以 volume 也屬於 101:
+具名 volume 是空的時候，引擎在掛載時把映像檔中同一個路徑的內容複製進去 ([Volumes](https://docs.docker.com/engine/storage/volumes/#mounting-a-volume-over-existing-data))。本頁的兩個引擎也沿用這個路徑的擁有者: 映像檔的 `/data` 屬於 101，所以以 UID 101 執行的容器能寫入 volume:
 
 <Tabs syncKey="engine">
   <TabItem label="Podman">
@@ -160,7 +160,7 @@ bind mount 不改變目錄的擁有者，也不改變權限。
 
 ## 保留 bind mount
 
-rootless Podman 可以改變 user namespace 的對應。`--userns keep-id:uid=101,gid=101` 把你的 UID 對應到容器中的 101 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))，容器寫入的檔案在主機上屬於你:
+rootless Podman 可以改變 user namespace 的對應。`--userns keep-id:uid=101,gid=101` 把你的 UID 對應到容器中的 101 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))，容器寫入的檔案在主機上屬於你:
 
 ```sh
 podman run --rm --userns keep-id:uid=101,gid=101 -v "$HOME/writer/data:/data" writer
@@ -173,7 +173,7 @@ total 4
 -rw-r--r-- 1 1000 1000 11 … log
 ```
 
-`ls` 的輸出依序是權限，連結數，擁有者的 UID 與 GID，大小，時間與名稱。Docker 沒有對應可以改，改以 `--user` 讓容器以你的 UID 執行:
+`ls` 的輸出依序是權限，連結數，擁有者的 UID 與 GID，大小，時間與名稱。Docker 不能為單一容器指定對應，只能在 dockerd 以 `userns-remap` 為所有容器啟用 ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，所以改以 `--user` 讓容器以你的 UID 執行:
 
 ```sh
 sudo docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/writer/data:/data" writer
@@ -183,19 +183,23 @@ sudo docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/writer/data:/data" wri
 2
 ```
 
-輸出是 `2`，因為上一步的 Podman 容器已經寫入第一行。以 `--user` 執行時，容器中沒有這個 UID 的使用者名稱，`id` 只印出數字:
+輸出是 `2`，因為上一步的 Podman 容器已經寫入第一行。以 `--user` 執行時，容器中沒有這個 UID 的使用者名稱，`id` 只印出數字，`HOME` 是 `/`，而這個 UID 不能寫入 `/`:
+
+{/* lab: exit=1 */}
 
 ```sh
-sudo docker run --rm --user "$(id -u):$(id -g)" writer id
+sudo docker run --rm --user "$(id -u):$(id -g)" writer sh -c 'id; echo "HOME=$HOME"; cd; touch x'
 ```
 
 ```text
-uid=1000 gid=1000 groups=1000
+uid=… gid=… groups=…
+HOME=/
+touch: x: Permission denied
 ```
 
-需要寫入家目錄或依名稱檢查使用者的程式，可能因此失敗。
+`…` 是你的 UID 與 GID。需要寫入家目錄的程式因此會失敗。
 
-Podman 的 `:U` 選項把掛載的目錄改給容器的使用者 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。改變的是主機上的擁有者:
+Podman 的 `:U` 選項把掛載的目錄改給容器的使用者 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。改變的是主機上的擁有者:
 
 ```sh
 mkdir -p ~/writer/u
@@ -233,7 +237,7 @@ podman unshare rm -rf ~/writer/u
 | `--user "$(id -u):$(id -g)"` | 你的使用者 | 容器中沒有對應的使用者名稱 |
 | `:U` | 容器使用者的 subordinate UID | 你的使用者無法直接刪除 |
 
-在啟用 SELinux 的主機上，bind mount 還要加 `:z` 或 `:Z`，讓容器有權限讀取 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。本頁的 Debian 主機沒有啟用 SELinux，所以不需要:
+在啟用 SELinux 的主機上，bind mount 還要加 `:z` 或 `:Z`，讓容器有權限讀取 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。本頁的 Debian 主機沒有啟用 SELinux，所以不需要:
 
 ```sh
 podman info --format '{{.Host.Security.SELinuxEnabled}}'
@@ -271,7 +275,7 @@ tmpfs 掛載的內容只在記憶體中，容器停止就消失 ([tmpfs mounts](
   </TabItem>
 </Tabs>
 
-`--read-only` 讓容器的根檔案系統唯讀，程式只能寫入掛載點。Podman 預設在 `/tmp`，`/var/tmp` 與 `/run` 掛上 tmpfs (`--read-only-tmpfs`)，Docker 不會:
+`--read-only` 讓容器的根檔案系統唯讀，程式只能寫入掛載點。Podman 預設的 `--read-only-tmpfs` 讓 `/dev`，`/dev/shm`，`/run`，`/tmp` 與 `/var/tmp` 仍可寫入 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#read-only-tmpfs))，Docker 的 `/tmp` 則是唯讀:
 
 <Tabs syncKey="engine">
   <TabItem label="Podman">
@@ -302,6 +306,8 @@ tmpfs 掛載的內容只在記憶體中，容器停止就消失 ([tmpfs mounts](
 Docker 要自己加 `--tmpfs /tmp`。
 
 ## 清理
+
+`docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 與 `sudo docker rmi` 刪除。
 
 volume 在容器刪除後仍存在，要另外刪除。仍被容器使用的 volume 無法刪除。
 
