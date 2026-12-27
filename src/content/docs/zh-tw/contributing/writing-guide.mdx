@@ -256,7 +256,7 @@ sidebar:
 - `js`，`json`，`toml`，`xml` 與 `yaml` 區塊依 Prettier 格式化，在 80 欄處盡量換行。Prettier 不拆開 YAML 的字串，所以長字串會超過 80 欄。`xml` 區塊保留屬性值的引號與元素中的文字，所以可以照程式印出的樣子寫，例如 libvirt 的單引號。
 - `nix` 區塊依 nixfmt 格式化，在 80 欄處盡量換行。nixfmt 不拆開字串，所以長字串與網址會超過 80 欄。有 `parse=attrs` 或 `parse=let` 的片段在包裝內格式化，再去掉包裝。nixfmt 遇到語法錯誤時停止，不修改檔案。
 - `sh` 區塊必須通過 ShellCheck。ShellCheck 把同一頁的 `sh` 區塊依序串成一個腳本檢查，所以不會把前面區塊設定的變數當成未定義。lab 執行時哪些區塊共用變數，見本頁的區塊指示一節。以 `#!` 開頭的區塊是一個腳本檔，ShellCheck 單獨檢查它，並依第一行選擇 shell 的語法。
-- `sh` 區塊不使用 `<名稱>` 形式的佔位符，引號與註解內也不使用。引號外的佔位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
+- `sh` 區塊不使用 `<名稱>` 形式的占位符，引號與註解內也不使用。引號外的占位符會被 shell 當成重新導向。改用變數，或寫出取得這個值的指令。
 - `dockerfile` 區塊必須通過 hadolint。
 - `nix` 區塊必須通過 `nix-instantiate --parse`: 語法正確，沒有未定義的變數 (`with` 引入的名稱不檢查)，同一個屬性不定義兩次。
 - `yaml`，`toml`，`json` 與 `js` 區塊必須能解析。節錄也寫成完整的片段，不用 `...` 省略。
@@ -264,7 +264,7 @@ sidebar:
 - `yaml` 區塊可以使用 Compose 的合併 tag `!reset` 與 `!override`，以及 GitLab CI 的 `!reference`。其他未知的 tag 是錯誤。
 - `ini` 只用於 systemd unit 與 Quadlet 檔案。unit 的副檔名是 `.service`，`.socket`，`.timer`，`.path`，`.mount` 或 `.target`。Quadlet 檔案的副檔名是 `.container`，`.volume`，`.network`，`.pod`，`.kube`，`.image` 或 `.build`。其他 INI 格式的檔案，例如 drop-in 的 `.conf`，標成 `text`。
 - `ini` 區塊的 `title` 寫檔名，例如 `title="gitlab-runner.service"`。`systemd-analyze verify` 依副檔名檢查 unit。Podman 的 `quadlet` 一起檢查同一頁的所有 Quadlet 檔案，同名的檔案每個版本各檢查一次。`systemd-analyze verify` 再檢查 `quadlet` 產生的 unit。`quadlet` 沒有產生 unit 的檔案也是問題，因為它沒有被檢查。
-- `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 佔位。Starlight 把 `...` 顯示成沒有圖示的佔位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
+- `<FileTree>` 中每個目錄至少列出一個子項目，不使用 `...` 占位。Starlight 把 `...` 顯示成沒有圖示的占位項目，把空目錄顯示成 `…` ([File Tree](https://starlight.astro.build/components/file-tree/))，讀者都看不出目錄的內容。
 
 ## 提示框
 

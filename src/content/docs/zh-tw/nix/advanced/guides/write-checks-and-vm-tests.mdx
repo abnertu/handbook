@@ -223,7 +223,7 @@ user …
 sys …
 ```
 
-Nix 下載 420 個路徑，建置 217 個 derivation，其中包括 VM 的整個 NixOS 系統。兩份列表中每個路徑各佔一行，這裡省略。`real` 是經過的時間，本頁的執行中是 1 分 6.251 秒。下載的速度與機器不同，時間也就不同，所以本頁的輸出以 `…` 代替 `time` 印出的三行時間。
+Nix 下載 420 個路徑，建置 217 個 derivation，其中包括 VM 的整個 NixOS 系統。兩份列表中每個路徑各占一行，這裡省略。`real` 是經過的時間，本頁的執行中是 1 分 6.251 秒。下載的速度與機器不同，時間也就不同，所以本頁的輸出以 `…` 代替 `time` 印出的三行時間。
 
 測試通過時建置成功，輸出的名稱是 `vm-test-run-` 加上測試的 `name` ([run.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/testing/run.nix#L157-L164))。測試的 derivation 以 `driver` 執行 `testScript` ([run.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/lib/testing/run.nix#L175-L190))，所以 store 中要有 `driver` 的整個 closure:
 
