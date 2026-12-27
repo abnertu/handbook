@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-在本手冊的主機上，QEMU 開出的 Debian 13 guest 執行 `uname -r` 印出 `6.12.121+deb13-cloud-amd64`，主機自己的 kernel 是 `7.3.7-arch1-1`。VM 有自己的 kernel，從韌體開始開機。[容器](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/) 則是主機 kernel 上的行程，看到的是主機的 kernel。
+在本手冊的主機上，QEMU 開出的 Debian 13 guest 執行 `uname -r` 印出 `6.12.122+deb13-cloud-amd64`，主機自己的 kernel 是 `7.3.9-arch1-1` (2026-12-28)。VM 有自己的 kernel，從韌體開始開機。[容器](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/) 則是主機 kernel 上的行程，看到的是主機的 kernel。
 
 一台 QEMU 的 VM 由兩個元件組成:
 
@@ -35,7 +35,7 @@ anon_inode:kvm-vcpu:1
 anon_inode:kvm-vm
 ```
 
-行程開著 `/dev/kvm`，一個 VM 的檔案與兩個 vCPU 的檔案。`CPU 0/KVM` 與 `CPU 1/KVM` 是兩個 vCPU 的執行緒。KVM 的文件建議 vCPU 的 ioctl 由建立這個 vCPU 的執行緒發出，換了執行緒，第一個 ioctl 可能變慢。guest 的指令在 vCPU 的執行緒上由 CPU 直接執行。guest 執行了 KVM 無法處理的 I/O port 或 MMIO 存取時，`KVM_RUN` 返回，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO`。QEMU 模擬這次存取，再以下一次 `KVM_RUN` 繼續執行 guest。
+行程開著 `/dev/kvm`，一個 VM 的檔案描述子與兩個 vCPU 的檔案描述子。`CPU 0/KVM` 與 `CPU 1/KVM` 是兩個 vCPU 的執行緒。KVM 的文件建議 vCPU 的 ioctl 由建立這個 vCPU 的執行緒發出，換了執行緒，第一個 ioctl 可能變慢。guest 的指令在 vCPU 的執行緒上由 CPU 直接執行。guest 執行了 KVM 無法處理的 I/O port 或 MMIO 存取時，`KVM_RUN` 返回，結束原因是 `KVM_EXIT_IO` 或 `KVM_EXIT_MMIO`。QEMU 模擬這次存取，再以下一次 `KVM_RUN` 繼續執行 guest。
 
 guest 也知道自己在 KVM 上: Debian 的 kernel 在開機時印出 `Booting paravirtualized kernel on KVM`，時鐘來源是 `kvm-clock`。
 
