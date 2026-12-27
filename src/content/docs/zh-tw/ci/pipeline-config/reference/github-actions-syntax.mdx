@@ -19,6 +19,7 @@ workflow 是 `.github/workflows/` 中的一個 YAML 檔，最上層以 `on` 指�
 | [`env`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#env) | 所有步驟的環境變數，job 與步驟的同名變數優先 | 無 |
 | [`defaults.run`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#defaultsrun) | 所有 `run` 步驟的 `shell` 與 `working-directory` | 見下方的 shell 一節 |
 | [`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency) | 同一個 `group` 同時只有一次執行 | 執行之間不互相等待 |
+| [`cache-mode`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode) | job 對 cache 的存取: `read`，`write`，`write-only` 或 `none`，也可以寫在 job 中。actionlint 1.7.12 還不認得這個鍵，會回報錯誤 | [依事件而定](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#cache-access-for-low-trust-workflow-triggers)，例如 `push` 是 `write`，`pull_request_target` 是 `read` |
 | [`jobs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobs) | job 的定義，預設平行執行 | 必要 |
 
 ## 觸發事件
@@ -26,7 +27,7 @@ workflow 是 `.github/workflows/` 中的一個 YAML 檔，最上層以 `on` 指�
 | 事件 | 觸發的時機 | `github.ref` |
 | --- | --- | --- |
 | [`push`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push) | 推送 commit 或 tag | 被推送的分支或 tag |
-| [`pull_request`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) | 預設是 pull request 開啟，重新開啟或來源分支更新 | `refs/pull/<編號>/merge` |
+| [`pull_request`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) | 預設是 pull request 開啟，重新開啟或來源分支更新。有合併衝突時不觸發 | `refs/pull/<編號>/merge`。因為合併而關閉時，是目標分支 |
 | [`schedule`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) | cron 時間，預設是 UTC，最短間隔 5 分鐘 | 預設分支 |
 | [`workflow_dispatch`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) | 手動執行，可以有 `inputs` | 執行時選擇的分支或 tag |
 | [`workflow_call`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_call) | 被另一個 workflow 呼叫 | 呼叫者的值 |
@@ -43,7 +44,7 @@ workflow 是 `.github/workflows/` 中的一個 YAML 檔，最上層以 `on` 指�
 | [`types`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onevent_nametypes) | 有多種活動的事件，例如 `pull_request` | 限定活動的種類 |
 
 - `push` 只寫 `branches` 時，推送 tag 不觸發。只寫 `tags` 時，推送分支不觸發。兩者都不寫時，兩種推送都觸發。
-- 同一個事件不能同時使用一個過濾條件與它的 `-ignore` 版本。要同時包含與排除時，在 `branches`，`tags` 或 `paths` 中以 `!` 開頭的樣式排除，順序在後的樣式優先。
+- 同一個事件不能同時使用一個過濾條件與它的 `-ignore` 版本。要同時包含與排除時，在 `branches`，`tags` 或 `paths` 中以 `!` 開頭的樣式排除，順序在後的樣式優先。清單中至少要有一個不以 `!` 開頭的樣式。只需要排除時，改用 `-ignore` 版本。
 - `branches` 與 `paths` 都寫時，兩者都符合才觸發。
 
 樣式的字元見 [Filter pattern cheat sheet](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet)。`*` 不比對 `/`，`**` 比對任何字元。以 `*`，`[` 或 `!` 開頭的樣式要加引號，因為它們在 YAML 中有特殊意義。
@@ -89,7 +90,7 @@ workflow 是 `.github/workflows/` 中的一個 YAML 檔，最上層以 `on` 指�
 
 | 鍵 | 作用 |
 | --- | --- |
-| [`uses`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses) | 執行一個 action: `<owner>/<repo>@<ref>`，同一個 repository 的 `./<路徑>` (要先 checkout)，或 `docker://<映像檔>` |
+| [`uses`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses) | 執行一個 action: `<owner>/<repo>@<ref>`，同一個 repository 的 `$/<路徑>` (不必先 checkout) 或 `./<路徑>` (要先 checkout)，或 `docker://<映像檔>`。前兩種路徑的取捨見 [重用 CI 設定](/handbook/zh-tw/ci/pipeline-config/guides/reuse-configuration/#github-寫出三個檔案) |
 | [`with`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepswith) | action 的輸入 |
 | [`run`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsrun) | 以 shell 執行的指令，每個 `run` 是新的行程 |
 | [`shell`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell) | 執行 `run` 的 shell |
