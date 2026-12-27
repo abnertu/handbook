@@ -9,10 +9,10 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，QEMU 10.0.13，libvirt 11.3.0，2026-12-15
+實機執行: Debian 13.8 VM，QEMU 10.0.13，libvirt 11.3.0，2026-12-28
 :::
 
-前面的指南都直接執行 `qemu-system-x86_64`。本頁改由 libvirt 開機，再對照它產生的 QEMU 命令列，看前面學到的旗標在 libvirt 中的位置。libvirt 做了哪些事，見 [libvirt](/handbook/zh-tw/virtualization/qemu-kvm/concepts/libvirt/)。代價是 libvirt 的系統 daemon 以 root 執行，本頁的每個 `virsh` 都要加上 `sudo`。映像檔要讓 `libvirt-qemu` 帳號讀得到 ([POSIX users/groups](https://libvirt.org/drvqemu.html#posix-users-groups))，所以本頁把它們放在預設的目錄 `/var/lib/libvirt/images/`。
+直接以 `qemu-system-x86_64` 開出的 VM，設定只存在命令列中，QEMU 結束後就沒有了。libvirt 把設定存成 domain XML，關機後仍能以同一個名稱再開機，見 [libvirt](/handbook/zh-tw/virtualization/qemu-kvm/concepts/libvirt/)。代價是 libvirt 的系統 daemon 以 root 執行，本頁的每個 `virsh` 都要加上 `sudo`。在 Debian 13 上，`libvirt` 群組的帳號不用 `sudo` 也能以 `virsh -c qemu:///system` 連線，但這個 socket 給連線者等同 root shell 的權限 ([Monolithic sockets](https://libvirt.org/daemons.html#monolithic-sockets))，所以加入群組等於取得 root。映像檔要讓 `libvirt-qemu` 帳號讀得到 ([POSIX users/groups](https://libvirt.org/drvqemu.html#posix-users-groups))，所以本頁把它們放在預設的目錄 `/var/lib/libvirt/images/`。
 
 本頁在一台 Debian 13 VM 中實測，所以 libvirt 開出的 guest 是巢狀 VM。
 
@@ -144,13 +144,13 @@ sudo virsh pool-dumpxml images | awk -F '[<>]' '$2 == "path" {print $3}'
 wait_ssh() {
   for _ in $(seq 90); do
     ip=$(sudo virsh domifaddr vm1 | awk '/ipv4/ {sub("/.*", "", $4); print $4}')
-    [ -n "$ip" ] && ssh -n -i vm_key -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 "debian@$ip" true 2>/dev/null && return
+    [ -n "$ip" ] && ssh -n -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 "debian@$ip" true 2>/dev/null && return
     sleep 1
   done
   return 1
 }
 wait_ssh
-ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'cloud-init status --wait; systemd-detect-virt'
+ssh -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts "debian@$ip" 'cloud-init status --wait; systemd-detect-virt'
 ```
 
 ```text
@@ -204,12 +204,12 @@ Autostart:      enable
 
 ```sh
 wait_ssh
-ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'echo before >note.txt'
+ssh -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts "debian@$ip" 'echo before >note.txt'
 sudo virsh snapshot-create-as vm1 clean
-ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'rm note.txt'
+ssh -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts "debian@$ip" 'rm note.txt'
 sudo virsh snapshot-revert vm1 clean
 wait_ssh
-ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'cat note.txt'
+ssh -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts "debian@$ip" 'cat note.txt'
 sudo virsh snapshot-dumpxml vm1 clean | grep -o "<memory snapshot=[^>]*>"
 sudo qemu-img snapshot -l -U /var/lib/libvirt/images/vm1.qcow2 | awk '$2 == "clean" {print "snapshot in vm1.qcow2: " $2}'
 sudo virsh snapshot-delete vm1 clean
@@ -304,7 +304,7 @@ echo "2000 execs: $(median exec_2000)"
 
 ```sh
 bash bench.sh >l1.txt
-ssh -i vm_key -o UserKnownHostsFile=known_hosts "debian@$ip" 'bash -s' <bench.sh >l2.txt
+ssh -i vm_key -o IdentitiesOnly=yes -o UserKnownHostsFile=known_hosts "debian@$ip" 'bash -s' <bench.sh >l2.txt
 paste l1.txt l2.txt | awk -F '\t' '{split($1, a, ": "); split($2, b, ": "); printf "%s: L1 %s s, L2 %s s, L2/L1 %.2f\n", a[1], a[2], b[2], b[2] / a[2]}'
 ```
 
@@ -319,8 +319,8 @@ sha256 2G: L1 … s, L2 … s, L2/L1 …
 
 | 工作 | L1 | L2 | L2/L1 |
 | --- | --- | --- | --- |
-| `sha256 2G` | 1.315 s | 2.036 s | 1.55 |
-| `2000 execs` | 0.888 s | 1.632 s | 1.84 |
+| `sha256 2G` | 1.315 s | 2.100 s | 1.60 |
+| `2000 execs` | 0.888 s | 1.785 s | 2.01 |
 
 兩個工作在 L2 都比 L1 慢，`2000 execs` 慢得較多。本頁沒有量測造成差距的原因。
 
