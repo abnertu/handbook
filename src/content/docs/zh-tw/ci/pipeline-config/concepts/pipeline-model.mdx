@@ -39,7 +39,7 @@ sidebar:
 兩個平台的預設不同:
 
 - GitLab 的 job 沒有 `rules`，而且沒有 `workflow:rules` 時，job 出現在分支與 tag 的 pipeline，不出現在合併請求 pipeline。GitHub 的 workflow 只對 `on` 列出的事件執行。
-- GitLab 的合併請求 pipeline 執行來源分支的內容，不含目標分支的新 commit。GitHub 的 `pull_request` 執行來源分支與目標分支合併後的 commit。所以目標分支有不相容的修改時，GitHub 的檢查會失敗，GitLab 的檢查可能仍然成功。
+- GitLab 的合併請求 pipeline 執行來源分支的內容，不含目標分支的新 commit。GitHub 的 `pull_request` 執行來源分支與目標分支合併後的 commit。所以目標分支有不相容的修改時，GitHub 的檢查會失敗，GitLab 的檢查可能仍然成功。Premium 與 Ultimate 的 [merged results pipeline](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/) 也測試合併後的 commit，要在專案設定中啟用。來源與目標分支有衝突時，GitLab 改為執行一般的合併請求 pipeline。
 
 ### 一次 push 兩條 pipeline
 
