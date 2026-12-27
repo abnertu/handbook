@@ -11,7 +11,7 @@ lab:
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-28
 :::
 
 以 `node:26-alpine` 為基底直接打包本頁的範例網站，映像檔是 184 MB，其中真正要提供給瀏覽器的 HTML 只有幾百位元組。本頁依序修改同一份 Containerfile，最後的映像檔是 61.6 MB，以非 root 使用者執行。代價是 Containerfile 變長: 每個 `COPY` 要列出這一步讀取的檔案，固定 digest 之後，基底映像檔的安全更新要等你更新 digest 才會進來。
@@ -114,7 +114,7 @@ COPY . .
 RUN npm test && npm run build
 ```
 
-`podman build` 在建置內容中找名為 `Containerfile` 或 `Dockerfile` 的檔案 ([`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html))。`docker build` 預設只讀取 `Dockerfile`，所以要以 `-f` 指定檔名:
+`podman build` 在建置內容中找名為 `Containerfile` 或 `Dockerfile` 的檔案 ([`podman-build(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-build.1.html))。`docker build` 預設只讀取 `Dockerfile`，所以要以 `-f` 指定檔名:
 
 <Tabs syncKey="engine">
   <TabItem label="Podman">
@@ -154,7 +154,7 @@ ERROR: failed to solve: failed to read dockerfile: open Dockerfile: no such file
 
 ## 以 ignore 檔排除檔案
 
-`COPY . .` 把 `.cache` 也複製進了映像檔。建置時，引擎把目錄中的檔案當作建置內容 (build context)，ignore 檔列出的路徑不在建置內容中，`COPY` 就複製不到它們。Podman 讀取 `.containerignore` 或 `.dockerignore`，兩者都有時只用 `.containerignore` ([`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html))。Docker 讀取 `.dockerignore`。以 `-f Containerfile` 建置時，`Containerfile.dockerignore` 優先於 `.dockerignore` ([Build context](https://docs.docker.com/build/concepts/context/#filename-and-location))。
+`COPY . .` 把 `.cache` 也複製進了映像檔。建置時，引擎把目錄中的檔案當作建置內容 (build context)，ignore 檔列出的路徑不在建置內容中，`COPY` 就複製不到它們。Podman 讀取 `.containerignore` 或 `.dockerignore`，兩者都有時只用 `.containerignore` ([`podman-build(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-build.1.html))。Docker 讀取 `.dockerignore`。以 `-f Containerfile` 建置時，`Containerfile.dockerignore` 優先於 `.dockerignore` ([Build context](https://docs.docker.com/build/concepts/context/#filename-and-location))。
 
 下面的比較同時使用兩個引擎。先寫 `.containerignore`:
 
@@ -448,6 +448,8 @@ COPY --from=build /src/dist /usr/share/nginx/html
 
 ## 清理
 
+Podman 拉取的 tag `docker.io/nginx/nginx-unprivileged:1.30-alpine` 指向的映像檔留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 刪除。
+
 :::caution
 `image prune` 與 `builder prune` 刪除主機上所有這類資料，不只本頁產生的。
 :::
@@ -458,7 +460,7 @@ COPY --from=build /src/dist /usr/share/nginx/html
     podman rm -f notes
     podman rmi notes:single notes:ordered notes:multi
     podman image prune -f
-    podman rmi -i docker.io/library/node:26-alpine docker.io/nginx/nginx-unprivileged:1.30-alpine \
+    podman rmi -i docker.io/library/node:26-alpine \
       docker.io/library/node@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e \
       docker.io/nginx/nginx-unprivileged@sha256:46616058d7d2fc49ef4c690a474cff668ad5a97e161e1e76b71d66a764c24330
     ```
@@ -474,7 +476,7 @@ COPY --from=build /src/dist /usr/share/nginx/html
   </TabItem>
 </Tabs>
 
-`image prune` 刪除重新建置時被取代的舊映像檔與建置的中間映像檔 ([docker image prune](https://docs.docker.com/reference/cli/docker/image/prune/))，`builder prune` 刪除 Docker 的建置快取 ([docker builder prune](https://docs.docker.com/reference/cli/docker/builder/prune/))。基底映像檔的 tag 更新之後，tag 與 digest 指向不同的映像檔，所以兩種名稱都要刪除。`-i` 讓 `podman rmi` 略過不存在的名稱 ([`podman-rmi(1)`](https://docs.podman.io/en/latest/markdown/podman-rmi.1.html))。
+`image prune` 刪除重新建置時被取代的舊映像檔與建置的中間映像檔 ([docker image prune](https://docs.docker.com/reference/cli/docker/image/prune/))，`builder prune` 刪除 Docker 的建置快取 ([docker builder prune](https://docs.docker.com/reference/cli/docker/builder/prune/))。基底映像檔的 tag 更新之後，tag 與 digest 指向不同的映像檔，所以以 digest 拉取的映像檔要另外刪除。`-i` 讓 `podman rmi` 略過不存在的名稱 ([`podman-rmi(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-rmi.1.html))。
 
 ```sh
 cd ~
