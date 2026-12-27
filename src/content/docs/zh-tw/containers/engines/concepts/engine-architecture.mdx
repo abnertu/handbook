@@ -103,7 +103,7 @@ before=2111 after=2111
 
 live-restore 只適用於修補版本的升級 (`YY.MM.x`)，不適用於主要版本的升級 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/#live-restore-during-upgrades))。
 
-Podman 沒有 daemon 可以重啟，重啟策略由 `podman container cleanup` 執行 ([`container_api.go`](https://github.com/containers/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/libpod/container_api.go))。從主機殺死一個策略是 `always` 的容器，它不經過任何服務就重新啟動，`RestartCount` 變成 1。主機重新開機後，Podman 不會自己啟動任何容器。`podman-restart.service` 在開機時只啟動重啟策略是 `always` 的容器 ([`podman-restart.service.in`](https://github.com/containers/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/contrib/systemd/system/podman-restart.service.in))，策略是 `on-failure` 或 `unless-stopped` 的容器不會啟動。這個 unit 預設停用。
+Podman 沒有 daemon 可以重啟，重啟策略由 `podman container cleanup` 執行 ([`container_api.go`](https://github.com/podman-container-tools/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/libpod/container_api.go))。從主機殺死一個策略是 `always` 的容器，它不經過任何服務就重新啟動，`RestartCount` 變成 1。主機重新開機後，Podman 不會自己啟動任何容器。`podman-restart.service` 在開機時只啟動重啟策略是 `always` 的容器 ([`podman-restart.service.in`](https://github.com/podman-container-tools/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/contrib/systemd/system/podman-restart.service.in))，策略是 `on-failure` 或 `unless-stopped` 的容器不會啟動。這個 unit 預設停用。
 
 ## 誰執行健康檢查
 

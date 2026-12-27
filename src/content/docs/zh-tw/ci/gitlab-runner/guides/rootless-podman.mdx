@@ -21,7 +21,7 @@ Docker executor 預設把 job 交給 root 擁有的 Docker daemon，逃脫容器
 
 | 元件 | 位置 | 用途 |
 | --- | --- | --- |
-| 專用帳號 | 主機，例如 `gitlab-runner-frontend` | 擁有這個 runner 的設定，映像檔，容器與快取 |
+| 專用帳號 | 主機，例如 `gitlab-runner-frontend` | 擁有這個 runner 的設定，映像檔，容器與 cache |
 | `podman.socket` | 專用帳號的 user systemd | 提供 Docker 相容 API |
 | manager 容器 | 專用帳號的 user systemd unit | 執行 `gitlab-runner run`，向 GitLab 取得 job |
 | job 容器 | 專用帳號的 rootless Podman | manager 透過 socket 建立的 helper，build 與 service 容器 |
