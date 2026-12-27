@@ -65,7 +65,7 @@ import { FileTree, Steps } from '@astrojs/starlight/components';
 
 ## 側邊欄
 
-側邊欄在 `astro.config.mjs` 的 `sidebar` 設定，語法見 [Starlight 的側邊欄指南](https://starlight.astro.build/guides/sidebar/)。每個領域是一個群組，每份手冊是領域下的子群組，手冊內再依頁面類型分組。GitLab Runner 手冊另有 `executors/` 的 Executor 群組。手冊子群組設定 `collapsed: true`，預設收合，讀者打開某一頁時，該頁所在的群組會展開。
+側邊欄在 `astro.config.mjs` 的 `sidebar` 設定，語法見 [Starlight 的側邊欄指南](https://starlight.astro.build/guides/sidebar/)。每個領域是一個群組，每份手冊是領域下的子群組，手冊內再依頁面類型分組。GitLab Runner 手冊另有 `executors/` 的 Executor 群組。手冊子群組設定 `collapsed: true`，預設收合，讀者打開某一頁時，該頁所在的群組會展開。下面的節錄省略其他領域與手冊:
 
 ```js title="astro.config.mjs (節錄)"
 export default defineConfig({
@@ -130,7 +130,7 @@ export default defineConfig({
 });
 ```
 
-- 只使用 `slug` 與 `autogenerate`，不使用 `link`。`slug` 指向不存在的頁面時建置失敗。`autogenerate` 的 `directory` 拼錯時建置不會失敗，群組會是空的。
+- 只使用 `slug` 與 `autogenerate`，不使用 `link`。建置不檢查 `link` 的網址，頁面不存在時仍然成功。`slug` 指向不存在的頁面時建置失敗。`autogenerate` 的 `directory` 拼錯時建置不會失敗，群組會是空的。
 - `slug` 與 `directory` 不包含語言目錄 `zh-tw/`，Starlight 會自動加上。
 - 自動產生的群組內的排序由每頁 frontmatter 的 `sidebar.order` 決定。
 
