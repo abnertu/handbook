@@ -19,8 +19,8 @@ sidebar:
 | [`workflow:name`](https://docs.gitlab.com/ci/yaml/#workflowname) | pipeline 的名稱，可以使用變數 | 沒有名稱 |
 | [`workflow:auto_cancel:on_new_commit`](https://docs.gitlab.com/ci/yaml/#workflowauto_cancelon_new_commit) | 新的 commit 出現時，取消舊的 pipeline 的方式: `conservative`，`interruptible`，`none` | `conservative` |
 | [`include:local`](https://docs.gitlab.com/ci/yaml/#includelocal) | 同一個 repository 與分支中的 YAML 檔案 | 副檔名是 `.yml` 或 `.yaml` |
-| [`include:project`](https://docs.gitlab.com/ci/yaml/#includeproject) | 同一個 GitLab 上其他專案的檔案，以 `file` 與 `ref` 指定 | 沒有 `ref` 時使用該專案的 `HEAD` |
-| [`include:remote`](https://docs.gitlab.com/ci/yaml/#includeremote) | 公開網址的檔案 | 不支援驗證身分 |
+| [`include:project`](https://docs.gitlab.com/ci/yaml/#includeproject) | 同一個 GitLab 上其他專案的檔案，以 `file` 與 `ref` 指定 | 沒有 `ref` 時使用該專案的 `HEAD`。最穩定的 `ref` 是完整的 40 字元 commit SHA |
+| [`include:remote`](https://docs.gitlab.com/ci/yaml/#includeremote) | 公開網址的檔案 | 不支援驗證身分。以 [`include:integrity`](https://docs.gitlab.com/ci/yaml/#includeintegrity) 指定檔案內容的 SHA256 雜湊 (Base64 編碼，格式是 `sha256-<值>`)，內容不符時 pipeline 失敗 |
 
 `include` 預設最多 150 個檔案，包括巢狀的 `include` ([include](https://docs.gitlab.com/ci/yaml/#include))。
 
