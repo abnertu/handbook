@@ -14,7 +14,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15
 :::
 
-沒有其他旗標時，容器沒有資源限制，可以用到 kernel 排程器允許的所有資源 ([Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/))，結束後不會重新啟動，Docker 預設的 `json-file` log 也不輪替。加上限制的代價是負載超過上限時，容器被 kernel 結束或無法建立新的行程，而 log 輪替會丟掉較早的行。
+沒有其他旗標時，容器沒有資源限制，可以用到 kernel 排程器允許的所有資源 ([Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/))，結束後不會重新啟動，Docker 預設的 `json-file` log 也不輪替。加上限制的代價是負載超過上限時，容器被 kernel 結束，被限速或無法建立新的行程，而 log 輪替會丟掉較早的行。
 
 ## 先決條件
 
@@ -159,7 +159,7 @@ cpu memory pids
 重新啟動 3 次之後，容器停在 `exited`。以 `stop` 停止的容器，即使策略是 `always`，兩個引擎都不會立刻重新啟動它。差別在引擎重啟與主機開機時:
 
 - Docker: dockerd 啟動時，啟動重啟策略是 `always` 的容器，包括曾被 `stop` 的容器 ([Restart policy details](https://docs.docker.com/engine/containers/start-containers-automatically/#restart-policy-details))。
-- Podman: 沒有 daemon 在開機時啟動容器。啟用 `podman-restart.service` 之後，開機時只啟動重啟策略是 `always` 的容器，`on-failure` 與 `unless-stopped` 的容器不會啟動 ([`podman-restart.service.in`](https://github.com/podman-container-tools/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/contrib/systemd/system/podman-restart.service.in))。以 systemd unit 管理的容器，改用 unit 的 `Restart=`，不要設定 `--restart` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。
+- Podman: 沒有 daemon 在開機時啟動容器。啟用 `podman-restart.service` 之後，開機時只啟動重啟策略是 `always` 的容器，`on-failure` 與 `unless-stopped` 的容器不會啟動 ([`podman-restart.service.in`](https://github.com/podman-container-tools/podman/blob/be85287fcf4590961614ee37be65eeb315e5d9ff/contrib/systemd/system/podman-restart.service.in))。以 systemd unit 管理的容器，改用 unit 的 `Restart=`，不要設定 `--restart` ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。
 
 ## 健康檢查
 
@@ -221,7 +221,7 @@ cpu memory pids
 
 Docker 的容器雖然設定了 `--restart always`，`unhealthy` 時仍在執行: 重啟策略只看容器有沒有結束，不看健康狀態。健康狀態要由其他程式讀取，例如 Compose 的 [`depends_on`](https://docs.docker.com/reference/compose-file/workload-spec/#depends_on) 等待 `service_healthy`。
 
-Podman 可以以 `--health-on-failure` 指定 `unhealthy` 時的動作: `none`，`kill`，`restart` 或 `stop` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。下面的容器以 `restart` 啟動，刪除 `/tmp/ok` 之後，Podman 重新啟動它，容器啟動時重新建立 `/tmp/ok`。`sleep` 是容器的 PID 1，不處理 SIGTERM，所以 `--stop-timeout 1` 把停止前的等待從預設的 10 秒縮短為 1 秒:
+Podman 可以以 `--health-on-failure` 指定 `unhealthy` 時的動作: `none`，`kill`，`restart` 或 `stop` ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。下面的容器以 `restart` 啟動，刪除 `/tmp/ok` 之後，Podman 重新啟動它，容器啟動時重新建立 `/tmp/ok`。`sleep` 是容器的 PID 1，不處理 SIGTERM，所以 `--stop-timeout 1` 把停止前的等待從預設的 10 秒縮短為 1 秒:
 
 ```sh
 podman run -d --name hcr --health-cmd 'test -f /tmp/ok' --health-interval 2s --health-retries 2 --health-on-failure restart --stop-timeout 1 docker.io/library/alpine:3.25 sh -c 'touch /tmp/ok; exec sleep 600'
@@ -308,6 +308,8 @@ sudo docker logs local
 本頁的 Debian 主機上，Podman 的 log driver 是 `journald`，log 由 journald 的保存設定管理。`--log-driver k8s-file` 改寫入容器目錄中的檔案，`--log-opt max-size` 限制它的大小。
 
 ## 清理
+
+`docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 與 `sudo docker rmi` 刪除。
 
 <Tabs syncKey="engine">
   <TabItem label="Podman">
