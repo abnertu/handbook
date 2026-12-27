@@ -130,7 +130,7 @@ import { Steps } from '@astrojs/starlight/components';
      Verifying runner... is valid …
      ```
 
-     每次註冊都在同一個 `config.toml` 加上一個 `[[runners]]`，由同一個 manager 行程執行。啟用 long polling 的 GitLab 在沒有 job 時，會讓 runner 的請求等待一段時間再回應。`concurrent` 比 runner 的數量少時，一個 runner 等待的期間，其他 runner 可能延後拿到 job，所以官方文件建議讓 `concurrent` 大於 runner 的數量 ([Long polling issues](https://docs.gitlab.com/runner/configuration/advanced-configuration/#long-polling-issues))。
+     每次註冊都在同一個 `config.toml` 加上一個 `[[runners]]`，由同一個 manager 行程執行。啟用 long polling 的 GitLab 在沒有 job 時，會讓 runner 的請求等待一段時間再回應。`concurrent` 比 runner 的數量少時，一個 runner 等待的期間，其他 runner 可能延後拿到 job，所以 `concurrent` 至少要等於 runner 的數量 ([Slow job pickup](https://docs.gitlab.com/ci/runners/long_polling/#slow-job-pickup))。
 
   9. 把 `.gitlab-ci.yml` 換成下列內容。推送之前，先寫下你預測每個 job 會交給哪個 runner，或是沒有 runner 執行:
 
