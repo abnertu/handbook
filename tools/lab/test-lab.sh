@@ -709,6 +709,30 @@ grep -q 'probe ./actionlint failed' "$TMP/last.log" || result "  reason names th
 result "over 30% skipped: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/skips)"
 grep -q 'over 30%' "$TMP/last.log" || result "  reason names the skip limit" yes no
 
+# --stale compares the version of a tool in the last PASS of each page with the newest PASS.
+OLD=$TMP/stale-state
+transcript() { # page number result version time
+  mkdir -p "$OLD/transcripts/fx__guides__$1"
+  printf '{"page": "fx/guides/%s", "result": "%s", "env": "Debian 13.2 VM", "versions": [["Podman", "%s"]], "started": "%s"}\n' \
+    "$1" "$3" "$4" "$5" >"$OLD/transcripts/fx__guides__$1/$2.json"
+}
+stale() { HANDBOOK_LAB_DIR=$OLD "${RUN[@]}" --stale "$@" >"$TMP/last.log" 2>&1; }
+stale podman
+result "stale: no transcripts exits 0" 0 "$?"
+grep -q '^no transcripts in ' "$TMP/last.log" || result "  reason names the missing transcripts" yes no
+transcript base 1 PASS 5.4.2 2026-01-01T10:00:00+08:00
+transcript good 1 PASS 5.4.2 2026-01-02T10:00:00+08:00
+transcript good 2 PASS 5.8.0 2026-01-03T10:00:00+08:00
+stale podman
+result "stale: a page with an older version is listed" "fx/guides/base 5.4.2" "$(awk '/^fx/{print $1, $2}' "$TMP/last.log" | xargs)"
+transcript base 2 FAIL 5.8.0 2026-01-04T10:00:00+08:00
+stale podman
+result "stale: a failed run does not renew a page" "fx/guides/base 5.4.2" "$(awk '/^fx/{print $1, $2}' "$TMP/last.log" | xargs)"
+transcript base 3 PASS 5.8.0 2026-01-05T10:00:00+08:00
+stale podman
+result "stale: a passing run renews it" "" "$(awk '/^fx/{print $1, $2}' "$TMP/last.log" | xargs)"
+result "stale: an unknown tool fails" fail "$(HANDBOOK_LAB_DIR=$OLD outcome "${RUN[@]}" --stale no-such-tool)"
+
 # distro= runs a block only on its distribution; run --env picks the profile and keeps its
 # transcript apart from the page's own runs.
 units_of() { # transcript -> "text:result:reason" for the echo debian/arch blocks

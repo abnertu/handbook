@@ -41,6 +41,12 @@ Write the verification line after a passing run:
 tools/lab/run-page.py --stamp containers/compose/labs/01-web-and-database
 ```
 
+After an upgrade of a tool, list the pages that ran with another version of it:
+
+```sh
+tools/lab/run-page.py --stale podman
+```
+
 `run-page.py --help` lists the other commands.
 
 ## State directory

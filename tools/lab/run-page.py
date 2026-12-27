@@ -7,6 +7,8 @@ run-page.py run <page> [--keep]   run the requires chain and the page, write a t
 run-page.py run <page> --env P    run on lab profile P; the transcript env-P-<n>.json never stamps
 run-page.py --stamp <page>        write the verification block from the newest transcript
 run-page.py --check-only <page>   run only check= and parse= (no VM)
+run-page.py --stale <tool>        list the pages whose last passing run used another version of
+                                  the tool than the newest passing run
 run-page.py guest-call <vm>       send one JSON request on stdin to the guest helper
 """
 
@@ -1043,6 +1045,52 @@ def cmd_stamp(arg: str) -> int:
     return 0
 
 
+def last_pass(page_id: str) -> dict | None:
+    for path in reversed(lp.transcripts(page_id)):
+        transcript = json.loads(path.read_text(encoding="utf-8"))
+        if transcript["result"] == "PASS":
+            return transcript
+
+    return None
+
+
+def cmd_stale(tool: str) -> int:
+    name = tool.removeprefix("./")
+    if name not in PROBES:
+        raise RunError(f"unknown tool {tool}; known: {', '.join(sorted(PROBES))}")
+
+    label = PROBES[name][0]
+    page_ids = sorted(p.name.replace("__", "/") for p in lp.TRANSCRIPTS.glob("*/"))
+    if not page_ids:
+        print(f"no transcripts in {lp.TRANSCRIPTS}: they are not published with the repository")
+        return 0
+
+    runs = []
+    for page_id in page_ids:
+        transcript = last_pass(page_id)
+        version = dict(transcript["versions"]).get(label) if transcript else None
+        # A page that left the repository needs no new run.
+        if transcript and version and (lp.CONTENT / f"{page_id}.mdx").is_file():
+            started = datetime.datetime.fromisoformat(transcript["started"])
+            runs.append((started, page_id, version, transcript["env"]))
+
+    if not runs:
+        print(f"no passing transcript records the version of {label}")
+        return 0
+
+    _, newest_page, newest, newest_env = max(runs)
+    stale = [run for run in runs if run[2] != newest]
+    for started, page_id, version, env in stale:
+        print(f"{page_id}\t{version}\t{env}\t{started.date()}")
+
+    print(
+        f"{len(stale)} of {len(runs)} pages ran with another version than {label} {newest} "
+        f"({newest_env}, {newest_page})"
+    )
+
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1051,6 +1099,7 @@ def main() -> int:
     parser.add_argument("--hash", metavar="PAGE")
     parser.add_argument("--stamp", metavar="PAGE")
     parser.add_argument("--check-only", metavar="PAGE", nargs="+")
+    parser.add_argument("--stale", metavar="TOOL")
     parser.add_argument("--keep", action="store_true", help="leave the lab up after run")
     parser.add_argument(
         "--env", metavar="PROFILE", help="run on this lab profile instead of the page's lab.env"
@@ -1072,6 +1121,9 @@ def main() -> int:
             print(f"exec {page.exec_hash}\nbody {page.body_hash}")
 
             return 0
+
+        if args.stale:
+            return cmd_stale(args.stale)
 
         if args.stamp:
             return cmd_stamp(args.stamp)
