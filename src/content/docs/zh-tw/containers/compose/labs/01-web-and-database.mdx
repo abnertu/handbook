@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-28
 :::
 
 API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容器重新建立之後，資料必須還在。本練習從一個只有資料庫的 `compose.yaml` 開始，手動建立表格，再加上一個提供 HTTP API 的 service，從 Compose 的輸出確認容器在什麼時候啟動，資料存在哪裡。
@@ -28,7 +28,6 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
 ## 先決條件
 
 - 一台裝有 Docker Engine 與 Compose v2 的 Linux VM。lab 使用 Debian 13 的 `docker.io` 與 `docker-compose` 套件。
-- 你的帳號的 UID 是 1000。`db_uri.txt` 只有你能讀，而 PostgREST 映像檔以 UID 1000 執行，原因見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
 - 讀過 [Compose 的模型](/handbook/zh-tw/containers/compose/concepts/compose-model/)。
 
 ## 步驟
@@ -42,7 +41,7 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
      (umask 077 && openssl rand -hex 16 >db_password.txt)
      ```
 
-  2. 先只寫資料庫。`healthcheck` 以 `pg_isready` 判斷 PostgreSQL 是否接受連線:
+  2. 先只寫資料庫。`healthcheck` 以 `pg_isready` 判斷 PostgreSQL 是否接受 TCP 連線:
 
      {/* lab: file=compose.yaml check=compose-config */}
 
@@ -59,7 +58,7 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
          volumes:
            - db-data:/var/lib/postgresql
          healthcheck:
-           test: ["CMD", "pg_isready", "-U", "app", "-d", "todo"]
+           test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "todo"]
            interval: 2s
            retries: 15
 
@@ -99,10 +98,11 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
      GRANT
      ```
 
-  5. 加入 API。PostgREST 需要包含密碼的連線字串，也以 secret 提供:
+  5. 加入 API。PostgREST 需要包含密碼的連線字串，也以 secret 提供。`db_uri.txt` 只有你能讀，所以把你的 UID 寫進 `.env`，讓 `api` 以它執行，原因見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果):
 
      ```sh
      (umask 077 && printf 'postgres://app:%s@db:5432/todo\n' "$(cat db_password.txt)" >db_uri.txt)
+     printf 'API_UID=%s\n' "$(id -u)" >.env
      ```
 
      {/* lab: file=compose.yaml check=compose-config */}
@@ -120,12 +120,13 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
          volumes:
            - db-data:/var/lib/postgresql
          healthcheck:
-           test: ["CMD", "pg_isready", "-U", "app", "-d", "todo"]
+           test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "todo"]
            interval: 2s
            retries: 15
 
        api:
          image: docker.io/postgrest/postgrest:v13.0.8
+         user: "${API_UID:?set API_UID in .env}"
          depends_on:
            db:
              condition: service_healthy
@@ -160,7 +161,7 @@ API 在資料庫準備好接受連線之前啟動，連線就會失敗，而容�
      Container todo-api-1 Started
      ```
 
-  7. 透過 API 新增兩筆資料，再讀回來。PostgREST 連上資料庫並載入 schema 之前，請求可能失敗。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容:
+  7. 透過 API 新增兩筆資料，再讀回來。PostgREST 連上資料庫並載入 schema 之前，對請求回應 `503` ([Automatic Recovery](https://docs.postgrest.org/en/v13/references/connection_pool.html#automatic-recovery))。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容:
 
      ```sh
      curl -sf --retry 5 --retry-delay 1 -X POST -H 'Content-Type: application/json' -d '{"task": "write compose.yaml"}' http://127.0.0.1:3000/todos
@@ -207,6 +208,8 @@ todo_db-data
 ```
 
 ## 清理
+
+`docker.io/library/postgres:18-alpine` 與 `docker.io/postgrest/postgrest:v13.0.8` 留在本機，其他頁面也使用它們。不再需要時，以 `sudo docker rmi` 刪除。
 
 `down -v` 連同具名 volume 一起刪除，資料也一起消失:
 
