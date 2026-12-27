@@ -45,6 +45,15 @@ async function eslint() {
 	return problems === 0;
 }
 
+/** @returns {boolean} */
+function css() {
+	const files = repoFiles().filter((file) => file.endsWith('.astro'));
+
+	console.log(`css: ${String(files.length)} files`);
+
+	return run(`${ROOT}node_modules/.bin/stylelint`, files);
+}
+
 /** @returns {Promise<boolean>} */
 async function markdown() {
 	const files = repoFiles().filter((file) => /\.mdx?$/.test(file));
@@ -167,7 +176,8 @@ function secrets() {
 // because ESLint and the other tools skip a file that they do not know.
 const LINTERS = [
 	{ pattern: /^\.github\/workflows\/[^/]+\.yml$/, linter: 'actionlint' },
-	{ pattern: /\.(astro|mjs|ts|json)$/, linter: 'eslint' },
+	{ pattern: /\.astro$/, linter: 'eslint, css' },
+	{ pattern: /\.(mjs|ts|json)$/, linter: 'eslint' },
 	{ pattern: /\.mdx?$/, linter: 'markdown, code-blocks, prose' },
 	{ pattern: /\.py$/, linter: 'python' },
 	{ pattern: /\.svg$/, linter: 'xml' },
@@ -216,6 +226,7 @@ const CHECKS = {
 	// Type errors, such as a regular expression group that can be undefined. tsc skips .astro files.
 	typecheck: () => run(`${ROOT}node_modules/.bin/astro`, ['check']),
 	eslint,
+	css,
 	markdown,
 	links,
 	'code-blocks': codeBlocks,
