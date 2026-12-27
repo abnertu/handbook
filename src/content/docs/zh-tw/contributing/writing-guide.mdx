@@ -283,6 +283,6 @@ npm run lint
 npm run build
 ```
 
-`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 `astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
+`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 token，私鑰與個人家目錄的掃描，`astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
 
 `npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`，Podman 的 `quadlet` 與 Nix 的 `nix-instantiate`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint，actionlint 與 nixfmt。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。

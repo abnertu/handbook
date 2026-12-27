@@ -7,6 +7,7 @@ import { ESLint } from 'eslint';
 import { ROOT, repoFiles } from './files.mjs';
 import { lintCodeBlockFiles } from './lint-code-blocks.mjs';
 import { lintMarkdownFiles } from './lint-markdown.mjs';
+import { secretProblems } from './lint-secrets.mjs';
 import { toolPath } from './tools.mjs';
 import { xmlError } from './xml.mjs';
 
@@ -103,6 +104,16 @@ async function actionlint() {
 	return result.status === 0;
 }
 
+/** @returns {boolean} */
+function secrets() {
+	const { count, problems } = secretProblems(ROOT);
+
+	for (const problem of problems) console.error(problem);
+	console.log(`secrets: ${String(count)} files, ${String(problems.length)} problems`);
+
+	return problems.length === 0;
+}
+
 // Each file has a linter, or a reason in UNLINTED. A new language without a linter fails here,
 // because ESLint and the other tools skip a file that they do not know.
 const LINTERS = [
@@ -143,6 +154,7 @@ function coverage() {
 
 /** @type {Record<string, () => boolean | Promise<boolean>>} */
 const CHECKS = {
+	secrets,
 	// ESLint's type-aware rules need the types that astro sync writes to .astro/.
 	sync: () => run(`${ROOT}node_modules/.bin/astro`, ['sync']),
 	format: () => run('node', ['scripts/format.mjs', '--check']),

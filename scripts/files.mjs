@@ -9,19 +9,27 @@ export const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const EXCLUDED = ['scripts/fixtures/'];
 
 /**
- * Tracked files and new files that Git does not ignore, relative to ROOT.
+ * Every tracked file and every new file that Git does not ignore, relative to the root.
+ * @param {string} [root] a repository directory with a trailing slash
  * @returns {string[]}
  */
-export function repoFiles() {
+export function allFiles(root = ROOT) {
 	const out = execFileSync(
 		'git',
 		['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--deduplicate'],
-		{ cwd: ROOT, encoding: 'utf8' },
+		{ cwd: root, encoding: 'utf8' },
 	);
 
 	return out
 		.split('\0')
-		.filter((file) => file && existsSync(`${ROOT}${file}`))
-		.filter((file) => !EXCLUDED.some((prefix) => file.startsWith(prefix)))
+		.filter((file) => file && existsSync(`${root}${file}`))
 		.sort();
+}
+
+/**
+ * The files that the formatters and linters check: all files without the test inputs.
+ * @returns {string[]}
+ */
+export function repoFiles() {
+	return allFiles().filter((file) => !EXCLUDED.some((prefix) => file.startsWith(prefix)));
 }
