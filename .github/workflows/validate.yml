@@ -28,6 +28,15 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      # The linters read the frontmatter of the runnable pages with PyYAML.
+      - name: Set Up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.14.10
+
+      - name: Install PyYAML
+        run: python3 -m pip install PyYAML==6.0.5
+
       - name: Download Pinned Linters
         run: npm run tools
 
@@ -47,3 +56,39 @@ jobs:
 
       - name: Build Site
         run: npm run build
+
+  lab_tool:
+    name: Test Lab Tool
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NIX_CONFIG: experimental-features = nix-command flakes
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set Up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.14.10
+
+      - name: Install PyYAML
+        run: python3 -m pip install PyYAML==6.0.5
+
+      # The suite parses nix blocks, and gets actionlint and Docker Compose from the pinned Nixpkgs.
+      - name: Install Nix
+        run: |
+          curl -fsSL https://releases.nixos.org/nix/nix-2.36.1/install -o "$RUNNER_TEMP/install-nix"
+          echo "70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36  $RUNNER_TEMP/install-nix" | sha256sum -c -
+          sh "$RUNNER_TEMP/install-nix" --no-daemon --yes --no-channel-add
+          echo "$HOME/.nix-profile/bin" >>"$GITHUB_PATH"
+          "$HOME/.nix-profile/bin/nix" registry add nixpkgs github:NixOS/nixpkgs/dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0
+
+      # The tool runs a page with env: host only under a memory limit. sudo keeps no
+      # variables, and Ubuntu 26.04 ignores its -E option, so the step names each one.
+      - name: Run Suite Without VMs
+        run: >-
+          sudo env "PATH=$PATH" "HOME=$HOME" "NIX_CONFIG=$NIX_CONFIG"
+          "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+          systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=8G
+          tools/lab/test-lab.sh

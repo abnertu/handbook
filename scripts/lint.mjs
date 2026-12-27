@@ -127,6 +127,19 @@ async function shellcheck() {
 	return passed;
 }
 
+/**
+ * The verification block of each guide and lab, and the directives and the banned phrases that the
+ * writing guide lists.
+ * @returns {boolean}
+ */
+function lab() {
+	const results = ['guide', 'verify'].map((name) =>
+		run('python3', ['tools/lab/format-check.py', name]),
+	);
+
+	return !results.includes(false);
+}
+
 /** @returns {boolean} */
 function secrets() {
 	const { count, problems } = secretProblems(ROOT);
@@ -196,6 +209,7 @@ const CHECKS = {
 	python,
 	shellcheck,
 	actionlint,
+	lab,
 	prose: () => run('node', ['scripts/lint-prose.mjs']),
 	coverage,
 };
