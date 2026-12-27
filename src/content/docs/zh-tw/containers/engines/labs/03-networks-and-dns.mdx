@@ -58,7 +58,7 @@ import { Steps } from '@astrojs/starlight/components';
 
      預期輸出中的 `…` 代表省略的行，或每次不同的 ID，編號與位址。
 
-  2. 在兩個網路各啟動一個名為 `web` 的 nginx:
+  2. 在兩個網路各啟動一個名為 `web` 的 nginx。這個映像檔的 nginx 監聽 8080 port:
 
      ```sh
      podman run -d --name web --network labnet docker.io/nginx/nginx-unprivileged:1.30-alpine
@@ -123,7 +123,7 @@ import { Steps } from '@astrojs/starlight/components';
      wget: bad address 'web:8080'
      ```
 
-     rootless Podman 的預設網路是 pasta ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))，Docker 的預設網路是 `bridge`，其中的容器只能以 IP 位址互相連線 ([Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/))。兩者都不提供容器名稱的 DNS。
+     rootless Podman 的預設網路是 pasta ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))，Docker 的預設網路是 `bridge`，其中的容器只能以 IP 位址互相連線 ([Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/))。兩者都不提供容器名稱的 DNS。
 
   5. 找出 Docker 容器的 veth。容器中的 `eth0@ifN` 表示它的另一端是主機上編號 N 的介面:
 
@@ -190,7 +190,7 @@ import { Steps } from '@astrojs/starlight/components';
      … /usr/sbin/docker-proxy -proto tcp -host-ip 127.0.0.1 -host-port 8081 -container-ip 172.18.0.… -container-port 8080
      ```
 
-     DNAT 規則轉送從其他介面進來的封包。從主機本身連往 `127.0.0.1` 的連線由 `docker-proxy` 轉送，因為 dockerd 的 `--userland-proxy` 預設開啟 ([dockerd](https://docs.docker.com/reference/cli/dockerd/))。rootless Podman 的規則在 rootless network namespace 中 netavark 的表格。`podman unshare --rootless-netns` 在這個 namespace 中執行指令 ([`podman-unshare(1)`](https://docs.podman.io/en/latest/markdown/podman-unshare.1.html#rootless-netns)):
+     DNAT 規則轉送從其他介面進來的封包。從主機本身連往 `127.0.0.1` 的連線由 `docker-proxy` 轉送，因為 dockerd 的 `--userland-proxy` 預設開啟 ([dockerd](https://docs.docker.com/reference/cli/dockerd/))。rootless Podman 的 `rootlessport` 行程在主機上監聽 `127.0.0.1:8080`，把連線轉進 rootless network namespace，DNAT 規則在這個 namespace 中 netavark 的表格。`podman unshare --rootless-netns` 在這個 namespace 中執行指令 ([`podman-unshare(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-unshare.1.html#rootless-netns)):
 
      ```sh
      podman run -d --name pub --network labnet -p 127.0.0.1:8080:8080 docker.io/nginx/nginx-unprivileged:1.30-alpine
@@ -220,6 +220,8 @@ curl -s http://127.0.0.1:8081/ | grep title
 ```
 
 ## 清理
+
+`docker.io/nginx/nginx-unprivileged:1.30-alpine` 與 `docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它們。不再需要時，以 `podman rmi` 與 `sudo docker rmi` 刪除。
 
 ```sh
 podman rm -f -t 0 web pub
