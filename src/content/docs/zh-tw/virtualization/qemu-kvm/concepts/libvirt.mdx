@@ -18,9 +18,9 @@ libvirt 是管理 VM 的 API 與 daemon。`virsh`，`virt-install` 與 virt-mana
 | 網路 | user-mode，或自己以 root 建立 bridge 與 tap | 虛擬網路，含 bridge，DHCP，DNS 與 NAT |
 | 隔離 | QEMU 以你的帳號執行 | QEMU 以專用帳號執行，每台 VM 一個 AppArmor 或 SELinux 標籤 |
 
-本手冊在 Debian 13 VM 中實測時，libvirt 產生的 QEMU 命令列有 `-nodefaults` 與 `-no-user-config`，裝置全部以 `-device` 與 `-blockdev` 逐一列出。網路以 `-netdev tap` 接到 libvirt 預先開好的 tap，傳給 QEMU 的是檔案描述元 (`fd=33`)。QEMU 以 `libvirt-qemu` 帳號執行，AppArmor 標籤是 `libvirt-<VM 的 UUID>`。
+本手冊在 Debian 13 VM 中實測時，libvirt 產生的 QEMU 命令列有 `-nodefaults` 與 `-no-user-config`，裝置全部以 `-device` 與 `-blockdev` 逐一列出。libvirt 以 JSON 寫出 `-device`，`-blockdev` 與 `-netdev` 的值。網路的 `-netdev` 是 `{"type":"tap","fd":"33",...}`: libvirt 預先開好 tap，再把它的檔案描述子傳給 QEMU。QEMU 以 `libvirt-qemu` 帳號執行，AppArmor 標籤是 `libvirt-<VM 的 UUID>`。
 
-`virsh domxml-to-native` 可以把 domain XML 轉成 QEMU 的參數，但這些參數依賴 libvirt 預先開好的檔案描述元與 monitor 上的設定，不能直接拿來執行 QEMU ([QEMU driver](https://libvirt.org/drvqemu.html#converting-from-domain-xml-to-qemu-args))。
+`virsh domxml-to-native` 可以把 domain XML 轉成 QEMU 的參數，但這些參數依賴 libvirt 預先開好的檔案描述子與 monitor 上的設定，不能直接拿來執行 QEMU ([QEMU driver](https://libvirt.org/drvqemu.html#converting-from-domain-xml-to-qemu-args))。
 
 ## domain XML
 
@@ -48,9 +48,9 @@ libvirt 稱 VM 為 domain。domain XML 描述 VM 的一切: 名稱，記憶體�
 | QEMU 的權限 | 可以比用戶端高，存取主機的區塊裝置，PCI，USB 與網路裝置 | 與你的帳號相同 |
 | 用途 | 伺服器，需要主機資源的 VM | 桌面，磁碟放在家目錄的 VM |
 | 設定檔 | `/etc/libvirt/qemu.conf` | `$XDG_CONFIG_HOME/libvirt/qemu.conf` |
-| 網路 | libvirt 的虛擬網路與 bridge | 沒有 root，不能建立 bridge 或 tap |
+| 網路 | libvirt 的虛擬網路與 bridge | user-mode 網路，由 QEMU 內建的 SLIRP 提供，也可以改用 passt。沒有 root，不能建立 bridge 或 tap，但能使用預先建立的 tap (`managed='no'`) |
 
-([Driver instances](https://libvirt.org/drvqemu.html#driver-instances)，[Location of configuration files](https://libvirt.org/drvqemu.html#location-of-configuration-files))
+([Driver instances](https://libvirt.org/drvqemu.html#driver-instances)，[Location of configuration files](https://libvirt.org/drvqemu.html#location-of-configuration-files)，[Userspace connection using SLIRP](https://libvirt.org/formatdomain.html#userspace-connection-using-slirp)，[Generic ethernet connection](https://libvirt.org/formatdomain.html#generic-ethernet-connection))
 
 在 Debian 13 上，一般帳號的 `virsh uri` 是 `qemu:///session`，`sudo virsh uri` 是 `qemu:///system`。兩者的 VM 互相看不到，所以 `virsh list` 找不到一台 VM 時，先確認 URI。`qemu:///system` 的主要 socket 給連線者等同 root shell 的權限 ([Monolithic sockets](https://libvirt.org/daemons.html#monolithic-sockets))。
 
@@ -96,7 +96,7 @@ libvirt 的虛擬網路是主機上的一個 bridge，加上 libvirt 啟動的 d
 
 - VM 只活一次，例如 CI 中的測試。[Nacre](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/scripts/tests/test_iso_vm.py) 的安裝測試在 GitHub Actions 中直接以 `qemu-system-x86_64` 開機並安裝 Arch Linux。
 - 沒有 root，或不想在主機上執行系統服務。user-mode 網路與 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) 不需要 libvirt。
-- 要完全掌握 QEMU 的旗標。
+- 要自己決定每一個 QEMU 旗標。libvirt 依 domain XML 產生命令列。XML 沒有對應元素的旗標可以寫在 `<qemu:commandline>` 中，但 libvirt 的文件說這個方式不受支援，升級 QEMU 或 libvirt 後可能失效 ([Pass-through of arbitrary qemu commands](https://libvirt.org/drvqemu.html#pass-through-of-arbitrary-qemu-commands))。
 
 改用 libvirt 的情況:
 

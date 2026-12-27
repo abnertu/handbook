@@ -54,7 +54,7 @@ libvirt 以 domain XML 描述一台 VM。本頁列出常用的元素，以及本
 
 ## 元素與 QEMU 旗標
 
-下表的 QEMU 旗標取自上面這台 VM 執行時的命令列 (Debian 13，libvirt 11.3.0，QEMU 10.0)。
+下表的 QEMU 旗標取自上面這台 VM 執行時的命令列 (Debian 13，libvirt 11.3.0，QEMU 10.0)。libvirt 以 JSON 寫出 `-device`，`-blockdev` 與 `-netdev` 的值，例如 `-netdev {"type":"tap","fd":"33",...}`。表中只列出裝置或後端的名稱。
 
 | 元素 | 作用 | QEMU 旗標 | virt-install 選項 |
 | --- | --- | --- | --- |
@@ -66,7 +66,7 @@ libvirt 以 domain XML 描述一台 VM。本頁列出常用的元素，以及本
 | `<cpu mode='host-passthrough'>` | 把主機 CPU 原樣交給 guest | `-cpu host,migratable=on` | `--cpu host-passthrough` |
 | `<disk device='disk'>` 與 `<target bus='virtio'>` | virtio 磁碟 | `-blockdev` 與 `-device virtio-blk-pci` | `--disk <路徑>` |
 | `<disk device='cdrom'>` | 唯讀光碟 | `-blockdev` 與 `-device ide-cd` | `--disk <路徑>,device=cdrom` |
-| `<interface type='network'>` | 接到 libvirt 的虛擬網路 | `-netdev tap,fd=...` 與 `-device virtio-net-pci` | `--network network=default` |
+| `<interface type='network'>` | 接到 libvirt 的虛擬網路 | `-netdev` (`type` 是 `tap`) 與 `-device virtio-net-pci` | `--network network=default` |
 | `<serial type='pty'>` | serial port，`virsh console` 連到它 | `-chardev pty` 與 `-device isa-serial` | 預設 |
 | `<video><model type='vga'>` | VGA 顯示卡 | `-device VGA` | `--video vga` |
 
