@@ -9,7 +9,7 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15，略過 1 個區塊
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28，略過 1 個區塊
 :::
 
 Debian 的 cloud image 是裝好系統的磁碟映像檔，沒有可以登入的密碼。第一次開機時，映像檔中的 cloud-init 從資料來源讀取 SSH 公鑰等設定 ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html))。本頁以一般帳號開出這樣一台 VM。網路使用 QEMU 內建的 user-mode 網路，不建立網路介面，所以不需要 root。代價是主機只能經由轉送的 port 連進 guest，而 guest 用到的記憶體都由你的 QEMU 行程配置，算在你的帳號上。
@@ -37,7 +37,7 @@ sha512sum --ignore-missing -c SHA512SUMS
 debian-13-genericcloud-amd64.qcow2: OK
 ```
 
-`latest` 目錄是 Debian 13 最新的一次建置。`SHA512SUMS` 列出目錄中每個檔案的雜湊，`--ignore-missing` 只核對已經下載的檔案。已經下載過映像檔時，第二行不再下載，但仍核對它與最新的 `SHA512SUMS` 相符。Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。`genericcloud` 與 `generic` 映像檔相同，只是 kernel 的硬體驅動程式較少 ([Debian Official Cloud Images](https://cloud.debian.org/images/cloud/))。VM 用到的 virtio 驅動程式都在其中。
+`latest` 目錄是 Debian 13 最新的一次建置，[上一層的目錄列表](https://cloud.debian.org/images/cloud/trixie/) 列出每一次建置的日期。`SHA512SUMS` 列出目錄中每個檔案的雜湊，`--ignore-missing` 只核對已經下載的檔案。已經下載過映像檔時，第二行不再下載，但仍核對它與最新的 `SHA512SUMS` 相符。Debian 更新 `latest` 後，先前下載的映像檔核對失敗，`sha512sum` 以非 0 的結束碼結束 ([sha512sum](https://www.gnu.org/software/coreutils/manual/html_node/md5sum-invocation.html))。這時刪掉 `~/vm/images/debian-13-genericcloud-amd64.qcow2`，重新下載並核對。以這個映像檔為 backing file 的 overlay 也要重新建立。`genericcloud` 與 `generic` 映像檔相同，只是 kernel 的硬體驅動程式較少 ([Debian Official Cloud Images](https://cloud.debian.org/images/cloud/))。VM 用到的 virtio 驅動程式都在其中。
 
 ## 建立 overlay
 
@@ -83,7 +83,7 @@ ssh_authorized_keys:
 xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
 ```
 
-`-V` 設定檔案系統的標籤，NoCloud 依標籤 `cidata` 找到 seed。`-J` 加上 Joliet 目錄樹。`-r` 啟用 Rock Ridge，並把所有檔案的擁有者設為 0，讓所有人可讀 ([xorrisofs](https://www.gnu.org/software/xorriso/man_1_xorrisofs.html))。
+`-V` 設定檔案系統的標籤，NoCloud 依標籤 `cidata` 找到 seed。`-J` 加上 Joliet 目錄樹。`-r` 啟用 Rock Ridge，並把所有檔案的擁有者設為 0，讓所有人可讀 ([xorrisofs](https://www.gnu.org/software/xorriso/man_1_xorrisofs.html))。加上 `-quiet` 後，xorriso 仍印出一行自己的版本，例如 `xorriso 1.5.8.pl02 : RockRidge filesystem manipulator, libburnia project.`，這不是錯誤。
 
 ## 開機
 
@@ -132,11 +132,11 @@ grep -a -o -E 'Linux version [^ ]+|Booting paravirtualized kernel on [A-Za-z]+' 
 ```
 
 ```text
-Linux version 6.12.121+deb13-cloud-amd64
+Linux version …+deb13-cloud-amd64
 Booting paravirtualized kernel on KVM
 ```
 
-第二行表示 guest 的 kernel 偵測到 KVM。port 轉送只在 `127.0.0.1` 上監聽:
+`…` 是 kernel 的版本。Debian 更新映像檔時，kernel 的版本可能跟著變。第二行表示 guest 的 kernel 偵測到 KVM。port 轉送只在 `127.0.0.1` 上監聽:
 
 ```sh
 ss -ltn 'sport = :2222'
@@ -151,18 +151,18 @@ LISTEN 0 1 127.0.0.1:2222 0.0.0.0:*
 QEMU 一啟動就在主機上接受 port 2222 的連線，guest 的 sshd 要到開機後段才回應，在那之前 SSH 會逾時。所以先重試到可以登入為止:
 
 ```sh
-timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
-ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'hostname; uname -r; systemd-detect-virt; ip -4 -br address show scope global'
+timeout 120 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'hostname; uname -r; systemd-detect-virt; ip -4 -br address show scope global'
 ```
 
 ```text
 cloud
-6.12.121+deb13-cloud-amd64
+…+deb13-cloud-amd64
 kvm
 enp0s2 UP 10.0.2.15/24 …
 ```
 
-`…` 省略位址後面的 `metric` 欄位。guest 的帳號是 `debian`。`UserKnownHostsFile=known_hosts` 把這台 VM 的主機金鑰記在 VM 的目錄，不寫進 `~/.ssh/known_hosts`。`accept-new` 自動記下第一次看到的金鑰，但拒絕連到金鑰改變的主機 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking))。cloud-init 在每台新 VM 的第一次開機產生新的主機金鑰，它們若都記在 `~/.ssh/known_hosts` 中 `127.0.0.1` 的 port 2222，下一台 VM 就會被拒絕。
+第二行的 `…` 是 kernel 的版本，最後一行的 `…` 省略位址後面的 `metric` 欄位。guest 的帳號是 `debian`。`IdentitiesOnly=yes` 讓 `ssh` 只使用 `-i` 指定的金鑰，否則 SSH agent 中的金鑰太多時，sshd 會在試到 `vm_key` 之前結束連線 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#IdentitiesOnly))。`UserKnownHostsFile=known_hosts` 把這台 VM 的主機金鑰記在 VM 的目錄，不寫進 `~/.ssh/known_hosts`。`accept-new` 自動記下第一次看到的金鑰，但拒絕連到金鑰改變的主機 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking))。cloud-init 在每台新 VM 的第一次開機產生新的主機金鑰，它們若都記在 `~/.ssh/known_hosts` 中 `127.0.0.1` 的 port 2222，下一台 VM 就會被拒絕。
 
 ## port 已被占用
 
@@ -183,7 +183,7 @@ qemu-system-x86_64: -nic user,hostfwd=tcp:127.0.0.1:2222-:22: Could not set up h
 ## 關機
 
 ```sh
-ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
 timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
 ```
 
