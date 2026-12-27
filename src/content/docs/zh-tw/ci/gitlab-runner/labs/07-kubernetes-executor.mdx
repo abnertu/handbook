@@ -4,12 +4,15 @@ description: 在本機 kind 叢集中以 Helm 安裝 runner，觀察每個 job �
 sidebar:
   label: "7. Kubernetes executor"
   order: 7
+lab:
+  env: gitlab-docker
+  versions: [docker, kind, kubernetes, helm, gitlab]
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-依官方文件核對: GitLab Runner 19.5.3，Helm chart 0.94.3，2026-12-26，未實機執行: lab 沒有 Kubernetes 叢集
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，kind 0.33.0，Kubernetes 1.37.0，Helm 4.3.3，GitLab 19.5.3，2026-12-28，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
 :::
 
 Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes API，為每個 job 建立一個 Pod。job 的 build，helper 與 service 容器都在這個 Pod 中，共用同一個網路。這個練習在本機的 kind 叢集中安裝 runner，在 job 執行時查看它的 Pod，確認這些容器與它們的資源設定。
@@ -30,8 +33,12 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
 
 ## 步驟
 
+{/* lab: hook=kubernetes-tools */}
+
 <Steps>
   1. 設定 GitLab 的網址，並建立工作目錄。使用 GitLab.com 時填入 `https://gitlab.com`:
+
+     {/* lab: id=variables replace="https://gitlab.example.com http://gitlab.example.com" */}
 
      ```sh
      GITLAB_URL="https://gitlab.example.com"
@@ -39,33 +46,49 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
      cd ~/k8s-runner-lab
      ```
 
-  2. 建立 kind 叢集與 namespace。kind 把 `kubectl` 目前的 context 切換到新叢集，後面的指令都對它執行:
+  2. 建立 kind 叢集與 namespace。kind 把 `kubectl` 目前的 context 切換到新叢集，後面的指令仍然以 `--context` 或 `--kube-context` 指定 `kind-runner-lab`，所以叢集沒有建立成功，或你之後換了 context 時，它們不會改到別的叢集:
+
+     {/* lab: id=cluster */}
 
      ```sh
      kind create cluster --name runner-lab
-     kubectl config current-context
-     kubectl create namespace gitlab-runner
+     kubectl --context kind-runner-lab create namespace gitlab-runner
      ```
 
-     第二個指令印出 `kind-runner-lab`。印出其他名稱時先停下來，避免把 runner 裝到別的叢集。
+     ```text
+     namespace/gitlab-runner created
+     ```
 
   3. 在練習專案開啟 **Settings** > **CI/CD** > **Runners**，選擇 **Create project runner**。tags 填入 `lab,k8s`，不要勾選 **Run untagged**，說明填入 `lab-k8s`，然後選擇 **Create runner**。複製 `glrt-` 開頭的 token，GitLab 只在建立時短暫顯示它。
 
-  4. 把 token 存成 Secret。`read -rs` 不顯示輸入的內容，`printf` 是 shell 內建的指令，所以 token 只經過 pipe，不會出現在任何行程的參數中:
+     {/* lab: hook=create-runner name=lab-k8s tags=lab,k8s secret=lab-k8s */}
+
+  4. 單獨執行下列指令，貼上 token 再按 Enter。`read -rs` 不顯示輸入的內容:
+
+     {/* lab: id=token stdin=@secret:lab-k8s */}
 
      ```sh
      read -rs CI_SERVER_TOKEN
+     ```
+
+     再把 token 存成 Secret。`printf` 是 shell 內建的指令，所以 token 只經過 pipe，不會出現在任何行程的參數中:
+
+     {/* lab: id=secret */}
+
+     ```sh
      printf '%s' "$CI_SERVER_TOKEN" |
-       kubectl create secret generic lab-runner-token --namespace gitlab-runner \
+       kubectl --context kind-runner-lab create secret generic lab-runner-token --namespace gitlab-runner \
          --from-file=runner-token=/dev/stdin \
          --from-literal=runner-registration-token=
      unset CI_SERVER_TOKEN
-     kubectl describe secret lab-runner-token --namespace gitlab-runner
+     kubectl --context kind-runner-lab describe secret lab-runner-token --namespace gitlab-runner
      ```
 
      最後一個指令只列出欄位名稱與長度，不顯示內容。`runner-token` 的長度不能是 0。chart 會掛載兩個欄位，所以已經棄用的 `runner-registration-token` 也必須存在，值留空 ([Installing GitLab Runner with Helm chart](https://docs.gitlab.com/ci/runners/new_creation_workflow/#installing-gitlab-runner-with-helm-chart))。
 
   5. 建立 `~/k8s-runner-lab/values.yaml`:
+
+     {/* lab: file=/home/lab/k8s-runner-lab/values.yaml */}
 
      ```yaml title="values.yaml"
      rbac:
@@ -91,20 +114,27 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
 
   6. 安裝 runner。chart 0.94.3 安裝 GitLab Runner 19.5.3，兩者的版本對應以 `helm search repo -l gitlab/gitlab-runner` 查詢:
 
+     {/* lab: id=install */}
+
      ```sh
      helm repo add gitlab https://charts.gitlab.io
      helm repo update gitlab
      helm install gitlab-runner gitlab/gitlab-runner \
        --version 0.94.3 \
        --namespace gitlab-runner \
+       --kube-context kind-runner-lab \
        --set gitlabUrl="$GITLAB_URL" \
        --values values.yaml
-     kubectl rollout status deployment/gitlab-runner --namespace gitlab-runner --timeout=5m
+     kubectl --context kind-runner-lab rollout status deployment/gitlab-runner --namespace gitlab-runner --timeout=5m
      ```
 
-     chart 在 Pod 啟動 60 秒後才第一次檢查它是否就緒，所以最後一個指令至少等一分鐘。逾時的時候，以 `kubectl logs deployment/gitlab-runner --namespace gitlab-runner` 查看註冊失敗的原因。這個檢查只看 runner 的行程是否存在，所以指令成功之後，還要在 GitLab 確認 `lab-k8s` 是 online。
+     chart 在 Pod 啟動 60 秒後才第一次檢查它是否就緒，所以最後一個指令至少等一分鐘。逾時的時候，以 `kubectl --context kind-runner-lab logs deployment/gitlab-runner --namespace gitlab-runner` 查看註冊失敗的原因。這個檢查只看 runner 的行程是否存在，所以指令成功之後，還要在 GitLab 確認 `lab-k8s` 是 online。
+
+     {/* lab: hook=runner-status name=lab-k8s */}
 
   7. 把練習專案的 `.gitlab-ci.yml` 換成下列內容，commit 並推送:
+
+     {/* lab: file=/home/lab/k8s-runner-lab/.gitlab-ci.yml */}
 
      ```yaml title=".gitlab-ci.yml"
      k8s-redis:
@@ -118,23 +148,39 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
          - until redis-cli -h db ping; do sleep 1; done
          - redis-cli -h db set lab ok
          - redis-cli -h localhost get lab
-         - grep -w db /etc/hosts
+         - grep -w db /etc/hosts | cut -f 1
          - sleep 120
      ```
 
      job 以名稱 `db` 寫入，再從 `localhost` 讀取。最後的 `sleep` 讓 Pod 多留兩分鐘，供下一步查看。
 
+     {/* lab: hook=pipeline id=running ci=/home/lab/k8s-runner-lab/.gitlab-ci.yml until=running job=k8s-redis */}
+
   8. job 執行到 `sleep` 時，列出 job Pod 與它的容器，再列出 build 容器的資源設定。runner 為每個 job Pod 加上 `project.runner.gitlab.com/id` 標籤，manager 的 Pod 沒有這個標籤:
 
+     {/* lab: id=pods */}
+
      ```sh
-     kubectl get pods --namespace gitlab-runner
-     kubectl get pods --namespace gitlab-runner \
+     kubectl --context kind-runner-lab wait --namespace gitlab-runner --for=condition=Ready pod \
+       --selector project.runner.gitlab.com/id --timeout=5m
+     kubectl --context kind-runner-lab get pods --namespace gitlab-runner
+     kubectl --context kind-runner-lab get pods --namespace gitlab-runner \
        --selector project.runner.gitlab.com/id \
        --output jsonpath='{range .items[*]}{.metadata.name}{": "}{.spec.containers[*].name}{"\n"}{end}'
-     kubectl get pods --namespace gitlab-runner \
+     kubectl --context kind-runner-lab get pods --namespace gitlab-runner \
        --selector project.runner.gitlab.com/id \
        --output jsonpath='{.items[*].spec.containers[?(@.name=="build")].resources}{"\n"}'
      ```
+
+     ```text
+     NAME                                               READY   STATUS    …
+     gitlab-runner-…                                    1/1     Running   …
+     runner-…                                           3/3     Running   …
+     runner-…: build helper db
+     {"limits":{"memory":"512Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}
+     ```
+
+     `kubectl wait` 等到 job Pod 的容器都啟動，才執行後面的指令。它印出 `no matching resources found` 時，runner 還沒有建立 Pod，再執行一次。`…` 代表省略的文字。
 </Steps>
 
 ## 確認結果
@@ -143,8 +189,22 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
 - 步驟 8 的第一個指令列出 manager 的 Pod，名稱以 `gitlab-runner-` 開頭，以及 job Pod，名稱以 `runner-` 開頭。
 - 第二個指令列出 `build`，`helper` 與 `db` 三個容器。service 有符合 DNS label 規則的 `alias` 時，容器以它命名，沒有時命名為 `svc-0` 這類名稱 ([How the runner creates Kubernetes pods](https://docs.gitlab.com/runner/executors/kubernetes/#how-the-runner-creates-kubernetes-pods))。
 - 第三個指令印出的 request 與 limit 與 `values.yaml` 相同。
-- job log 出現 `PONG`，`OK` 與 `ok`。從 `localhost` 讀得到以 `db` 寫入的值，因為 runner 在 Pod 的 `/etc/hosts` 中把 `db` 指向 `127.0.0.1`，`grep` 印出的就是這一行。
-- job 結束後，再執行一次 `kubectl get pods --namespace gitlab-runner`，job Pod 已經被刪除。
+- job log 出現 `PONG`，`OK` 與 `ok`。從 `localhost` 讀得到以 `db` 寫入的值，因為 runner 在 Pod 的 `/etc/hosts` 中把 `db` 指向 `127.0.0.1`，`grep` 與 `cut` 印出的就是這個位址。
+- job 結束後，job Pod 先顯示為 `Terminating`，再被刪除。下列指令等待它消失，再確認沒有留下 job Pod。
+
+{/* lab: hook=pipeline id=finished last=yes trace="PONG|OK|ok|127.0.0.1" */}
+
+{/* lab: id=gone */}
+
+```sh
+kubectl --context kind-runner-lab wait --namespace gitlab-runner --for=delete pod \
+  --selector project.runner.gitlab.com/id --timeout=2m
+kubectl --context kind-runner-lab get pods --namespace gitlab-runner --selector project.runner.gitlab.com/id
+```
+
+```text
+No resources found in gitlab-runner namespace.
+```
 
 同一個 Pod 的容器共用網路，所以兩個 service 不能監聽相同的 port。這與 Docker executor 不同，後者的每個 service 有自己的位址。
 
@@ -152,14 +212,19 @@ Kubernetes executor 不在 runner 主機上執行 job，而是呼叫 Kubernetes 
 
 先在 GitLab 暫停 `lab-k8s` runner，並等待執行中的 job 結束。runner 被移除時仍在執行的 job 會失敗。
 
+{/* lab: hook=pause-runner name=lab-k8s */}
+
 ```sh
-helm uninstall gitlab-runner --namespace gitlab-runner
+helm uninstall gitlab-runner --namespace gitlab-runner --kube-context kind-runner-lab
 kind delete cluster --name runner-lab
 helm repo remove gitlab
 rm -r ~/k8s-runner-lab
 ```
 
 - `helm uninstall` 只從 GitLab 移除 runner manager，不刪除 runner。最後在 GitLab 中刪除 `lab-k8s` runner，它的 token 才會失效。
+
+{/* lab: hook=delete-runner name=lab-k8s */}
+
 - 刪除叢集時，namespace，Secret 與叢集中的映像檔一併移除。原本就在使用 `gitlab` 這個 Helm repository 時，略過 `helm repo remove`。
 - kind 的節點映像檔 `kindest/node` 留在 Docker 中。不再使用 kind 時，以 `docker image ls kindest/node` 找到它的 ID，再以 `docker image rm` 刪除。
 
@@ -167,7 +232,7 @@ rm -r ~/k8s-runner-lab
 
 ## 延伸挑戰
 
-- 把 `memory_request` 與 `memory_limit` 都改為 `128Mi`，以 `helm upgrade` 套用，並在 `script` 的最後加上 `head -c 256M /dev/zero | tail >/dev/null`。`tail` 會把這 256 MB 留在記憶體中。先預測 job 會不會失敗，再找出原因記錄在哪裡。
+- 把 `memory_request` 與 `memory_limit` 都改為 `128Mi`，以 `helm upgrade` 套用，同樣加上 `--kube-context kind-runner-lab`，並在 `script` 的最後加上 `head -c 256M /dev/zero | tail >/dev/null`。`tail` 會把這 256 MB 留在記憶體中。先預測 job 會不會失敗，再找出原因記錄在哪裡。
 - 移除 service 的 `alias`，預測容器的名稱與 job 能使用的主機名稱，再驗證。
 - 為 `values.yaml` 加上 `rbac.rules`，只留下 [job 需要的權限](https://docs.gitlab.com/runner/executors/kubernetes/#configure-runner-api-permissions)，並確認 job 仍然成功。
 - 在叢集中部署 MinIO，設定分散式 cache，讓連續兩次執行的 job 使用同一份 cache。
