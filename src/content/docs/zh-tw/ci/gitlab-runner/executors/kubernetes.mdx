@@ -63,7 +63,7 @@ Kubernetes 依 request 排程 Pod，依 limit 限制用量。只設定 limit 時
 
 `node_selector` 把 job Pod 限制在符合標籤的節點，讓 job 不與其他服務搶資源。節點另外加上 taint，並以 `node_tolerations` 讓 job Pod 容許它，其他服務就不會排到這些節點。
 
-叢集要等 cluster autoscaler 增加節點時，job 會跟著等待。runner 18.10 起可以用 `[runners.kubernetes.autoscaler]` 維持低優先權的 pause Pod，先占住容量，job 出現時由 job Pod 取代 ([Pause pods](https://docs.gitlab.com/runner/executors/kubernetes/#pre-warm-cluster-capacity-with-pause-pods))。代價是閒置的節點也要付費。
+叢集要等 cluster autoscaler 增加節點時，job 會跟著等待。runner 18.10 起可以用 `[runners.kubernetes.autoscaler]` 維持低優先權的 pause Pod，先占住容量，job 出現時由 job Pod 取代 ([Pause pods](https://docs.gitlab.com/runner/executors/kubernetes/#pre-warm-cluster-capacity-with-pause-pods))。代價是閒置的節點也要付費。runner 以 Deployment 建立 pause Pod，並自動建立低優先權的 PriorityClass，所以它的 service account 另外需要 `deployments` 與 `priorityclasses` 的權限，下一節的表沒有列出。PriorityClass 不屬於任何 namespace，它的權限要以 ClusterRole 與 ClusterRoleBinding 授予 ([Required RBAC permissions](https://docs.gitlab.com/runner/executors/kubernetes/#required-rbac-permissions))。
 
 ## 權限與安全
 
