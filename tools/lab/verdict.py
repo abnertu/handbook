@@ -814,13 +814,33 @@ def cmd_units_env_fact(arg: str, fact: str) -> int:
     return report(failures, f"units: {len(pages)} run pages ran with {name}={value}")
 
 
-# A number in a table cell or in output: not part of a word such as qcow2 or x86_64.
-NUMBER = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)")
+# A number in a table cell or in output, alone or joined to a unit, such as 512M, 2.5x or 30ms.
+# It is not part of a word such as qcow2 or x86_64, or of a name such as SHA-256. Only the digits
+# are compared.
+UNIT = r"(?:[KMGTPkmgt]i?(?:B|b|bit|Hz)?|B|Hz|[mnuµ]?s|min|[hdx])"
+NUMBER = re.compile(rf"(?<![A-Za-z0-9_.])(?<![A-Za-z]-)(\d+(?:\.\d+)?){UNIT}?(?![A-Za-z0-9_]|\.\d)")
 
 
-def numbered_tables(text: str) -> list[tuple[int, str, list[tuple[int, dict[str, str]]]]]:
+# A name that holds digits: a word from its first letter on, or an acronym with a hyphen. x4 can be
+# a factor, so it is no name.
+NAME = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?!x[\d.]+(?![\w]))"
+    r"(?:[A-Z]{2,}-\d+(?:-[A-Z]+)*|[A-Za-z][A-Za-z_]*\d[A-Za-z0-9_.]*)(?![A-Za-z0-9_-])"
+)
+
+
+def unread_numbers(cell: str) -> list[str]:
+    """The words of a cell with digits that are no name and that NUMBER does not read, such as
+    4vCPU. Inline code is no measured value."""
+    rest = NUMBER.sub(" ", NAME.sub(" ", re.sub(r"`[^`]*`", " ", cell)))
+
+    return re.findall(r"[A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*", rest)
+
+
+def numbered_tables(text: str) -> list[tuple[int, str, list[tuple[int, list[tuple[str, str]]]]]]:
     """Each `{/* lab: numbers=<id> */}` line and the rows of the Markdown table that follows it,
-    after at most one blank line, as (directive line, unit id, [(line, {header: cell})])."""
+    after at most one blank line, as (directive line, unit id, [(line, [(header, cell)])]). The
+    first row is the header itself."""
     lines = text.splitlines()
     tables = []
     for index, line in enumerate(lines):
@@ -841,8 +861,9 @@ def numbered_tables(text: str) -> list[tuple[int, str, list[tuple[int, dict[str,
             cells = [c.strip() for c in lines[at].strip().strip("|").split("|")]
             if header is None:
                 header = cells
+                rows.append((at + 1, list(zip(header, header, strict=True))))
             elif not all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
-                rows.append((at + 1, dict(zip(header, cells, strict=False))))
+                rows.append((at + 1, list(zip(header, cells, strict=False))))
 
             at += 1
 
@@ -880,15 +901,18 @@ def unmarked_tables(text: str, directives: set[int]) -> list[int]:
             index += 1
 
         cells = [c for row in body[2:] for c in row.strip().strip("|").split("|")]
-        if start not in covered and any(NUMBER.search(re.sub(r"`[^`]*`", "", c)) for c in cells):
+        if start not in covered and any(
+            NUMBER.search(re.sub(r"`[^`]*`", "", c)) or unread_numbers(c) for c in cells
+        ):
             found.append(start)
 
     return found
 
 
 def cmd_units_numbers(path: str, at: str | None) -> int:
-    """Each number in the body rows of a table after a `numbers=<id>` directive appears, as the
-    same digits, in the output of that unit. With `at`, that unit ran there."""
+    """Each number in a table after a `numbers=<id>` directive appears, as the same digits, in the
+    output of that unit. The numbers of a body row are on one line of it. With `at`, that unit ran
+    there."""
     _, page_id = lp.page_path(path)
     page = lp.load_rev(page_id)
     t = lp.latest_transcript(page_id)
@@ -902,7 +926,7 @@ def cmd_units_numbers(path: str, at: str | None) -> int:
         failures.append(f"{page_id}: no table after a numbers= directive")
 
     for directive, label, rows in tables:
-        if not rows:
+        if len(rows) < 2:
             failures.append(
                 f"{page_id} line {directive}: numbers={label} is not followed by a table"
             )
@@ -923,10 +947,16 @@ def cmd_units_numbers(path: str, at: str | None) -> int:
 
         output_lines = [set(NUMBER.findall(o)) for o in (unit.get("output") or "").splitlines()]
         printed = set().union(*output_lines)
-        for line, row in rows:
+        for position, (line, row) in enumerate(rows):
             row_count += 1
             values = []
-            for header, cell in row.items():
+            for header, cell in row:
+                for word in unread_numbers(cell):
+                    failures.append(
+                        f"{page_id} line {line}: cannot read the number in {word!r} ({header}); "
+                        "put a space before its unit, or write a name as inline code"
+                    )
+
                 for value in NUMBER.findall(cell.replace("`", "")):
                     count += 1
                     values.append(value)
@@ -936,7 +966,8 @@ def cmd_units_numbers(path: str, at: str | None) -> int:
                         )
 
             if (
-                values
+                position > 0
+                and values
                 and set(values) <= printed
                 and not any(set(values) <= o for o in output_lines)
             ):

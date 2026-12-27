@@ -416,6 +416,31 @@ sed 's/^| TCG 與 KVM | 20.0 |$/| TCG 與 KVM | 20.0 |\n| 差距 | 237.5 |/' "$C
 sed 's/^{\/\* lab: numbers=m2 \*\/}$/{\/* lab: numbers=m2 *\/}\n\nThe table is missing./' "$C/fx/guides/numbers.mdx" | sed '/^| 比較 | 比例 |$/,$d' >"$C/fx/guides/numbers-notable.mdx"
 sed -e 's/^| KVM，qcow2 | 6 | 12.5 |$/| KVM，qcow2 | 6 | 250.0 |/' -e 's/^| TCG | 16 | 250.0 |$/| TCG | 16 | 12.5 |/' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-swapped.mdx"
 sed '/^{\/\* lab: numbers=m2 \*\/}$/d' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-unmarked.mdx"
+cat >"$C/fx/guides/numbers-units.mdx" <<'EOF'
+---
+title: 帶單位的數字
+description: fixture
+lab:
+  env: host
+---
+
+{/* lab: id=m1 */}
+
+```sh
+echo '3 runs: mem 512M, ratio 2.5x'
+```
+
+{/* lab: numbers=m1 */}
+
+| SHA-256，3 次 | 記憶體 | 比例 |
+| --- | --- | --- |
+| KVM，qcow2 | 512M | 2.5x |
+EOF
+sed 's/^| SHA-256，3 次 /| SHA-256，4 次 /' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-header.mdx"
+sed 's/| 512M |/| 256M |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-size.mdx"
+sed 's/| 2.5x |$/| 2.6x |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-factor.mdx"
+sed 's/| 512M |/| 4vCPU |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-suffix.mdx"
+sed 's/| 512M |/| mem-512 |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-hyphen.mdx"
 page() { # name block [directive]
   printf -- '---\ntitle: %s\ndescription: fixture\nlab:\n  env: plain\n---\n\n%s```sh\n%s\n```\n' \
     "$1" "${3:+{/* lab: $3 */\}$'\n'}" "$2" >"$C/fx/guides/$1.mdx"
@@ -578,7 +603,7 @@ printf -- '---\ntitle: 改 known_hosts\ndescription: fixture\nlab:\n  env: host\
 commit host-known
 result "host: a change to the user's known_hosts fails the run" fail "$(HOME="$TMP/realhome" outcome "${RUN[@]}" run fx/guides/host-known)"
 grep -q 'changed ~/.ssh/known_hosts' "$TMP/last.log" || result "  reason names known_hosts" yes no
-for n in numbers numbers-other numbers-noid numbers-derived numbers-notable numbers-swapped numbers-unmarked; do "${RUN[@]}" run "fx/guides/$n" >/dev/null 2>&1; done
+for n in numbers numbers-other numbers-noid numbers-derived numbers-notable numbers-swapped numbers-unmarked numbers-units numbers-header numbers-size numbers-factor numbers-suffix numbers-hyphen; do "${RUN[@]}" run "fx/guides/$n" >/dev/null 2>&1; done
 NUM=(units --numbers-from-transcript --at host)
 result "numbers: each number is in its unit's output" pass "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers.mdx")"
 result "numbers: a number only in another unit's output fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-other.mdx")"
@@ -594,6 +619,18 @@ grep -q 'the numbers of this row are not on one output line of m1' "$TMP/last.lo
 result "numbers: a table with numbers and no directive fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-unmarked.mdx")"
 grep -q 'a table with numbers has no numbers= directive' "$TMP/last.log" || result "  reason names the table" yes no
 result "numbers: --at names another place fails" fail "$(outcome "${VERDICT[@]}" units --numbers-from-transcript --at local "$C/fx/guides/numbers.mdx")"
+result "numbers: header numbers and numbers with a unit are in the output" pass "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-units.mdx")"
+result "numbers: a header number that no unit prints fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-header.mdx")"
+grep -q ' 4 (SHA-256，4 次) is not in the output of m1' "$TMP/last.log" || result "  reason names the header number" yes no
+result "numbers: a size such as 256M that no unit prints fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-size.mdx")"
+grep -q ' 256 (記憶體) is not in the output of m1' "$TMP/last.log" || result "  reason names the size" yes no
+result "numbers: a factor such as 2.6x that no unit prints fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-factor.mdx")"
+grep -q ' 2.6 (比例) is not in the output of m1' "$TMP/last.log" || result "  reason names the factor" yes no
+for n in "suffix 4vCPU" "hyphen mem-512"; do
+  read -r page_name cell <<<"$n"
+  result "numbers: $cell, which cannot be read, fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-$page_name.mdx")"
+  grep -q "cannot read the number in '$cell'" "$TMP/last.log" || result "  reason names the cell" yes no
+done
 # A nix page records whether the build sandbox was on. A fake nix stands for the VM's.
 mkdir -p "$TMP/fakebin-on" "$TMP/fakebin-off"
 printf '#!/bin/sh\necho true\n' >"$TMP/fakebin-on/nix"
