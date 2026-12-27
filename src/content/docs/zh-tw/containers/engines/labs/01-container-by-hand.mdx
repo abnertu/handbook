@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Linux 6.12.121，util-linux 2.41.5，Podman 5.4.2，2026-12-14
+實機執行: Debian 13.8 VM，Linux 6.12.122，util-linux 2.41.5，Podman 5.4.2，2026-12-28
 :::
 
 容器引擎做的事，kernel 都以系統呼叫與檔案提供: namespaces 由 `unshare` 建立，根目錄由 `pivot_root` 切換，資源上限寫在 cgroup 的檔案裡。這個練習不用 Docker 也不用 Podman，只用這三樣東西做出一個 "容器"，所以每一個隔離都是你親手加上的。
@@ -47,11 +47,11 @@ import { Steps } from '@astrojs/starlight/components';
      ```
 
      ```text
-     3.25.0
+     3.25.…
      0
      ```
 
-     `rootfs` 是一個普通的目錄。`rootfs/dev` 是空的。`/dev/null` 這類裝置檔由 runtime 在啟動容器時提供，不在映像檔裡 ([Default Devices](https://github.com/opencontainers/runtime-spec/blob/36852b0d072a4b5da675300a9e73bc4b0853f5c6/config-linux.md#default-devices))。
+     `…` 是修補版本，`alpine:3.25` 這個 tag 會隨更新指向新的版本。`rootfs` 是一個普通的目錄。`rootfs/dev` 是空的。`/dev/null` 這類裝置檔由 runtime 在啟動容器時提供，不在映像檔裡 ([Default Devices](https://github.com/opencontainers/runtime-spec/blob/36852b0d072a4b5da675300a9e73bc4b0853f5c6/config-linux.md#default-devices))。
 
   2. 建立一個 cgroup，記憶體上限 20 MiB，不允許使用 swap:
 
@@ -149,7 +149,7 @@ import { Steps } from '@astrojs/starlight/components';
      0::/byhand
      ```
 
-     `…` 是每次執行都不同的 namespace 編號，行程數與 PID。主機上的 `ps` 看到一個普通的 `sleep` 行程，PID 是主機的編號。`lsns` 列出它所在的每一個 namespace，以及其中 PID 最小的行程。`pid` namespace 只有 `sleep`，`mnt`，`uts`，`ipc` 與 `net` 還多了它的父行程 `unshare`: `unshare` 自己先進入這些 namespaces 再 fork，PID namespace 則只對 fork 出來的子行程生效。`time`，`cgroup` 與 `user` 的代表行程是主機的 `/sbin/init`，因為 `start.sh` 沒有建立這三種 namespace。
+     `…` 是每次執行都不同的 namespace 編號，行程數與 PID。主機上的 `ps` 看到一個普通的 `sleep` 行程，PID 是主機的編號。`lsns` 列出它所在的每一個 namespace，以及其中 PID 最小的行程 (`lsns --list-columns` 對 `PID` 欄的說明是 `lowest PID in the namespace`，見 [`lsns(8)`](https://man7.org/linux/man-pages/man8/lsns.8.html))。`pid` namespace 只有 `sleep`，`mnt`，`uts`，`ipc` 與 `net` 還多了它的父行程 `unshare`: `unshare` 自己先進入這些 namespaces 再 fork，PID namespace 則只對 fork 出來的子行程生效。`time`，`cgroup` 與 `user` 的代表行程是主機的 `/sbin/init`，因為 `start.sh` 沒有建立這三種 namespace。
 
   7. 送 `SIGTERM` 給它，再確認它還在:
 
@@ -197,13 +197,16 @@ sudo dmesg | grep -o 'Memory cgroup out of memory: Killed process [0-9]* (awk)'
 ```
 
 ```text
+max …
 oom_kill 1
 Memory cgroup out of memory: Killed process … (awk)
 ```
 
-`max` 是用量碰到 `memory.max` 的次數。kernel 先嘗試回收記憶體，回收不夠時才在這個 cgroup 中挑一個行程結束，主機的其他行程不受影響 ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files))。
+`max` 是用量碰到 `memory.max` 的次數，每次執行都不同。kernel 先嘗試回收記憶體，回收不夠時才在這個 cgroup 中挑一個行程結束，主機的其他行程不受影響 ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files))。
 
 ## 清理
+
+`docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 刪除。
 
 ```sh
 sudo rmdir /sys/fs/cgroup/byhand
