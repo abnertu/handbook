@@ -9,15 +9,14 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-28
 :::
 
-API 在 PostgreSQL 準備好接受連線之前啟動，連線就會失敗，而資料庫的密碼不應該寫進 `compose.yaml`。本頁的應用有兩個 service: `db` 是 PostgreSQL，`api` 是 PostgREST，它把資料庫的表格提供成 HTTP API。`api` 以 `depends_on` 等待 `db` 的健康檢查，密碼以 secret 提供。代價是 `up` 要等健康檢查通過才繼續，而密碼仍是主機上的明文檔案，保護它的只有檔案權限。
+API 在 PostgreSQL 準備好接受連線之前啟動，連線就會失敗，PostgREST 重試到連上為止，這段時間對請求回應 `503` ([Automatic Recovery](https://docs.postgrest.org/en/v13/references/connection_pool.html#automatic-recovery))。資料庫的密碼不應該寫進 `compose.yaml`。本頁的應用有兩個 service: `db` 是 PostgreSQL，`api` 是 PostgREST，它把資料庫的表格提供成 HTTP API。`api` 以 `depends_on` 等待 `db` 的健康檢查，密碼以 secret 提供。代價是 `up` 要等健康檢查通過才繼續，而密碼仍是主機上的明文檔案，保護它的只有檔案權限。
 
 ## 先決條件
 
 - 一台裝有 Docker Engine 與 Compose v2 的 Linux 主機。Debian 13 的套件是 `docker.io` 與 `docker-compose`。本頁的 Docker 指令以 `sudo` 執行。
-- 你的帳號的 UID 是 1000，與 PostgREST 映像檔的使用者相同。原因見 [確認結果](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
 - 讀過 [Compose 的模型](/handbook/zh-tw/containers/compose/concepts/compose-model/)。
 
 ## 建立專案目錄與密碼
@@ -32,6 +31,14 @@ cd ~/notes
 ```
 
 `db_password.txt` 是資料庫使用者 `app` 的密碼。`db_uri.txt` 是 PostgREST 的連線字串，主機名稱 `db` 是 service 的名稱。專案放進 Git 時，把這兩個檔案加入 `.gitignore`。
+
+把你的 UID 寫進 `.env`，Compose 以它取代 `compose.yaml` 中的 `${API_UID}` ([變數插值](/handbook/zh-tw/containers/compose/guides/environments-and-overrides/#變數插值))。`api` 以這個 UID 執行，才能讀取只有你能讀的 `db_uri.txt`:
+
+```sh
+printf 'API_UID=%s\n' "$(id -u)" >.env
+```
+
+每個人的 UID 可能不同，所以 `.env` 也要加入 `.gitignore`。
 
 不是機密的設定放在 `db.env`，`env_file` 會把它載入容器的環境變數:
 
@@ -87,7 +94,7 @@ services:
       - db-data:/var/lib/postgresql
       - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "app", "-d", "notes"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "notes"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -95,6 +102,7 @@ services:
 
   api:
     image: docker.io/postgrest/postgrest:v13.0.8
+    user: "${API_UID:?set API_UID in .env}"
     depends_on:
       db:
         condition: service_healthy
@@ -126,8 +134,9 @@ secrets:
 | `secrets` (service 中) | 把頂層 `secrets` 定義的檔案掛載到容器的 `/run/secrets/<名稱>` |
 | `db-data:/var/lib/postgresql` | 具名 volume。PostgreSQL 18 的映像檔把資料放在 `/var/lib/postgresql/18/docker`，volume 掛在上一層 |
 | `./initdb:...:ro` | bind mount，以唯讀方式提供初始化腳本 |
-| `healthcheck` | `pg_isready` 成功時，`db` 是 healthy。`start_period` 內的失敗不計入 `retries` |
+| `healthcheck` | `pg_isready` 成功時，`db` 是 healthy。初始化期間的暫時伺服器不監聽 TCP ([docker-entrypoint.sh](https://github.com/docker-library/postgres/blob/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/18/alpine3.25/docker-entrypoint.sh#L290-L297))，所以 `-h 127.0.0.1` 讓檢查在初始化完成之後才成功。`start_period` 內的失敗不計入 `retries` |
 | `depends_on` 的 `condition: service_healthy` | `db` healthy 之後才啟動 `api` |
+| `user` | 以 `.env` 中的 UID 執行 `api`。`API_UID` 沒有設定時，Compose 印出訊息並停止 |
 | `PGRST_DB_URI` | 開頭的 `@` 讓 PostgREST 從檔案讀取連線字串 |
 | `ports` | 只發布在 `127.0.0.1`，其他主機連不到 |
 
@@ -164,7 +173,7 @@ Container notes-api-1 Started
 
 ## 確認結果
 
-PostgREST 連上資料庫並載入 schema 之前，請求可能失敗。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容。讀取與新增一筆資料:
+PostgREST 連上資料庫並載入 schema 之前，對請求回應 `503` ([Automatic Recovery](https://docs.postgrest.org/en/v13/references/connection_pool.html#automatic-recovery))。`--retry` 讓 curl 在 `503` 這類暫時性的錯誤時重試 ([curl](https://curl.se/docs/manpage.html#--retry))，`-f` 讓它不輸出錯誤回應的內容。讀取與新增一筆資料:
 
 ```sh
 curl -sf --retry 5 --retry-delay 1 http://127.0.0.1:3000/notes -w '\n'
@@ -176,21 +185,21 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{"body": "second"}' http
 201
 ```
 
-`db_uri.txt` 只有擁有者能讀，而 PostgREST 映像檔以 UID 1000 執行:
+`db_uri.txt` 只有擁有者能讀，而 PostgREST 映像檔的預設使用者是 UID 1000。確認 `api` 改以檔案的擁有者執行:
 
 ```sh
 ls -ln db_uri.txt
 sudo docker image inspect --format '{{.Config.User}}' docker.io/postgrest/postgrest:v13.0.8
-id -u
+test "$(sudo docker inspect --format '{{.Config.User}}' notes-api-1)" = "$(stat -c %u db_uri.txt)" && echo 'api runs as the owner'
 ```
 
 ```text
--rw------- 1 1000 1000 … db_uri.txt
+-rw------- 1 … db_uri.txt
 1000
-1000
+api runs as the owner
 ```
 
-`…` 代表檔案大小與日期。Docker 預設不啟用 user namespace ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，容器中的 UID 1000 就是主機的 UID 1000，所以 PostgREST 讀得到你的檔案。你的 UID 不是 1000 時，容器中的 UID 1000 不是檔案的擁有者，權限 `0600` 讓它讀不到這個檔案。
+`…` 代表你的 UID 與 GID，檔案大小與日期。Docker 預設不啟用 user namespace ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，容器中的 UID 就是主機的 UID，所以 PostgREST 讀得到你的檔案。沒有 `user` 時，只有 UID 剛好是 1000 的帳號能照本頁執行: 其他帳號的檔案不屬於 UID 1000，權限 `0600` 讓 PostgREST 讀不到它。
 
 確認密碼只以檔案的形式出現在容器中:
 
@@ -235,6 +244,8 @@ sudo docker compose logs db | grep -c docker-entrypoint-initdb || true
 `down -v` 連同具名 volume 一起刪除，下次啟動時資料庫重新初始化。
 
 ## 清理
+
+`docker.io/library/postgres:18-alpine` 與 `docker.io/postgrest/postgrest:v13.0.8` 留在本機，其他頁面也使用它們。不再需要時，以 `sudo docker rmi` 刪除。
 
 ```sh
 sudo docker compose down -v
