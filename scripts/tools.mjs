@@ -5,7 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from './files.mjs';
 
@@ -45,13 +45,29 @@ async function readTools() {
 	return tools;
 }
 
+/** @type {Map<string, Promise<string>>} */
+const installs = new Map();
+
 /**
  * Returns the path of a pinned tool, and downloads it first when the cache does not have it.
+ * Parallel jobs share one download.
  * @param {string} name
  * @returns {Promise<string>}
  */
-export async function toolPath(name) {
-	// Read on each call, so that a bad entry fails the check that needs the tool, not the import.
+export function toolPath(name) {
+	const path = installs.get(name) ?? install(name);
+
+	installs.set(name, path);
+
+	return path;
+}
+
+/**
+ * @param {string} name
+ * @returns {Promise<string>}
+ */
+async function install(name) {
+	// Read on the first call of each tool, so that a bad entry fails the check that needs the tool, not the import.
 	const tool = (await readTools())[name];
 
 	if (!tool) throw new Error(`unknown tool: ${name}`);
@@ -79,11 +95,11 @@ export async function toolPath(name) {
 		throw new Error(`${name}: SHA-256 ${digest} does not match scripts/tools.json`);
 	}
 
-	// Unpack in a separate directory, so that an interrupted download leaves no binary.
-	const staging = `${directory.slice(0, -1)}.partial/`;
+	// Unpack in a directory of this process, and move only the finished binary. So an interrupted
+	// download leaves no binary, and another process can install the same tool at the same time.
+	await mkdir(directory, { recursive: true });
 
-	await rm(staging, { force: true, recursive: true });
-	await mkdir(staging, { recursive: true });
+	const staging = `${await mkdtemp(`${directory}partial-`)}/`;
 
 	if (tool.member) {
 		const archive = `${staging}download.tar.gz`;
@@ -101,8 +117,8 @@ export async function toolPath(name) {
 	}
 
 	await chmod(`${staging}${name}`, 0o755);
-	await rm(directory, { force: true, recursive: true });
-	await rename(staging, directory);
+	await rename(`${staging}${name}`, binary);
+	await rm(staging, { recursive: true });
 
 	return binary;
 }
