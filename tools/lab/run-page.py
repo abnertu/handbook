@@ -563,9 +563,6 @@ class Runner:
         if at.startswith("container:"):
             return self.default_vm, at.split(":", 1)[1]
 
-        if at == "host" and self.profile != "host":
-            raise RunError(f"line {unit.line}: at=host is not available in profile {self.profile}")
-
         return self.default_vm, None
 
     def watch_files(self) -> None:

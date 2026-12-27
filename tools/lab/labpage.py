@@ -27,7 +27,9 @@ STATE = Path(os.environ.get("HANDBOOK_LAB_DIR") or "/var/tmp/handbook-lab").reso
 TRANSCRIPTS = STATE / "transcripts"
 LEDGER = TRANSCRIPTS / "scans.tsv"
 
-COMMAND_LANGS = {"sh", "bash", "shell"}
+COMMAND_LANG = "sh"
+# Other names of the same language. The site uses one, so a block with these is a mistake.
+OTHER_SHELL_LANGS = {"bash", "shell"}
 SKIP_REASONS = {"other-distro", "external-service", "destructive", "alternative"}
 CHECKERS = {"actionlint", "gitlab-ci-lint", "compose-config", "nix-parse"}
 PARSE_MODES = {"expr", "attrs", "let"}
@@ -303,7 +305,7 @@ def parse_text(text: str, page_id: str = "", path: Path | None = None) -> Page:
                     kind = "file"
                 elif "show" in directives:
                     kind = "show"
-                elif lang in COMMAND_LANGS:
+                elif lang == COMMAND_LANG:
                     kind = "command"
                 else:
                     kind = "snippet"
@@ -387,12 +389,19 @@ def validate(units: list[Unit], front: dict) -> list[str]:
         if "exit" in d and not (d["exit"] == "nonzero" or str(d["exit"]).isdigit()):
             problems.append(f"{where}: exit must be a number or nonzero")
 
-        if "at" in d and not re.fullmatch(
-            r"guest:[a-z0-9-]+|container:[A-Za-z0-9_.-]+|host", str(d["at"])
+        if d.get("at") == "host":
+            problems.append(f"{where}: at=host is not a location; a page with env: host runs there")
+        elif "at" in d and not re.fullmatch(
+            r"guest:[a-z0-9-]+|container:[A-Za-z0-9_.-]+", str(d["at"])
         ):
             problems.append(f"{where}: bad location {d['at']!r}")
 
-        on_host = d.get("at") == "host" or (isinstance(lab, dict) and lab.get("env") == "host")
+        if unit.kind == "snippet" and unit.lang in OTHER_SHELL_LANGS:
+            problems.append(
+                f"{where}: a {unit.lang} block does not run; mark a command block {COMMAND_LANG}"
+            )
+
+        on_host = isinstance(lab, dict) and lab.get("env") == "host"
         # Quoted text, such as the command of ssh, runs in the guest. A quoted sudo that runs on
         # the host meets bin/sudo of the host profile, which refuses it.
         unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", unit.text)

@@ -441,6 +441,10 @@ sed 's/| 512M |/| 256M |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbe
 sed 's/| 2.5x |$/| 2.6x |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-factor.mdx"
 sed 's/| 512M |/| 4vCPU |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-suffix.mdx"
 sed 's/| 512M |/| mem-512 |/' "$C/fx/guides/numbers-units.mdx" >"$C/fx/guides/numbers-hyphen.mdx"
+for lang in bash shell; do
+  sed "s/^\`\`\`sh$/\`\`\`$lang/" "$C/fx/guides/base.mdx" >"$C/fx/guides/lang-$lang.mdx"
+done
+sed '0,/^```sh$/s//{\/* lab: at=host *\/}\n```sh/' "$C/fx/guides/base.mdx" >"$C/fx/guides/at-host.mdx"
 page() { # name block [directive]
   printf -- '---\ntitle: %s\ndescription: fixture\nlab:\n  env: plain\n---\n\n%s```sh\n%s\n```\n' \
     "$1" "${3:+{/* lab: $3 */\}$'\n'}" "$2" >"$C/fx/guides/$1.mdx"
@@ -669,6 +673,12 @@ result "each file --compose: a file that is not included fails" yes \
   "$(grep -q 'sub/compose.yaml has no later passing' "$TMP/last.log" && echo yes || echo no)"
 result "replace value missing from its block: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/bad-replace)"
 grep -q 'is not in the block' "$TMP/last.log" || result "  reason names the replace value" yes no
+for lang in bash shell; do
+  result "a $lang block: run refuses" fail "$(outcome "${RUN[@]}" run "fx/guides/lang-$lang")"
+  grep -q "line 10: a $lang block does not run; mark a command block sh" "$TMP/last.log" || result "  reason names the block" yes no
+done
+result "at=host: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/at-host)"
+grep -q "line 11: at=host is not a location" "$TMP/last.log" || result "  reason names the block" yes no
 result "over 30% skipped: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/skips)"
 grep -q 'over 30%' "$TMP/last.log" || result "  reason names the skip limit" yes no
 
