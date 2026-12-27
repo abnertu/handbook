@@ -45,7 +45,7 @@ act version 0.2.99
 ```
 
 :::caution
-act 預設把主機的 Docker socket 掛載到 job 的容器中 ([run_context.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/run_context.go#L133-L142))。能使用這個 socket 的程式可以取得主機的 root 權限 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))，所以只用 act 執行信任的 workflow。
+act 預設把主機的 Docker socket 掛載到 job 的容器中 ([run_context.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/run_context.go#L133-L142))。能使用這個 socket 的程式可以取得主機的 root 權限 ([Docker daemon attack surface](https://docs.docker.com/engine/security/#docker-daemon-attack-surface))，所以只用 act 執行信任的 workflow。本頁的 job 都不使用 Docker，可以在指令列加上 `--container-daemon-socket -`，讓 act 不掛載 socket ([root.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/cmd/root.go#L114))。專案的 `.actrc` 不能設定這個旗標 ([actrc.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/cmd/actrc.go#L22-L60))。
 :::
 
 ## 建立範例專案
