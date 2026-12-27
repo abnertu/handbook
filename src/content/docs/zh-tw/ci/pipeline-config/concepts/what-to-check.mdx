@@ -42,9 +42,25 @@ test "$(sh greet.sh CI)" = "Hello, CI"
 | GitLab: job 的 `rules` 都不符合 | job 不加入 pipeline，結果由其他 job 決定 |
 | GitLab: `allow_failure: true` 的 job 失敗 | 顯示警告，pipeline 仍然成功 |
 
-GitHub 的三列見 [Handling skipped but required checks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)，GitLab 的兩列見 [`rules`](https://docs.gitlab.com/ci/yaml/#rules) 與 [`allow_failure`](https://docs.gitlab.com/ci/yaml/#allow_failure)。
+GitHub 的三列見 [Handling skipped but required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#handling-skipped-but-required-checks)，GitLab 的兩列見 [`rules`](https://docs.gitlab.com/ci/yaml/#rules) 與 [`allow_failure`](https://docs.gitlab.com/ci/yaml/#allow_failure)。
 
-第二列會影響彙總結果的 job。把彙總結果的 job 設為必要的檢查時，它以 `needs` 等待的測試失敗，它自己就被略過。這種 job 要加上 `if: always()`，並檢查每個 `needs` 的結果。
+第二列會影響彙總結果的 job。把彙總結果的 job 設為必要的檢查時，它以 `needs` 等待的測試失敗，它自己就被略過。這種 job 要加上 `if: always()`，並檢查每個 `needs` 的結果 ([`needs` context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context)):
+
+```yaml
+jobs:
+  validate:
+    needs: [lint, unit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
+```
+
+`needs` 的 job 失敗，被取消或被略過時，結果不是 `success`，這個 job 就失敗。
 
 檢查自己也會略過工作: 找不到工具就印出警告並以 `0` 結束，或清單是空的，迴圈一次也沒有執行。缺少前提要當成失敗。Nacre 的 [`validate.yml`](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml#L39-L51) 先列出所有檢查，再以 matrix 分散執行。列出的步驟確認三組檢查都不是空的，否則以錯誤結束。下面是節錄:
 
