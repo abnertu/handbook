@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { lintConfig, lintJson, lintMarkdown, lintProse } from './lint-prose.mjs';
+import { lintBlocks, lintConfig, lintJson, lintMarkdown, lintProse } from './lint-prose.mjs';
 
 /** @param {string} name */
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -194,4 +194,91 @@ test('filler phrases are reported with their line and phrase', () => {
 		'8: filler phrase "值得注意的是"',
 		'16: filler phrase "簡單來說"',
 	]);
+});
+
+test('the character 佔 is reported outside code', () => {
+	assert.deepEqual(lintMarkdown('映像檔佔用 1 GB。'), [
+		{ line: 1, message: 'use "占" in place of "佔"' },
+	]);
+	passes('映像檔占用 1 GB。寫 `占`，不寫 `佔`。');
+});
+
+test('a visible frontmatter value stays on the line of its key', () => {
+	for (const [yaml, line, key] of /** @type {const} */ ([
+		['title: 甲\ndescription: >-\n  甲。乙。', 3, 'description'],
+		['description: |\n\n  甲。', 2, 'description'],
+		['description:\n  甲。', 2, 'description'],
+		['description: "甲，\n\n  乙。"', 2, 'description'],
+		['"description" : >-\n  甲。', 2, 'description'],
+		['title: >-\n  甲', 2, 'title'],
+		['hero:\n  tagline: >-\n    甲。', 3, 'tagline'],
+	])) {
+		assert.deepEqual(
+			lintMarkdown(`---\n${yaml}\n---\n`),
+			[{ line, message: `frontmatter ${key}: keep the value on the line of the key` }],
+			yaml,
+		);
+	}
+
+	flags('---\nhero: { tagline: 映像檔佔用 }\n---\n');
+	passes('---\ndescription: 大小 > 1 GB 的映像檔。\n  # 註解：全形\nsidebar:\n  order: 1\n---\n');
+});
+
+test('a longer fence holds a shorter one', () => {
+	passes('````text\n```\n佔\n```\n佔\n````');
+	passes('~~~text\n```\n佔\n~~~');
+	assert.deepEqual(lintMarkdown('````text\n```\n````\n\n佔用'), [
+		{ line: 5, message: 'use "占" in place of "佔"' },
+	]);
+});
+
+test('a comment over several lines is skipped up to its end', () => {
+	passes('{/*\n註解：佔\n*/}');
+	flags('{/*\n註解\n*/}\n\n佔用');
+	flags('寫成 `{/*` 開頭。\n\n佔用');
+});
+
+test('a line that ends in a colon introduces a visible block', () => {
+	const message = 'the line ends in a colon, but no block follows it';
+
+	for (const [text, line] of /** @type {const} */ ([
+		['執行:', 1],
+		['執行:\n\n## 標題', 1],
+		['甲。\n\n推送:\n\n{/* lab: hook=x */}\n\n四個 job 都成功。', 3],
+		['推送: {/* 註解 */}\n\n## 標題', 1],
+		['- 甲:\n- 乙。', 1],
+		['- 甲:\n\n下一段。', 1],
+		['<Tabs>\n<TabItem label="甲">\n\n執行:\n\n</TabItem>\n</Tabs>\n\n```sh\nls\n```', 4],
+	])) {
+		assert.deepEqual(lintBlocks(text), [{ line, message }], text);
+	}
+
+	for (const text of [
+		'執行:\n\n```sh\nls\n```',
+		'執行:\n\n{/* lab: exit=1 */}\n\n```sh\nls\n```',
+		'不檢查下列詞語:\n\n`甲`，`乙`。',
+		'架構如下:\n\n{/* 註解 */}\n\n![架構圖](a.png)',
+		'- 甲:\n  - 乙。',
+		'- 先安裝 `jq`:\n\n```sh\nls\n```',
+		'欄位是 `name:`',
+	]) {
+		assert.deepEqual(lintBlocks(text), [], text);
+	}
+});
+
+test('three bullets of a bold term and a colon are a symmetric list', () => {
+	const message = 'symmetric list: 3 items in a row start with a bold term and a colon';
+
+	assert.deepEqual(lintBlocks('甲。\n\n- 乙。\n- **快**: 甲。\n- **穩:** 乙。\n- **省**: 丙。'), [
+		{ line: 4, message },
+	]);
+
+	for (const text of [
+		'- **快**: 甲。\n- **穩**: 乙。\n- 丙。\n- **省**: 丁。',
+		'- **快** 甲。\n- **穩** 乙。\n- **省** 丙。',
+		// An ordered list states a sequence.
+		'1. **目標**: 甲。\n2. **步驟**: 乙。\n3. **清理**: 丙。',
+	]) {
+		assert.deepEqual(lintBlocks(text), [], text);
+	}
 });

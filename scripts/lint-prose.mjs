@@ -4,6 +4,8 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LineCounter, isScalar, parseDocument, visit } from 'yaml';
+import { describeError, markdownParser } from './markdown.mjs';
 
 const CJK = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff';
 /** @param {string | undefined} ch */
@@ -84,6 +86,8 @@ export function lintProse(raw) {
 		words = words.split(phrase).join(NUL);
 	}
 
+	if (t.includes('佔')) errors.push('use "占" in place of "佔"');
+
 	for (const m of t.matchAll(FORBIDDEN)) {
 		errors.push(`forbidden full-width or typographic character "${m[0]}"`);
 	}
@@ -159,8 +163,6 @@ export function lintProse(raw) {
 	return errors;
 }
 
-/** @param {string} v */
-const stripQuotes = (v) => v.trim().replace(/^(['"])(.*)\1$/, '$2');
 /** @param {string} line */
 const isFence = (line) => /^\s*(```|~~~)/.test(line);
 /** @param {string} line */
@@ -203,6 +205,42 @@ function isOneSentence(value) {
 }
 
 /**
+ * Lint the visible values of a frontmatter that starts on line 2 of its page.
+ * @param {string} yaml
+ * @returns {{line: number, message: string}[]}
+ */
+function lintFrontmatter(yaml) {
+	/** @type {{line: number, message: string}[]} */
+	const out = [];
+	const lineCounter = new LineCounter();
+
+	visit(parseDocument(yaml, { lineCounter }), {
+		Pair(_, { key, value }, path) {
+			if (!isScalar(key) || !isScalar(value) || !TEXT_KEYS.includes(String(key.value))) return;
+
+			const name = String(key.value);
+			const line = lineCounter.linePos(key.range?.[0] ?? 0).line + 1;
+			/** @param {string} message */
+			const report = (message) => out.push({ line, message: `frontmatter ${name}: ${message}` });
+			const text = value.source ?? '';
+
+			if (!text || lineCounter.linePos(value.range?.[1] ?? 0).line + 1 !== line) {
+				report('keep the value on the line of the key');
+
+				return;
+			}
+
+			for (const e of lintProse(text)) report(e);
+			// The document and its top-level map are the only parents of a page description.
+			if (name === 'description' && path.length === 2 && !isOneSentence(text))
+				report('more than one sentence');
+		},
+	});
+
+	return out;
+}
+
+/**
  * Lint a Markdown or MDX document.
  * @param {string} text
  * @returns {{line: number, message: string}[]}
@@ -214,24 +252,15 @@ export function lintMarkdown(text) {
 	let i = 0;
 
 	if (lines[0] === '---') {
-		const key = new RegExp(`^\\s*(?:-\\s+)?(${TEXT_KEYS.join('|')}):\\s*(.+)$`);
+		const end = lines.indexOf('---', 1);
 
-		for (i = 1; i < lines.length && lines[i] !== '---'; i++) {
-			const m = key.exec(lines[i] ?? '');
-
-			if (!m) continue;
-			for (const e of lintProse(stripQuotes(m[2] ?? '')))
-				out.push({ line: i + 1, message: `frontmatter ${m[1] ?? ''}: ${e}` });
-			if ((lines[i] ?? '').startsWith('description:') && !isOneSentence(stripQuotes(m[2] ?? '')))
-				out.push({ line: i + 1, message: 'frontmatter description: more than one sentence' });
-		}
-
-		i++;
+		i = end === -1 ? lines.length : end + 1;
+		out.push(...lintFrontmatter(lines.slice(1, i - 1).join('\n')));
 	}
 
-	let inFence = false;
-	let fenceMarker = '';
-	let inComment = false;
+	// The marks that end the open code block and the open comment.
+	let fence = '';
+	let commentEnd = '';
 	/** @type {string | null} */
 	let prevProse = null;
 
@@ -241,15 +270,17 @@ export function lintMarkdown(text) {
 		/** @param {string} message */
 		const report = (message) => out.push({ line: n, message });
 
-		if (inFence) {
-			if (line.trim().startsWith(fenceMarker)) inFence = false;
+		const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+
+		if (fence) {
+			// A run that is as long as the opening one, with nothing after it, closes the block.
+			if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
 			prevProse = null;
 			continue;
 		}
 
-		if (isFence(line)) {
-			inFence = true;
-			fenceMarker = line.trim().slice(0, 3);
+		if (marker) {
+			fence = marker;
 			const title = /title=(?:"([^"]*)"|'([^']*)')/.exec(line);
 
 			if (title)
@@ -260,19 +291,22 @@ export function lintMarkdown(text) {
 
 		let body = line;
 
-		if (inComment) {
-			const end = body.indexOf('-->');
+		if (commentEnd) {
+			const end = body.indexOf(commentEnd);
 
 			if (end === -1) continue;
-			body = body.slice(end + 3);
-			inComment = false;
+			body = body.slice(end + commentEnd.length);
+			commentEnd = '';
 		}
 
 		body = body.replace(/<!--.*?-->/g, '').replace(/\{\/\*.*?\*\/\}/g, '');
 
-		if (body.includes('<!--')) {
-			body = body.slice(0, body.indexOf('<!--'));
-			inComment = true;
+		// A code span can hold the start of a comment as text.
+		const open = /<!--|\{\/\*/.exec(body.replace(/(`+).+?\1/g, (span) => 'x'.repeat(span.length)));
+
+		if (open) {
+			commentEnd = open[0] === '<!--' ? '-->' : '*/}';
+			body = body.slice(0, open.index);
 		}
 
 		if (body.trim() === '' || /^\s*(import|export)\s/.test(body) || isTableDivider(body)) {
@@ -308,6 +342,121 @@ export function lintMarkdown(text) {
 		// Table rows and headings end a paragraph.
 		prevProse = /^\s*(\||#)/.test(body) ? null : body;
 	}
+
+	return out;
+}
+
+/**
+ * A node of the syntax tree, with only the fields that the block rules read.
+ * @typedef {{ type: string, value?: string, children?: Block[], position?: { start: { line: number }, end: { line: number } } }} Block
+ */
+
+/**
+ * Whether a reader sees nothing of the node: a comment, such as a lab directive, or an import.
+ * @param {Block} node
+ */
+const isHidden = ({ type, value = '' }) =>
+	type === 'mdxjsEsm' ||
+	(/^mdx(Flow|Text)Expression$/.test(type) && /^\s*\/\*[^]*\*\/\s*$/.test(value)) ||
+	(type === 'html' && /^\s*<!--[^]*-->\s*$/.test(value));
+
+/**
+ * Whether the visible text of a block ends in a colon. A code span may end in one, such as `name:`.
+ * @param {Block} node
+ * @returns {boolean}
+ */
+function endsInColon({ type, value = '', children = [] }) {
+	if (type === 'text') return /:\s*$/.test(value);
+
+	const last = children.findLast(
+		(child) => !isHidden(child) && !(child.type === 'text' && child.value?.trim() === ''),
+	);
+
+	return last !== undefined && endsInColon(last);
+}
+
+/**
+ * Whether a paragraph holds only an image.
+ * @param {Block} paragraph
+ */
+const isImage = ({ children = [] }) => children.length === 1 && children[0]?.type === 'image';
+
+/**
+ * Whether a list item starts with a bold term and a colon, inside or after the bold.
+ * @param {Block} item
+ */
+function isBoldTerm({ children = [] }) {
+	const [term, rest] = children[0]?.children ?? [];
+
+	return (
+		term?.type === 'strong' &&
+		(endsInColon(term) || (rest?.type === 'text' && /^\s*:/.test(rest.value ?? '')))
+	);
+}
+
+/**
+ * Lint the rules that need the block structure of a document.
+ * @param {string} text
+ * @param {boolean} [mdx]
+ * @returns {{line: number, message: string}[]}
+ */
+export function lintBlocks(text, mdx = true) {
+	/** @type {{line: number, message: string}[]} */
+	const out = [];
+
+	/**
+	 * @param {Block} parent
+	 * @param {Block | undefined} following the visible block after a list, for its last item
+	 */
+	const walk = (parent, following) => {
+		const children = parent.children ?? [];
+
+		children.forEach((node, i) => {
+			const rest = children.slice(i + 1);
+			const next = rest.find((other) => !isHidden(other));
+			const inList = parent.type === 'list' || parent.type === 'listItem';
+			const after = next ?? (inList ? following : undefined);
+
+			if ((node.type === 'paragraph' || node.type === 'heading') && endsInColon(node)) {
+				// Text continues the sentence only when it follows directly. After a hidden comment or a
+				// list, the block that the colon introduces is missing.
+				const isBlock =
+					after !== undefined &&
+					!['heading', 'listItem', 'thematicBreak'].includes(after.type) &&
+					(after.type !== 'paragraph' || after === rest[0] || isImage(after));
+
+				if (!isBlock)
+					out.push({
+						line: node.position?.end.line ?? 0,
+						message: 'the line ends in a colon, but no block follows it',
+					});
+			}
+
+			// An ordered list states a sequence, such as the sections of a lab.
+			if (node.type === 'list' && !(/** @type {{ ordered?: boolean }} */ (node).ordered)) {
+				/** @type {Block[]} */
+				let terms = [];
+
+				for (const item of [...(node.children ?? []), undefined]) {
+					if (item && isBoldTerm(item)) {
+						terms.push(item);
+						continue;
+					}
+
+					if (terms.length >= 3)
+						out.push({
+							line: terms[0]?.position?.start.line ?? 0,
+							message: `symmetric list: ${terms.length} items in a row start with a bold term and a colon`,
+						});
+					terms = [];
+				}
+			}
+
+			walk(node, after);
+		});
+	};
+
+	walk(markdownParser(mdx).parse(text), undefined);
 
 	return out;
 }
@@ -369,7 +518,10 @@ export function lintFile(path) {
 	const text = readFileSync(path, 'utf8');
 	const ext = extname(path);
 
-	if (ext === '.md' || ext === '.mdx') return lintMarkdown(text);
+	if (ext === '.md' || ext === '.mdx')
+		return [...lintMarkdown(text), ...lintBlocks(text, ext === '.mdx')].sort(
+			(a, b) => a.line - b.line,
+		);
 	if (ext === '.json') return lintJson(text);
 	if (ext === '.mjs' || ext === '.js' || ext === '.ts') return lintConfig(text);
 
@@ -398,8 +550,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	let count = 0;
 
 	for (const file of targets.flatMap(collect)) {
-		for (const { line, message } of lintFile(file)) {
-			console.log(`${relative(process.cwd(), file)}:${line}: ${message}`);
+		const name = relative(process.cwd(), file);
+
+		try {
+			for (const { line, message } of lintFile(file)) {
+				console.log(`${name}:${line}: ${message}`);
+				count++;
+			}
+		} catch (error) {
+			// A syntax error of one page must not hide the problems of the others.
+			console.log(describeError(name, error));
 			count++;
 		}
 	}
