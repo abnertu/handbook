@@ -36,7 +36,7 @@ Error: short-name "nginx/nginx-unprivileged:1.30-alpine" did not resolve to an a
 ERROR: failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory
 ```
 
-Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](https://docs.podman.io/en/latest/markdown/podman-build.1.html)。
+Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-build.1.html)。
 
 ## user namespace
 
@@ -44,13 +44,13 @@ Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](htt
 | --- | --- | --- |
 | `--userns keep-id` | 不支援，`docker: --userns: invalid USER mode.` | 容器中的使用者與主機的使用者 UID 相同 |
 | `--userns keep-id:uid=200,gid=200` | 不支援 | 主機的使用者在容器中是 UID 200 |
-| `-v <來源>:<目的地>:U` | 不支援 | 把來源的擁有者改成容器使用者在主機上的 UID ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html)) |
+| `-v <來源>:<目的地>:U` | 不支援 | 把來源的擁有者改成容器使用者在主機上的 UID ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html)) |
 
 Docker 的 `--userns` 只接受 `host`，用於 dockerd 啟用 `userns-remap` 時讓單一容器不使用 remap ([docker container run](https://docs.docker.com/reference/cli/docker/container/run/#userns))。rootless Podman 的 user namespace 見 [rootless 容器](/handbook/zh-tw/containers/engines/concepts/rootless/)，這些旗標的用法見 [volume 與權限](/handbook/zh-tw/containers/engines/guides/volumes-and-permissions/)。
 
 ## pod
 
-pod 是一組共用 network namespace 的容器，只有 Podman 有。`podman pod create` 先建立一個 infra 容器，負責 pod 共用的 namespace，加入 pod 的容器都使用它:
+pod 是一組共用 namespace 的容器，預設共用 ipc，net 與 uts 三種 ([`podman-pod-create(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-create.1.html))，只有 Podman 有。`podman pod create` 先建立一個 infra 容器，負責 pod 共用的 namespace，加入 pod 的容器都使用它:
 
 ```sh
 podman pod create --name pp -p 127.0.0.1:8090:8080
@@ -85,14 +85,14 @@ Error: building local pause image: finding pause binary: exec: "catatonit": exec
 | `podman auto-update` | 依 auto-update 政策，為 systemd 管理的容器拉取新映像檔並重新啟動 |
 | `podman container exists`，`podman image exists` | 存在時結束碼是 0，不存在時是 1 |
 | `podman machine` | 管理執行 Podman 的 VM |
-| `podman generate systemd` | 產生 systemd unit，已標示為 deprecated，建議改用 [Quadlet](/handbook/zh-tw/containers/engines/guides/systemd-integration/) ([`podman-generate-systemd(1)`](https://docs.podman.io/en/latest/markdown/podman-generate-systemd.1.html)) |
+| `podman generate systemd` | 產生 systemd unit，已標示為 deprecated，建議改用 [Quadlet](/handbook/zh-tw/containers/engines/guides/systemd-integration/) ([`podman-generate-systemd(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-generate-systemd.1.html)) |
 
 ## 只有 Docker 有的指令
 
 | 指令 | 用途 | Podman 的對應 |
 | --- | --- | --- |
 | `docker swarm`，`docker service`，`docker stack` | swarm 模式的叢集 ([Swarm mode](https://docs.docker.com/engine/swarm/)，[Deploy a stack](https://docs.docker.com/engine/swarm/stack-deploy/)) | 沒有，`podman swarm` 回報 `unrecognized command` |
-| `docker context` | 切換 Docker daemon 的端點 ([Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)) | `podman system connection` ([`podman-system-connection(1)`](https://docs.podman.io/en/latest/markdown/podman-system-connection.1.html)) |
+| `docker context` | 切換 Docker daemon 的端點 ([Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)) | `podman system connection` ([`podman-system-connection(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-system-connection.1.html)) |
 
 ## 旗標
 
@@ -101,8 +101,8 @@ Error: building local pause image: finding pause binary: exec: "catatonit": exec
 | `rm -t`，`--time` | 不支援 | 刪除執行中的容器前，等待停止的秒數 |
 | `ps --pod` | 不支援 | 顯示容器所屬的 pod |
 | `ps --external` | 不支援 | 顯示不是由 Podman 管理的容器，例如 Buildah 的容器 |
-| `run --health-on-failure` | 不支援 | 健康檢查失敗時的動作，例如 `restart` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html)) |
-| `run --read-only` | `/tmp` 也是唯讀 | 預設另外掛載 tmpfs 到 `/tmp`，`/var/tmp` 與 `/run` |
+| `run --health-on-failure` | 不支援 | 健康檢查失敗時的動作，例如 `restart` ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html)) |
+| `run --read-only` | `/tmp` 也是唯讀 | 預設 `/dev`，`/dev/shm`，`/run`，`/tmp` 與 `/var/tmp` 可寫入 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#read-only-tmpfs)) |
 
 ## 預設值
 
@@ -118,7 +118,7 @@ Podman 的自訂網路由 netavark 建立，見 [網路](/handbook/zh-tw/contain
 
 ## Compose
 
-Debian 的 `docker-compose` 套件安裝 Compose 2.26.1，提供 `docker compose` plugin 與 `docker-compose` 指令。`podman compose` 本身不實作 Compose，而是執行一個外部的 provider ([`podman-compose(1)`](https://docs.podman.io/en/latest/markdown/podman-compose.1.html))。`docker-compose` 與 `podman-compose` 都安裝時，它執行 `docker-compose`，並印出:
+Debian 的 `docker-compose` 套件安裝 Compose 2.26.1，提供 `docker compose` plugin 與 `docker-compose` 指令。`podman compose` 本身不實作 Compose，而是執行一個外部的 provider ([`podman-compose(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-compose.1.html))。`docker-compose` 與 `podman-compose` 都安裝時，它執行 `docker-compose`，並印出:
 
 ```text
 >>>> Executing external compose provider "/usr/libexec/docker/cli-plugins/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
