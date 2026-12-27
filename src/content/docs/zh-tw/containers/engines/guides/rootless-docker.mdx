@@ -1,0 +1,225 @@
+---
+title: 以 rootless 模式執行 Docker
+description: 在 Debian 上以一般使用者執行自己的 dockerd，確認容器中的 root 不是主機的 root，並處理 port，資源限制與系統的 dockerd 並存時的差異。
+sidebar:
+  label: rootless Docker
+  order: 9
+lab:
+  env: containers
+  versions: [docker]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，2026-12-28
+:::
+
+加入 `docker` 群組的使用者等於主機的 root，因為系統的 dockerd 以 root 執行，會照要求掛載主機的任何目錄 ([Linux post-installation steps](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user))。rootless 模式讓每個使用者執行自己的 dockerd，容器與 daemon 都在這個使用者的 user namespace 中，所以容器最多只有這個使用者的權限 ([Rootless mode](https://docs.docker.com/engine/security/rootless/))。
+
+代價是一些功能不能用或行為不同: 不能發布 1024 以下的 port，沒有 AppArmor，網路封包多經過一個使用者空間的程式，每個使用者也各有一份映像檔。已經使用 Podman 時不需要它，Podman 預設就是 rootless。它適合要用 Docker 的 API，Compose 或 Buildx，又不想給出 root 權限的主機。
+
+## 先決條件
+
+- 一台裝有 `docker.io` 的 Debian 13 主機。系統的 dockerd 可以繼續執行。
+- 使用者在 `/etc/subuid` 與 `/etc/subgid` 中各有至少 65536 個 subordinate ID，見 [rootless 容器](/handbook/zh-tw/containers/engines/concepts/rootless/#user-namespace-與-subordinate-id)。
+- 以這個使用者的身分從 SSH 或主機的登入畫面登入。以 `sudo -iu` 切換的 shell 連不上使用者的 systemd，安裝工具因此不建立 `docker.service` ([Troubleshooting](https://docs.docker.com/engine/security/rootless/troubleshoot/))。
+- 這個使用者還沒有 rootless 的 dockerd。本頁的清理會刪除它的 unit 與全部資料，所以先確認資料目錄與使用者的 `docker.service` 都不存在:
+
+```sh
+[ ! -e ~/.local/share/docker ] && ! systemctl --user cat docker.service >/dev/null 2>&1 && echo 'no rootless Docker'
+```
+
+```text
+no rootless Docker
+```
+
+沒有印出這一行時，不要繼續，你已經有 rootless 的 dockerd 或它的資料。
+
+## 安裝
+
+rootless 的 dockerd 由 RootlessKit 啟動，它建立 user，mount 與 network namespace。Debian 把它放在另一個套件，這個套件依賴 `uidmap`，並建議安裝 `slirp4netns`:
+
+```sh
+sudo apt-get install -y rootlesskit slirp4netns
+```
+
+Docker 官方的套件把安裝腳本放在 `/usr/bin`，Debian 的 `docker.io` 把它放在 `/usr/share/docker.io/contrib`。直接從那裡執行時，腳本會在同一個目錄找 `docker`，找不到就中途停止:
+
+```text
+/usr/share/docker.io/contrib/dockerd-rootless-setuptool.sh: 360: /usr/share/docker.io/contrib/docker: not found
+```
+
+所以先建立一個目錄，把腳本需要的程式都連結進去。產生的 systemd unit 會記住這個目錄，安裝後不要刪除它:
+
+```sh
+BIN=~/.local/lib/handbook-docker-rootless
+mkdir -p "$BIN"
+ln -s /usr/share/docker.io/contrib/dockerd-rootless.sh \
+  /usr/share/docker.io/contrib/dockerd-rootless-setuptool.sh \
+  /usr/bin/docker /usr/bin/rootlesskit "$BIN/"
+```
+
+`check` 檢查主機的條件，缺少時列出要執行的指令:
+
+```sh
+PATH="$BIN:$PATH" dockerd-rootless-setuptool.sh check
+```
+
+```text
+… Requirements are satisfied
+```
+
+`install` 建立並啟用使用者的 `docker.service`，再建立名為 `rootless` 的 context:
+
+```sh
+PATH="$BIN:$PATH" dockerd-rootless-setuptool.sh install
+```
+
+```text
+… Installed docker.service successfully.
+Current context is now "rootless"
+```
+
+系統的 dockerd 正在執行，而你有權限寫入它的 socket 時，`install` 會拒絕執行。加上 `--force` 可以略過這個檢查 ([`dockerd-rootless-setuptool.sh`](https://github.com/moby/moby/blob/v26.1.5/contrib/dockerd-rootless-setuptool.sh#L91-L95))，但先考慮把自己移出 `docker` 群組，否則 rootless 沒有拿掉任何權限。
+
+## 確認使用的是哪一個 dockerd
+
+`docker` 指令依 context 決定連到哪個 socket。現在不加 `sudo` 的 `docker` 連到使用者自己的 dockerd，`sudo docker` 仍然連到系統的 dockerd:
+
+```sh
+docker context ls --format '{{.Name}} {{.DockerEndpoint}} {{.Current}}'
+docker info --format '{{.DockerRootDir}} {{json .SecurityOptions}}'
+sudo docker info --format '{{.DockerRootDir}} {{json .SecurityOptions}}'
+```
+
+```text
+default unix:///var/run/docker.sock false
+rootless unix:///run/user/…/docker.sock true
+/home/…/.local/share/docker ["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]
+/var/lib/docker ["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]
+```
+
+`…` 是你的 UID 與家目錄。`SecurityOptions` 有 `name=rootless` 就是 rootless 的 dockerd，它也沒有 `apparmor`。兩個 dockerd 的映像檔，容器與 volume 完全分開，所以切換後 `docker images` 是空的，已有的映像檔要重新拉取。
+
+Compose 與 Buildx 使用同一個 context。直接讀取 socket 的程式不看 context，要另外設定 `DOCKER_HOST`:
+
+```sh
+DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock" docker version --format '{{.Server.Version}}'
+```
+
+## 比較容器中的 root
+
+以同一個指令掛載主機的 `/etc`，再讀取只有 root 能讀的 `shadow`。下面只檢查能不能讀取，不印出內容。先以系統的 dockerd 執行:
+
+```sh
+sudo docker run --rm -v /etc:/host:ro docker.io/library/alpine:3.25 sh -c 'id -u; cat /host/shadow >/dev/null && echo readable'
+```
+
+```text
+0
+readable
+```
+
+再以 rootless 的 dockerd 執行:
+
+{/* lab: exit=nonzero */}
+
+```sh
+docker run --rm -v /etc:/host:ro docker.io/library/alpine:3.25 sh -c 'id -u; cat /host/shadow >/dev/null && echo readable'
+```
+
+```text
+0
+cat: can't open '/host/shadow': Permission denied
+```
+
+容器中的 UID 都是 0，但 rootless 的這個 0 在主機上是你的 UID。加上 `--privileged` 也讀不到，因為權限的上限是使用者本身。反過來說，rootless 不保護你自己的檔案: 掛載家目錄的容器仍然能讀取你的 SSH 私鑰與刪除你的檔案。
+
+## 資源限制與 port
+
+`--memory`，`--cpus` 與 `--pids-limit` 可以使用，因為 systemd 把這三個 controller 委派給使用者。`cpuset` 沒有委派。Podman 遇到這種旗標時回報錯誤，Docker 只印出警告，然後不加限制地執行:
+
+```sh
+docker run --rm --memory 64m --cpuset-cpus 0 docker.io/library/alpine:3.25 cat /sys/fs/cgroup/memory.max
+```
+
+```text
+WARNING: Your kernel does not support cpuset or the cgroup is not mounted. Cpuset discarded.
+67108864
+```
+
+發布 1024 以下的 port 失敗:
+
+{/* lab: exit=nonzero */}
+
+```sh
+docker run --rm -p 127.0.0.1:80:8080 docker.io/library/alpine:3.25 true
+```
+
+```text
+docker: Error response from daemon: … cannot expose privileged port 80, you can add 'net.ipv4.ip_unprivileged_port_start=80' to /etc/sysctl.conf (currently 1024), or set CAP_NET_BIND_SERVICE on rootlesskit binary, or choose a larger port number (>= 1024): listen tcp4 127.0.0.1:80: bind: permission denied.
+```
+
+`…` 省略了容器的名稱與 ID。改用 1024 以上的 port，由主機上的反向代理轉送:
+
+```sh
+docker run -d --name handbook-web -p 127.0.0.1:8086:8080 docker.io/nginx/nginx-unprivileged:1.30-alpine
+sleep 2
+curl -s http://127.0.0.1:8086/ | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+以 `docker inspect` 查到的容器 IP 位址在 RootlessKit 的 network namespace 中，從主機連不上 ([Known limitations](https://docs.docker.com/engine/security/rootless/troubleshoot/#known-limitations))。在 Docker Engine 29.5 之前，`--network host` 用的也是這個 namespace，不是主機的網路，所以監聽的 port 在主機上連不到 ([Historical limitations](https://docs.docker.com/engine/security/rootless/troubleshoot/#historical-limitations))。兩種情況都以 `-p` 發布 port。
+
+## 設定，開機啟動與系統的 dockerd
+
+daemon 的設定檔是 `~/.config/docker/daemon.json`，不是 `/etc/docker/daemon.json` ([Tips](https://docs.docker.com/engine/security/rootless/tips/))，系統的 registry mirror 與 CA 因此不會套用。用戶端的 `~/.docker/config.json` 位置不變。修改後以 `systemctl --user restart docker.service` 重啟。
+
+使用者的 systemd 在登出後停止，rootless 的 dockerd 與容器也一起停止。啟用 linger 之後，它們在開機時啟動，登出後繼續執行:
+
+```sh
+systemctl --user is-enabled docker.service
+loginctl show-user "$(id -un)" --property=Linger
+```
+
+```text
+enabled
+```
+
+`Linger=no` 時，以 `sudo loginctl enable-linger "$(id -un)"` 啟用它。
+
+不再需要系統的 dockerd 時，以 `sudo systemctl disable --now docker.service docker.socket` 停用。只要它還在執行，`docker` 群組的成員就仍然等同 root。
+
+## 清理
+
+先刪除容器，再執行 `uninstall`。它停止並刪除 unit 與 context，`docker` 回到系統的 dockerd:
+
+```sh
+docker rm -f handbook-web
+PATH="$BIN:$PATH" dockerd-rootless-setuptool.sh uninstall
+```
+
+```text
+… Uninstalled docker.service
+… Deleted CLI context "rootless"
+```
+
+`uninstall` 保留映像檔與 volume。其中有些檔案屬於 subordinate UID，直接以 `rm` 刪除會得到 `Permission denied`，所以在 RootlessKit 的 user namespace 中刪除。
+
+:::danger
+下面的第一個指令刪除 rootless 的 dockerd 的所有映像檔與 volume，不只本頁建立的，而且無法復原。只在開始時印出 `no rootless Docker`，而且之後沒有以它存放其他資料時執行。
+:::
+
+```sh
+rootlesskit rm -rf ~/.local/share/docker
+rm -r "$BIN"
+sudo docker info --format '{{.DockerRootDir}}'
+```
+
+```text
+/var/lib/docker
+```
+
+本頁以 `sudo docker` 拉取的 `docker.io/library/alpine:3.25` 留在系統的 dockerd。`install` 建立的 `~/.docker` 也留著，因為其他 Docker 用戶端的設定也在其中。不再需要 RootlessKit 時，以 `sudo apt-get remove rootlesskit` 移除。

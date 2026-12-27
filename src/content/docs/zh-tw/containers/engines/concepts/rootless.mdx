@@ -97,4 +97,4 @@ Error: OCI runtime error: crun: controller `cpuset` is not available under /sys/
 | 主機使用者讀寫容器建立的檔案 | 檔案屬於 subordinate UID | `--userns keep-id`，或在 `podman unshare` 中處理 |
 | 登出後繼續執行容器 | 使用者的 systemd 隨最後一個 session 結束 | `loginctl enable-linger` |
 
-Docker 也有 rootless 模式，以一般使用者執行 dockerd ([Rootless mode](https://docs.docker.com/engine/security/rootless/))。本手冊的 Docker 範例都使用 Debian 套件預設以 root 執行的 dockerd。
+Docker 也有 rootless 模式，以一般使用者執行 dockerd ([Rootless mode](https://docs.docker.com/engine/security/rootless/))。安裝與限制見 [以 rootless 模式執行 Docker](/handbook/zh-tw/containers/engines/guides/rootless-docker/)。其他頁面的 Docker 範例都使用 Debian 套件預設以 root 執行的 dockerd。
