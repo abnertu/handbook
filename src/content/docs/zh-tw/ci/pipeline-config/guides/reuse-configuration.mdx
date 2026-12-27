@@ -311,7 +311,7 @@ jobs:
 
 ## GitHub: 讓 paths 包含被引用的檔案
 
-`paths` 決定整個 workflow 要不要執行，至少一個變更的檔案符合時才執行 ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。它與 `rules:changes` 有相同的盲點，所以 `validate.yml` 的清單除了 `src/**` 與 `tools/**`，還列出三個設定檔: workflow 自己，被呼叫的 workflow 與 action 的目錄。`&paths` 與 `*paths` 是 YAML anchor 與 alias，讓兩個事件使用同一份清單。
+`paths` 決定整個 workflow 要不要執行，至少一個變更的檔案符合時才執行 ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。它與 `rules:changes` 有相同的盲點，所以 `validate.yml` 的清單除了 `src/**` 與 `tools/**`，還列出三個設定檔: workflow 自己，被呼叫的 workflow 與 action 的目錄。`&paths` 與 `*paths` 是 YAML anchor 與 alias ([YAML anchors and aliases](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#yaml-anchors-and-aliases))，讓兩個事件使用同一份清單。
 
 被 `paths` 略過的 workflow 不回報結果，它的檢查停在 `Pending`。這個檢查是合併的必要條件時，pull request 就不能合併 (同一節)。
 
