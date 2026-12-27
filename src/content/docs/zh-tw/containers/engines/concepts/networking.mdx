@@ -79,7 +79,7 @@ nameserver 10.89.0.1
 
 建立 bridge，veth 與主機的 nftables 規則需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有這個 capability。rootless Podman 以兩個方法繞過這個限制:
 
-- 預設網路使用 pasta。pasta 在容器的 namespace 中建立一個介面，複製主機介面的名稱與位址，並以使用者的 socket 轉送連線 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。
+- 預設網路使用 pasta。pasta 在容器的 namespace 中建立一個介面，複製主機介面的名稱與位址，並以使用者的 socket 轉送連線 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。
 - 自訂網路放在使用者的 rootless network namespace 中。Podman 在其中建立 bridge，veth 與 nftables 規則，aardvark-dns 也在其中執行，這個 namespace 本身經由 pasta 連出。
 
 `podman unshare --rootless-netns` 進入這個 namespace。自訂網路 `appnet` 的 bridge 是 `podman1`，在主機上看不到:
