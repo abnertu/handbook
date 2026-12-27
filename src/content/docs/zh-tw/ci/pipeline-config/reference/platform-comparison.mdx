@@ -97,7 +97,7 @@ GitLab 把所有 CI/CD 變數設為 job 的環境變數 ([Use CI/CD variables in
 
 ### 變更檔案的條件
 
-`rules:changes` 只加入或排除一個 job，`paths` 略過整個 workflow。沒有 push 事件的 pipeline，例如 tag 與排程，`rules:changes` 一律成立 ([`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges))。GitHub 不對 tag 的 push 計算 `paths` ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。被 `paths` 略過的必要檢查停在 `Pending`，會擋住合併 (同一節)。
+`rules:changes` 只加入或排除一個 job，`paths` 略過整個 workflow。沒有 `compare_to` 時，`rules:changes` 在新分支的第一條 pipeline，以及 tag 與排程這類沒有 push 事件的 pipeline，一律成立 ([`rules:changes`](https://docs.gitlab.com/ci/yaml/#ruleschanges))。GitHub 不對 tag 的 push 計算 `paths` ([`paths`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore))。被 `paths` 略過的必要檢查停在 `Pending`，會擋住合併 (同一節)。
 
 ### cache 的更新
 
