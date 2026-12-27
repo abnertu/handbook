@@ -9,7 +9,7 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-15
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，2026-12-28
 :::
 
 開發，測試與正式環境常常只差幾個值: 映像檔的版本，port 或除錯用的 service。Compose 有四種方法讓同一份 `compose.yaml` 適用於不同的環境: 變數插值，profile，多個檔案的合併與 `include`。代價是實際的設定分散在 shell，`.env`，覆寫檔與被 include 的檔案中，`compose.override.yaml` 不必指定就會被讀取，只有 `docker compose config` 能顯示合併後的結果。
@@ -280,7 +280,7 @@ web-cache-1
 web-web-1
 ```
 
-`./data` 解析成 `cache/data`，而不是專案目錄的 `data`。
+`./data` 解析成 `cache/data`，而不是專案目錄的 `data`。`--save ""` 停用 Valkey 的 RDB 快照 ([Persistence](https://valkey.io/topics/persistence/))。沒有它時，Valkey 停止時以容器的使用者在 `cache/data` 寫入 `dump.rdb`，清理時的 `rm -rf` 無法刪除這個檔案。
 
 兩份檔案定義同名的 service 時，Compose 2.26.1 拒絕載入。另寫一份 include 同一個檔案，又定義 `cache` 的檔案試試:
 
@@ -300,8 +300,11 @@ services.cache conflicts with imported resource
 
 ## 清理
 
+`docker.io/nginx/nginx-unprivileged:1.30-alpine` 與 `docker.io/library/alpine:3.25` 留在本機，其他頁面也使用它們。不再需要時，以 `sudo docker rmi` 刪除。
+
 ```sh
 sudo docker compose -f compose.yaml --profile debug down
+sudo docker rmi docker.io/valkey/valkey:9-alpine
 cd ~
 rm -rf ~/web
 ```
