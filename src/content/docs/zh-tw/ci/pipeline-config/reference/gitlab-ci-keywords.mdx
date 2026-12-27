@@ -21,8 +21,24 @@ sidebar:
 | [`include:local`](https://docs.gitlab.com/ci/yaml/#includelocal) | 同一個 repository 與分支中的 YAML 檔案 | 副檔名是 `.yml` 或 `.yaml` |
 | [`include:project`](https://docs.gitlab.com/ci/yaml/#includeproject) | 同一個 GitLab 上其他專案的檔案，以 `file` 與 `ref` 指定 | 沒有 `ref` 時使用該專案的 `HEAD`。最穩定的 `ref` 是完整的 40 字元 commit SHA |
 | [`include:remote`](https://docs.gitlab.com/ci/yaml/#includeremote) | 公開網址的檔案 | 不支援驗證身分。以 [`include:integrity`](https://docs.gitlab.com/ci/yaml/#includeintegrity) 指定檔案內容的 SHA256 雜湊 (Base64 編碼，格式是 `sha256-<值>`)，內容不符時 pipeline 失敗 |
+| [`include:component`](https://docs.gitlab.com/ci/yaml/#includecomponent) | 同一個 GitLab 上的 CI/CD component，寫成 `<網域>/<專案路徑>/<名稱>@<版本>` | 版本是 commit SHA，tag 或分支。`1.2`，`1` 與 `~latest` 只用於 [CI/CD Catalog 中的版本](https://docs.gitlab.com/ci/components/#partial-semantic-versions) |
+| [`include:inputs`](https://docs.gitlab.com/ci/yaml/#includeinputs) | 傳給被引用檔案的輸入值 | 被引用的檔案要以 `spec:inputs` 宣告 |
 
 `include` 預設最多 150 個檔案，包括巢狀的 `include` ([include](https://docs.gitlab.com/ci/yaml/#include))。
+
+## 檔頭的關鍵字
+
+`spec` 寫在檔案的最前面，以 `---` 與設定分開 ([`spec`](https://docs.gitlab.com/ci/yaml/#spec))。設定以 `$[[ inputs.<名稱> ]]` 取用輸入的值。用法見 [撰寫與使用 CI/CD component](/handbook/zh-tw/ci/pipeline-config/guides/gitlab-components/)。
+
+| 關鍵字 | 用途 | 預設與限制 |
+| --- | --- | --- |
+| [`spec:inputs`](https://docs.gitlab.com/ci/yaml/#specinputs) | 宣告輸入 | 沒有 `default` 的輸入必填 |
+| [`spec:inputs:default`](https://docs.gitlab.com/ci/yaml/#specinputsdefault) | 沒有傳值時使用的值 | 與 `options` 或 `regex` 不符時，pipeline 失敗 |
+| [`spec:inputs:description`](https://docs.gitlab.com/ci/yaml/#specinputsdescription) | 給使用者看的說明 | 不影響輸入的行為 |
+| [`spec:inputs:type`](https://docs.gitlab.com/ci/yaml/#specinputstype) | `string`，`number`，`boolean` 或 `array` | `string` |
+| [`spec:inputs:options`](https://docs.gitlab.com/ci/yaml/#specinputsoptions) | 允許的值 | 最多 50 個，不用於 `boolean` |
+| [`spec:inputs:regex`](https://docs.gitlab.com/ci/yaml/#specinputsregex) | 值必須符合的 RE2 正規表示式 | 只用於 `string`。前後不加 `/`，在展開變數之前比對 |
+| [`spec:component`](https://docs.gitlab.com/ci/yaml/#speccomponent) | component 能讀取的自身資料: `name`，`sha`，`version`，`reference` | 以 `$[[ component.<名稱> ]]` 取用。不是 Catalog 的發布版本時，`version` 是 `null` |
 
 ## job 的執行
 

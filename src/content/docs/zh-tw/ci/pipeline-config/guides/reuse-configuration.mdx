@@ -182,6 +182,8 @@ commit 並 push。`check_src` 現在會執行，log 中有 `shared setup 3`。
 
 固定 SHA 的代價是每次更新都要在使用它的專案中改一次 `ref`。這個改動出現在 `.gitlab-ci.yml` 中，所以上一節的清單也涵蓋它。
 
+共用檔要以版本號發布給多個專案時，把它寫成 [CI/CD component](/handbook/zh-tw/ci/pipeline-config/guides/gitlab-components/)。
+
 ## GitHub: 選擇 reusable workflow 或 composite action
 
 GitHub 有兩種重用的單位，差別在於重用的是整個 job 還是 job 中的幾個步驟 ([Reusable workflows versus composite actions](https://docs.github.com/en/actions/concepts/workflows-and-actions/reusing-workflow-configurations#reusable-workflows-versus-composite-actions)):

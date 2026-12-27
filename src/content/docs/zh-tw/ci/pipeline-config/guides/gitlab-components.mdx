@@ -1,0 +1,328 @@
+---
+title: 撰寫與使用 CI/CD component
+description: 把一個 GitLab CI job 寫成有輸入參數與版本的 component，在自己的 pipeline 中測試，發布版本，再從其他專案引用。
+sidebar:
+  label: CI/CD component
+  order: 7
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-28，網頁介面步驟以 API 執行，取代 4 個讀者自訂值
+:::
+
+共用的設定檔以 CI/CD 變數調整時，變數名稱打錯，值就是空的，GitLab 不報錯，job 帶著錯的設定執行 ([Replace custom CI/CD variables with inputs](https://docs.gitlab.com/ci/components/#replace-custom-cicd-variables-with-inputs))。`spec:inputs` 讓任何被 `include` 的檔案宣告輸入: 少了必填的輸入，或值不在允許的清單中，pipeline 在執行任何 job 之前就失敗 ([For configuration added with `include`](https://docs.gitlab.com/ci/inputs/#for-configuration-added-with-include))。CI/CD component 是有輸入宣告的設定檔，再加上版本與 CI/CD Catalog。
+
+代價是多一個要維護的專案。每次修改都要發布新版本，使用者再各自更新，而且同一個專案的 component 共用一個版本號 ([Component project](https://docs.gitlab.com/ci/components/#component-project))。只有一個專案使用時，以 [`include:local`](/handbook/zh-tw/ci/pipeline-config/guides/reuse-configuration/) 共用設定就夠了。
+
+本指南建立一個檢查 shell 腳本語法的 component，從另一個專案引用它的 `1.0.0`，再把它發布到 CI/CD Catalog，讓使用者能以 `1` 這種範圍取得新版本。
+
+## 先決條件
+
+- 在同一個 GitLab 上為本指南建立的兩個新專案，都有 `README.md`: `component-guide` 放 component，`component-guide-consumer` 使用它。清理時會刪除它們，所以不要使用既有的專案。`include:component` 不能引用其他 GitLab instance 的專案 ([Use a component](https://docs.gitlab.com/ci/components/#use-a-component))。
+- 你在 component 專案中是 Owner，發布到 Catalog 時需要這個角色。
+- 兩個專案都有使用 Docker executor，接受沒有 tag 的 job 的 runner。
+- 來源專案是私有時，執行 pipeline 的使用者在其中至少要有 Reporter 角色 ([`include:component`](https://docs.gitlab.com/ci/yaml/#includecomponent))。
+
+{/* lab: hook=ready-runner */}
+
+## 1. 寫 component
+
+GitLab 從 `templates/` 尋找 component。`templates/shell-syntax.yml` 的名稱是 `shell-syntax`。需要附帶測試檔或 Containerfile 時改用 `templates/shell-syntax/template.yml`，但是使用者的專案只取得 `template.yml`，同目錄的其他檔案不會跟著過去 ([Directory structure](https://docs.gitlab.com/ci/components/#directory-structure))。所以 component 的 job 不能執行放在 component 專案中的腳本，指令要寫在 `script` 中，或放進 job 的映像檔。
+
+以 `git clone` 把兩個專案分別取到 `~/component-guide` 與 `~/component-guide-consumer`，再於 component 專案的工作目錄建立下列檔案:
+
+```sh
+mkdir -p ~/component-guide/templates ~/component-guide/test
+cd ~/component-guide
+```
+
+{/* lab: file=/home/lab/component-guide/templates/shell-syntax.yml */}
+
+```yaml title="templates/shell-syntax.yml"
+spec:
+  inputs:
+    directory:
+      description: Directory of the scripts to check, without a trailing slash.
+    job-name:
+      description: Name of the job.
+      default: shell_syntax
+    stage:
+      description: Stage of the job.
+      default: test
+    alpine:
+      description: Alpine version of the job image.
+      default: "3.22"
+      options: ["3.21", "3.22"]
+---
+"$[[ inputs.job-name ]]":
+  stage: $[[ inputs.stage ]]
+  image: docker.io/library/alpine:$[[ inputs.alpine ]]
+  timeout: 10 minutes
+  variables:
+    DIRECTORY: $[[ inputs.directory ]]
+  script:
+    - |
+      for script in "$DIRECTORY"/*.sh; do
+        sh -n "$script"
+        echo "checked $script"
+      done
+```
+
+`---` 之前是檔頭，宣告輸入。之後是設定，GitLab 在建立 pipeline 時把 `$[[ inputs.<名稱> ]]` 換成值，再與使用者的 `.gitlab-ci.yml` 合併 ([`spec:inputs`](https://docs.gitlab.com/ci/yaml/#specinputs))。
+
+- `directory` 沒有 `default`，所以必填。其他三個有預設值，使用者可以不寫。
+- 合併時，相同名稱的 job 會合成一個 ([Use a component](https://docs.gitlab.com/ci/components/#use-a-component))，相同的 component 引用兩次也是如此。`job-name` 讓使用者避開這個衝突。`stage` 寫死時，使用者的 `stages` 就必須有同名的 stage。
+- 檔案中沒有 `default` 與 `workflow` 這類全域關鍵字，因為它們會影響使用者的每個 job ([Avoid using global keywords](https://docs.gitlab.com/ci/components/#avoid-using-global-keywords))。
+- `directory` 的值先放進變數，`script` 再以 `"$DIRECTORY"` 使用它。直接把 `$[[ inputs.directory ]]` 寫進 `script` 時，值成為 shell 程式碼的一部分，其中的空格與 `;` 都會被 shell 解讀。放進變數只擋下 shell 的解讀，不檢查內容。官方文件要求輸入的值必須可信 ([`posix_escape`](https://docs.gitlab.com/19.5/ci/inputs/#posix_escape))，能事先列出或描述的值，再以 `options`，`regex` 或 `type` 縮小範圍。
+
+## 2. 在自己的 pipeline 中測試
+
+component 專案的 `.gitlab-ci.yml` 引用自己，版本寫 `$CI_COMMIT_SHA`，所以每條 pipeline 測試的是同一個 commit 中的 component ([Test the component](https://docs.gitlab.com/ci/components/#test-the-component)):
+
+{/* lab: file=/home/lab/component-guide/test/hello.sh */}
+
+```sh title="test/hello.sh"
+#!/bin/sh
+echo "hello"
+```
+
+{/* lab: file=/home/lab/component-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+include:
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/shell-syntax@$CI_COMMIT_SHA
+    inputs:
+      directory: test
+
+stages:
+  - test
+  - release
+
+create_release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:v1.141.0
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+  script:
+    - echo "creating release $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: Release $CI_COMMIT_TAG of the components in $CI_PROJECT_PATH
+```
+
+`create_release` 只在版本 tag 執行，用途在第 5 步說明。把三個檔案 commit 到 `main` 並推送。pipeline 只有 `shell_syntax`，它的 log 印出:
+
+{/* lab: hook=pipeline id=component-test ci=/home/lab/component-guide/.gitlab-ci.yml files="templates/shell-syntax.yml=/home/lab/component-guide/templates/shell-syntax.yml|test/hello.sh=/home/lab/component-guide/test/hello.sh" jobs="shell_syntax:success" absent="create_release" trace="checked test/hello.sh" */}
+
+```text
+checked test/hello.sh
+```
+
+pipeline 通過後，在這個 commit 建立 tag `1.0.0` 並推送。
+
+{/* lab: hook=pipeline id=release-1-0-0 last=yes tag=1.0.0 jobs="shell_syntax:success|create_release:success" */}
+
+## 3. 從其他專案引用
+
+在使用者專案的工作目錄建立兩個目錄，各放一個腳本:
+
+```sh
+mkdir -p ~/component-guide-consumer/src ~/component-guide-consumer/tools
+cd ~/component-guide-consumer
+```
+
+{/* lab: file=/home/lab/component-guide-consumer/src/greet.sh */}
+
+```sh title="src/greet.sh"
+#!/bin/sh
+echo "Hello, ${1:-world}"
+```
+
+{/* lab: file=/home/lab/component-guide-consumer/tools/clean.sh */}
+
+```sh title="tools/clean.sh"
+#!/bin/sh
+rm -rf dist
+```
+
+component 的位址是 `<GitLab 的網域>/<專案路徑>/<component 名稱>@<版本>`。`$CI_SERVER_FQDN` 是目前這個 GitLab 的網域:
+
+{/* lab: file=/home/lab/component-guide-consumer/.gitlab-ci.yml replace="my-group/component-guide root/lab" */}
+
+```yaml title=".gitlab-ci.yml"
+include:
+  - component: $CI_SERVER_FQDN/my-group/component-guide/shell-syntax@1.0.0
+    inputs:
+      directory: src
+      job-name: check_src
+  - component: $CI_SERVER_FQDN/my-group/component-guide/shell-syntax@1.0.0
+    inputs:
+      directory: tools
+      job-name: check_tools
+      alpine: "3.21"
+```
+
+commit 並推送。同一個 component 產生兩個 job:
+
+{/* lab: hook=pipeline id=consumer project=component-guide-consumer ci=/home/lab/component-guide-consumer/.gitlab-ci.yml files="src/greet.sh=/home/lab/component-guide-consumer/src/greet.sh|tools/clean.sh=/home/lab/component-guide-consumer/tools/clean.sh" jobs="check_src:success|check_tools:success" trace="checked src/greet.sh|checked tools/clean.sh" */}
+
+```text
+checked src/greet.sh
+checked tools/clean.sh
+```
+
+版本可以是 commit SHA，tag 或分支。分支會隨著對方的 commit 移動，tag 則能被改指到其他 commit，所以官方文件建議以 commit SHA 固定第三方的 component，信任維護者時才使用版本 tag ([For component users](https://docs.gitlab.com/ci/components/#for-component-users))。component 是合併進你的設定的 YAML，它加入的每個 job 都拿得到專案的 CI/CD 變數與 `CI_JOB_TOKEN`，引用之前要讀過它的內容。
+
+## 4. 看輸入寫錯時的結果
+
+把 `directory` 打成 `dir`:
+
+{/* lab: file=/home/lab/component-guide-consumer/missing.gitlab-ci.yml replace="my-group/component-guide root/lab" */}
+
+```yaml title="missing.gitlab-ci.yml"
+include:
+  - component: $CI_SERVER_FQDN/my-group/component-guide/shell-syntax@1.0.0
+    inputs:
+      dir: src
+```
+
+以它取代分支 `wrong-input` 的 `.gitlab-ci.yml` 並推送。pipeline 失敗，沒有任何 job。錯誤訊息在 component 的位址之後同時指出多出來的名稱與缺少的輸入:
+
+{/* lab: hook=pipeline id=missing-input project=component-guide-consumer branch=wrong-input ci=/home/lab/component-guide-consumer/missing.gitlab-ci.yml status=failed absent="shell_syntax" error="unknown input arguments: dir, `directory` input: required value has not been provided" */}
+
+```text
+unknown input arguments: dir, `directory` input: required value has not been provided
+```
+
+再把 `alpine` 設為清單外的值，推送到同一個分支:
+
+{/* lab: file=/home/lab/component-guide-consumer/option.gitlab-ci.yml replace="my-group/component-guide root/lab" */}
+
+```yaml title="option.gitlab-ci.yml"
+include:
+  - component: $CI_SERVER_FQDN/my-group/component-guide/shell-syntax@1.0.0
+    inputs:
+      directory: src
+      alpine: "3.10"
+```
+
+{/* lab: hook=pipeline id=wrong-option project=component-guide-consumer branch=wrong-input ci=/home/lab/component-guide-consumer/option.gitlab-ci.yml status=failed absent="shell_syntax" error="`alpine` input: `3.10` cannot be used because it is not in the list of allowed options" */}
+
+```text
+`alpine` input: `3.10` cannot be used because it is not in the list of allowed options
+```
+
+## 5. 發布到 CI/CD Catalog
+
+不發布到 Catalog，其他專案也能引用 component。Catalog 多了兩件事: 使用者能在 GitLab 中搜尋它，並且能以範圍指定版本。`1` 選擇最新的 `1.x.y`，`1.2` 選擇最新的 `1.2.x`，`~latest` 選擇最新的版本，包括有破壞性變更的版本 ([Partial semantic versions](https://docs.gitlab.com/ci/components/#partial-semantic-versions))。方便的代價見 [確認結果](#確認結果)。
+
+{/* lab: file=/home/lab/component-guide-consumer/partial.gitlab-ci.yml replace="my-group/component-guide root/lab" */}
+
+```yaml title="partial.gitlab-ci.yml"
+include:
+  - component: $CI_SERVER_FQDN/my-group/component-guide/shell-syntax@1
+    inputs:
+      directory: src
+```
+
+專案還不是 Catalog 專案時，以這份設定建立的 pipeline 失敗:
+
+{/* lab: hook=pipeline id=partial-refused project=component-guide-consumer branch=partial ci=/home/lab/component-guide-consumer/partial.gitlab-ci.yml status=failed absent="shell_syntax" error="The partial semantic version reference is not supported for non-catalog resources. Use a tag, branch, or commit SHA instead." */}
+
+```text
+The partial semantic version reference is not supported for non-catalog resources. Use a tag, branch, or commit SHA instead.
+```
+
+在 component 專案的 **Settings** > **General** 填寫專案描述，再展開 **Visibility, project features, permissions**，開啟 **CI/CD Catalog project** ([Set a component project as a catalog project](https://docs.gitlab.com/ci/components/#set-a-component-project-as-a-catalog-project))。
+
+{/* lab: hook=project-action do=set-catalog description="Reusable CI jobs for shell projects" */}
+
+已經存在的 `1.0.0` 不會因此進入 Catalog。把同一份設定推送到新的分支 `catalog-empty`，錯誤變成找不到內容:
+
+{/* lab: hook=pipeline id=catalog-empty project=component-guide-consumer branch=catalog-empty ci=/home/lab/component-guide-consumer/partial.gitlab-ci.yml status=failed absent="shell_syntax" error="shell-syntax@1' - content not found" */}
+
+```text
+content not found
+```
+
+所以要發布新的版本。發布必須由 job 的 `release` 關鍵字建立 release，以 Releases API 建立的不會進入 Catalog ([Publish a new release](https://docs.gitlab.com/ci/components/#publish-a-new-release))，所以第 2 步的 `create_release` 使用 `release`。GitLab 以 job 映像檔中的 `glab` 執行它 ([`release`](https://docs.gitlab.com/ci/yaml/#release))。
+
+以範圍引用時，使用者看不出 job 來自哪個版本。讓 `1.1.0` 印出自己的版本:
+
+{/* lab: file=/home/lab/component-guide/templates/shell-syntax.yml */}
+
+```yaml title="templates/shell-syntax.yml"
+spec:
+  component: [reference, version]
+  inputs:
+    directory:
+      description: Directory of the scripts to check, without a trailing slash.
+    job-name:
+      description: Name of the job.
+      default: shell_syntax
+    stage:
+      description: Stage of the job.
+      default: test
+    alpine:
+      description: Alpine version of the job image.
+      default: "3.22"
+      options: ["3.21", "3.22"]
+---
+"$[[ inputs.job-name ]]":
+  stage: $[[ inputs.stage ]]
+  image: docker.io/library/alpine:$[[ inputs.alpine ]]
+  timeout: 10 minutes
+  variables:
+    DIRECTORY: $[[ inputs.directory ]]
+    COMPONENT_INFO: "version: $[[ component.version ]], requested: $[[ component.reference ]]"
+  script:
+    - echo "component $COMPONENT_INFO"
+    - |
+      for script in "$DIRECTORY"/*.sh; do
+        sh -n "$script"
+        echo "checked $script"
+      done
+```
+
+`spec:component` 列出 component 要讀取的自身資料。`reference` 是使用者寫在 `@` 之後的值，`version` 是從 Catalog 解析出的版本，以 commit SHA 或分支引用時是 `null` ([`spec:component`](https://docs.gitlab.com/ci/yaml/#speccomponent))。`reference` 是使用者寫的文字，所以和 `directory` 一樣先放進變數。兩者放在同一個字串中，因為 `null` 不能單獨作為變數的值，而在字串中會成為空字串 ([template.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/lib/gitlab/ci/config/interpolation/template.rb#L71-L85))。
+
+commit 並推送到 `main`，等 pipeline 通過，再建立 tag `1.1.0` 並推送。
+
+{/* lab: hook=pipeline id=component-1-1-0 ci=/home/lab/component-guide/.gitlab-ci.yml files="templates/shell-syntax.yml=/home/lab/component-guide/templates/shell-syntax.yml" jobs="shell_syntax:success" absent="create_release" */}
+
+{/* lab: hook=pipeline id=release-1-1-0 last=yes tag=1.1.0 jobs="shell_syntax:success|create_release:success" */}
+
+## 確認結果
+
+在使用者專案的 **Build** > **Pipelines** 選擇 **New pipeline**，對分支 `partial` 建立新的 pipeline。同一份設定現在通過，`@1` 解析成 `1.1.0`:
+
+{/* lab: hook=pipeline id=partial-works project=component-guide-consumer branch=partial last=yes again=yes jobs="shell_syntax:success" trace="component version: 1.1.0, requested: 1|checked src/greet.sh" */}
+
+```text
+component version: 1.1.0, requested: 1
+checked src/greet.sh
+```
+
+使用者專案沒有新的 commit，pipeline 的內容卻改變了。範圍與 `~latest` 讓維護者不經你的審查就改變你的 pipeline，所以只用於自己或同一個組織維護的 component，第三方的 component 固定 commit SHA ([For component users](https://docs.gitlab.com/ci/components/#for-component-users))。要讓每次更新都出現在自己的 diff 中時，也選擇完整的版本或 SHA。
+
+## 清理
+
+刪除工作目錄:
+
+```sh
+cd ~
+rm -r ~/component-guide ~/component-guide-consumer
+```
+
+在 GitLab 刪除 `component-guide` 與 `component-guide-consumer` 兩個專案，其中的分支，tag 與 release 一起刪除。
+
+要保留 component 專案，只讓它離開 Catalog 時，關閉 **CI/CD Catalog project**。這會刪除 Catalog 中的版本資料，以範圍引用的 pipeline 從此失敗，專案與 repository 則保留 ([Unpublish a component project](https://docs.gitlab.com/ci/components/#unpublish-a-component-project))。
+
+## 下一步
+
+- 查詢 `spec` 與 `include:inputs` 的每個鍵: [GitLab CI 關鍵字速查](/handbook/zh-tw/ci/pipeline-config/reference/gitlab-ci-keywords/)。
+- 在 push 之前檢查引用 component 的設定: [push 前驗證設定](/handbook/zh-tw/ci/pipeline-config/guides/validate-before-push/)。
