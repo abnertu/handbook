@@ -1,0 +1,315 @@
+---
+title: 強化容器
+description: 假設容器中的程式已經被入侵，以唯讀的根檔案系統，不允許提升權限，拿掉 capability 與內部網路逐項減少攻擊者能做的事，並說明每一項擋不住什麼。
+sidebar:
+  order: 10
+lab:
+  env: containers
+  versions: [podman, docker]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-28
+:::
+
+以預設值執行的容器，根檔案系統可以寫入，setuid 程式可以取得 root，也能連到網際網路。程式有弱點時，攻擊者得到的就是這些: 下載工具，寫進檔案系統，執行它，再往其他主機連線。本頁假設這件事已經發生，以幾個旗標逐項拿掉這些能力。
+
+代價是程式要能在限制下執行。每一項都可能讓正常的功能失敗，而且失敗常在執行到那一段程式碼時才出現，所以加上限制後要測試完整的功能，不能只看容器有沒有啟動。
+
+## 先決條件
+
+- 一台裝有 Podman，Docker 與 Docker Compose 的 Linux 主機。Docker 的指令以 `sudo` 執行。
+- 讀過 [容器是什麼](/handbook/zh-tw/containers/engines/concepts/what-is-a-container/)，知道 capability 與 seccomp 是什麼。
+
+## 不要拿掉預設的保護
+
+強化從保留預設值開始。兩個引擎預設只給容器部分 capability，並以 seccomp 過濾系統呼叫。下面的寫法把它們拿掉，在網路上的範例中很常見:
+
+| 寫法 | 容器得到什麼 |
+| --- | --- |
+| `--privileged` | 全部的 capability 與主機的裝置，沒有 seccomp |
+| `-v /var/run/docker.sock:/var/run/docker.sock` | dockerd 的 API，也就是主機的 root，加上 `:ro` 也一樣 ([OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Docker_Security_Cheat_Sheet.html)) |
+| `--security-opt seccomp=unconfined` | 全部的系統呼叫 |
+| `--network host` | 主機的所有網路介面與只監聽 `127.0.0.1` 的服務 |
+
+比較 `--privileged` 前後的 capability 與 seccomp:
+
+```sh
+sudo docker run --rm docker.io/library/alpine:3.25 grep -E 'CapEff|Seccomp:' /proc/self/status
+sudo docker run --rm --privileged docker.io/library/alpine:3.25 grep -E 'CapEff|Seccomp:' /proc/self/status
+```
+
+```text
+CapEff: 00000000a80425fb
+Seccomp: 2
+CapEff: 000001ffffffffff
+Seccomp: 0
+```
+
+第二個容器有全部的 capability，也沒有 seccomp 過濾器。它還看得到主機的磁碟裝置，所以容器中的 root 可以直接讀寫主機的檔案系統 ([Runtime privilege and Linux capabilities](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities))。程式需要其中一項權限時，只加那一項，例如 `--cap-add NET_ADMIN` 或 `--device /dev/fuse`。
+
+## 不允許提升權限
+
+以 `USER` 指定非 root 使用者之後，映像檔中的 setuid 程式仍然可以讓行程變成 root。下面的映像檔放了一個 setuid 的 `id`，代表 `su`，`mount` 這類程式:
+
+```sh
+mkdir -p ~/handbook-harden
+cd ~/handbook-harden
+```
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/debian:13-slim
+RUN cp /usr/bin/id /usr/local/bin/suid-id && chmod 4755 /usr/local/bin/suid-id
+USER 1000:1000
+```
+
+`--security-opt no-new-privileges` 設定 kernel 的 `no_new_privs`，之後執行的程式都不能經由 setuid 取得更多權限 ([No New Privileges Flag](https://docs.kernel.org/userspace-api/no_new_privs.html)):
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman build -q -t handbook-harden:suid .
+    podman run --rm handbook-harden:suid suid-id
+    podman run --rm --security-opt no-new-privileges handbook-harden:suid suid-id
+    ```
+
+    ```text
+    uid=1000(…) gid=1000(…) euid=0(root) groups=1000(…)
+    uid=1000(…) gid=1000(…) groups=1000(…)
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f Containerfile -t handbook-harden:suid .
+    sudo docker run --rm handbook-harden:suid suid-id
+    sudo docker run --rm --security-opt no-new-privileges handbook-harden:suid suid-id
+    ```
+
+    ```text
+    uid=1000 gid=1000 euid=0(root) groups=1000
+    uid=1000 gid=1000 groups=1000
+    ```
+  </TabItem>
+</Tabs>
+
+第一行的 `euid=0(root)` 表示行程以 root 的權限執行，第二行沒有。Podman 把這個 UID 加進容器的 `/etc/passwd`，所以括號中有名稱，以 `…` 表示。Docker 沒有這一步，只印出數字。需要 `sudo` 或 `su` 的映像檔在這個設定下會失敗。它只擋住經由執行程式提升權限，擋不住 kernel 的漏洞。
+
+## 唯讀的根檔案系統
+
+`--read-only` 讓映像檔的內容不能修改，攻擊者不能替換程式或在網站目錄放檔案。多數程式仍需要可寫的暫存目錄，所以先看程式在哪裡失敗。nginx 要在 `/tmp` 建立目錄:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sudo docker run --rm --read-only docker.io/nginx/nginx-unprivileged:1.30-alpine
+```
+
+```text
+nginx: [emerg] mkdir() "/tmp/proxy_temp" failed (30: Read-only file system)
+```
+
+Podman 的 `--read-only` 預設把 `/tmp`，`/run` 與 `/var/tmp` 掛載成可寫的 tmpfs，所以同一個映像檔直接就能啟動。這些 tmpfs 可以執行程式，`--read-only-tmpfs=false` 拿掉它們。兩個引擎都明確寫出需要的 tmpfs，結果就相同:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    TMP=/tmp:rw,noexec,nosuid,nodev,size=16m
+    podman run --rm --read-only --read-only-tmpfs=false --tmpfs "$TMP" docker.io/library/alpine:3.25 \
+      sh -c 'touch /usr/bin/x; cp /bin/busybox /tmp/; /tmp/busybox true; echo "echo script runs" >/tmp/s; sh /tmp/s'
+    ```
+
+    ```text
+    touch: /usr/bin/x: Read-only file system
+    sh: line 0: /tmp/busybox: Permission denied
+    script runs
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    TMP=/tmp:rw,noexec,nosuid,nodev,size=16m
+    sudo docker run --rm --read-only --tmpfs "$TMP" docker.io/library/alpine:3.25 \
+      sh -c 'touch /usr/bin/x; cp /bin/busybox /tmp/; /tmp/busybox true; echo "echo script runs" >/tmp/s; sh /tmp/s'
+    ```
+
+    ```text
+    touch: /usr/bin/x: Read-only file system
+    sh: line 0: /tmp/busybox: Permission denied
+    script runs
+    ```
+  </TabItem>
+</Tabs>
+
+`noexec` 擋住下載後直接執行的執行檔。最後一行說明它的界線: 映像檔中有 shell 或 Python 這類直譯器時，攻擊者可以讓直譯器讀取 `/tmp` 中的腳本。映像檔不含直譯器時，這條路才會關上。volume 也不受 `--read-only` 影響，不需要寫入的 volume 另外加上 `:ro`。
+
+## 拿掉全部的 capability
+
+從 `--cap-drop ALL` 開始，程式失敗時再加回需要的一項，比從預設值逐項刪除容易。以 root 啟動再切換使用者的映像檔會先失敗，例如 Valkey:
+
+{/* lab: exit=nonzero */}
+
+```sh
+podman run --rm --cap-drop ALL docker.io/valkey/valkey:9-alpine valkey-server --version
+```
+
+```text
+setpriv: setresuid failed: Operation not permitted
+```
+
+它的 entrypoint 以 root 執行 `setpriv` 換成使用者 `valkey`，這需要 `SETUID` 與 `SETGID`。加回這兩項可以啟動，但直接以 `valkey` 啟動更好，因為 entrypoint 就不需要切換使用者，也不需要任何 capability:
+
+```sh
+podman run --rm --cap-drop ALL --user valkey docker.io/valkey/valkey:9-alpine \
+  sh -c 'id -un; grep CapEff /proc/self/status; valkey-server --version' | cut -c 1-24
+```
+
+```text
+valkey
+CapEff: 0000000000000000
+Valkey server v=9…
+```
+
+以 `--user` 啟動時，entrypoint 不會修改 volume 的擁有者，所以 volume 要先屬於這個使用者，見 [volume 與權限](/handbook/zh-tw/containers/engines/guides/volumes-and-permissions/)。
+
+## 限制對外的連線
+
+被入侵的資料庫容器不需要連到網際網路。`--internal` 的網路沒有對外的路由，其中的容器連不到其他主機，但可以互相連線:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman network create --internal handbook-backend
+    podman run -d --name handbook-db --network handbook-backend docker.io/valkey/valkey:9-alpine
+    sleep 2
+    podman run --rm --network handbook-backend docker.io/library/alpine:3.25 \
+      sh -c 'nc -z -w 2 handbook-db 6379 && echo "handbook-db: reachable"; wget -q -T 3 -O /dev/null http://deb.debian.org/ || echo "internet: blocked"'
+    ```
+
+    ```text
+    handbook-db: reachable
+    wget: bad address 'deb.debian.org'
+    internet: blocked
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker network create --internal handbook-backend
+    sudo docker run -d --name handbook-db --network handbook-backend docker.io/valkey/valkey:9-alpine
+    sleep 2
+    sudo docker run --rm --network handbook-backend docker.io/library/alpine:3.25 \
+      sh -c 'nc -z -w 2 handbook-db 6379 && echo "handbook-db: reachable"; wget -q -T 3 -O /dev/null http://deb.debian.org/ || echo "internet: blocked"'
+    ```
+
+    ```text
+    handbook-db: reachable
+    wget: bad address 'deb.debian.org'
+    internet: blocked
+    ```
+  </TabItem>
+</Tabs>
+
+這個網路不一定隔開主機。Docker 的 bridge 在主機上有一個位址，網路中的容器經由它連得到主機監聽 `0.0.0.0` 的服務，例如 SSH ([Port publishing](https://docs.docker.com/engine/network/port-publishing/#gateway-modes))。這些服務要以自己的驗證或主機的防火牆保護。在 rootless Podman 5.4.2 上，同樣的測試連不到主機的服務，因為 bridge 在使用者的 network namespace 中，不在主機上 ([rootless 的網路](/handbook/zh-tw/containers/engines/concepts/networking/#rootless-的網路))。一般的網路則可以經由 `host.containers.internal` 連到主機。
+
+需要對外服務的容器同時加入兩個網路: 一個一般的網路與這個內部網路。它被入侵時，攻擊者仍然可以經由它連到資料庫。完全不需要網路的工作使用 `--network none`。
+
+## 寫進 Compose 或 Quadlet
+
+旗標要寫進設定檔，才會在每次啟動時生效。[執行容器](/handbook/zh-tw/containers/engines/guides/run-containers/#限制資源) 的資源限制也一起寫入，避免一個容器用完主機的記憶體或 PID:
+
+{/* lab: file=compose.yaml check=compose-config */}
+
+```yaml title="compose.yaml"
+services:
+  web:
+    image: docker.io/nginx/nginx-unprivileged:1.30-alpine
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 64
+    ports:
+      - 127.0.0.1:8088:8080
+```
+
+`-p` 指定專案的名稱，之後的指令只作用於這個專案。啟動後檢查的是執行中的容器，不是設定檔。`/proc/1/status` 顯示主行程實際的限制:
+
+```sh
+sudo docker compose -p handbook-harden up -d
+sleep 2
+curl -s http://127.0.0.1:8088/ | grep title
+sudo docker compose -p handbook-harden exec web grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/1/status
+```
+
+```text
+<title>Welcome to nginx!</title>
+CapEff: 0000000000000000
+NoNewPrivs: 1
+Seccomp: 2
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+sudo docker compose -p handbook-harden exec web touch /usr/share/nginx/html/shell.html
+```
+
+```text
+touch: /usr/share/nginx/html/shell.html: Read-only file system
+```
+
+Quadlet 的 `.container` 檔案有對應的鍵 ([`podman-systemd.unit(5)`](https://docs.podman.io/en/v5.4.2/markdown/podman-systemd.unit.5.html)):
+
+| `run` 的旗標 | Compose | Quadlet |
+| --- | --- | --- |
+| `--read-only` | `read_only: true` | `ReadOnly=true` |
+| `--read-only-tmpfs=false` | 無 | `ReadOnlyTmpfs=false` |
+| `--tmpfs` | `tmpfs` | `Tmpfs=` |
+| `--cap-drop ALL` | `cap_drop: [ALL]` | `DropCapability=all` |
+| `--security-opt no-new-privileges` | `security_opt` | `NoNewPrivileges=true` |
+| `--pids-limit` | `pids_limit` | `PidsLimit=` |
+| `--user` | `user` | `User=` |
+
+## 仍然存在的風險
+
+- **kernel 的漏洞。** 容器共用主機的 kernel。這些設定減少能呼叫的功能，但不能取代更新 kernel。執行不信任的程式碼時，把容器放進 VM。
+- **逃出容器之後。** 系統的 dockerd 建立的容器逃出後是主機的 root。[rootless Podman](/handbook/zh-tw/containers/engines/concepts/rootless/) 或 [rootless Docker](/handbook/zh-tw/containers/engines/guides/rootless-docker/) 把後果限制在一個使用者。
+- **程式本來就有的權限。** 攻擊者能用程式的資料庫密碼讀取資料，也能經由允許的連線送出去。這要靠資料庫的權限與網路的規則限制。
+- **主機上的服務。** 在 Docker 上，`--internal` 的網路仍然連得到主機監聽所有位址的服務。
+- **映像檔本身。** 惡意的映像檔在這些限制內仍然會執行。
+
+## 清理
+
+拉取的 `alpine`，`nginx-unprivileged`，`valkey` 與 `debian:13-slim` 留在本機，因為你可能也在其他地方使用它們:
+
+<Tabs syncKey="engine">
+  <TabItem label="Podman">
+    ```sh
+    podman rm -f -v -t 1 handbook-db
+    podman network rm handbook-backend
+    podman rmi handbook-harden:suid
+    ```
+  </TabItem>
+
+  <TabItem label="Docker">
+    ```sh
+    sudo docker compose -p handbook-harden down
+    sudo docker rm -f -v handbook-db
+    sudo docker network rm handbook-backend
+    sudo docker rmi handbook-harden:suid
+    ```
+  </TabItem>
+</Tabs>
+
+```sh
+cd ~
+rm -r ~/handbook-harden
+```
