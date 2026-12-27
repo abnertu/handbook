@@ -9,12 +9,12 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
 :::
 
 在本手冊的主機上，以 `-cpu qemu64` 開機的 guest 加密 AES-128-GCM 的速度只有 `-cpu host` 的 85 分之一。QEMU 的設定會改變 VM 的速度，本頁以同一台 VM 與同一套量測，一次只改一個 QEMU 設定。數字來自本手冊的主機，你的主機會得到不同的數字，所以先在自己的主機上執行這些量測，再決定要用哪個設定。
 
-本頁的量測在本手冊的主機上約需 8 分鐘。量測都不需要 root。需要 root 的調校，例如 hugepages 與隔離 CPU，不在本頁的範圍。
+代價是時間與磁碟空間: 本頁的量測在本手冊的主機上約需 8 分鐘，期間主機不要執行其他耗資源的工作，磁碟量測還要一個 1 GiB 的檔案。這 8 分鐘不含下載映像檔的時間。本手冊量測時，guest 的套件來自主機上的快取，所以你的執行還要加上下載套件的時間。量測都不需要 root。需要 root 的調校，例如 hugepages 與隔離 CPU，不在本頁的範圍。
 
 ## 先決條件
 
@@ -72,10 +72,10 @@ vm_up() {
     -device virtio-blk-pci,drive=sys,bootindex=0 \
     -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
     -display none -serial file:serial.log -daemonize -pidfile vm.pid "$@"
-  timeout 300 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+  timeout 300 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
 }
 vm_ssh() {
-  ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 "$@"
+  ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 "$@"
 }
 vm_down() {
   vm_ssh 'sudo poweroff' || true
@@ -137,8 +137,8 @@ tcg/kvm sha256: …
 
 | 加速器 | 開機到 SSH | SHA-256 |
 | --- | --- | --- |
-| KVM | 6 s | 0.166 s |
-| TCG | 16 s | 1.971 s |
+| KVM | 6 s | 0.165 s |
+| TCG | 16 s | 1.961 s |
 | TCG/KVM | | 11.9 |
 
 TCG 的 SHA-256 慢了 11.9 倍，開機到 SSH 的差距小得多。[KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) 中的 8 秒與 28 秒是掛著 seed 的第一次開機，設定與這裡不同，不能直接比較。
@@ -185,12 +185,12 @@ host/qemu64 aes-128-gcm: …
 
 | `-cpu` | AES-128-GCM | guest 有的功能 |
 | --- | --- | --- |
-| `host` | 15256 MB/s | `aes`，`pclmulqdq`，`avx` |
-| `EPYC-Genoa` | 15415 MB/s | `aes`，`pclmulqdq`，`avx` |
+| `host` | 15289 MB/s | `aes`，`pclmulqdq`，`avx` |
+| `EPYC-Genoa` | 15146 MB/s | `aes`，`pclmulqdq`，`avx` |
 | `qemu64` | 179 MB/s | 三者都沒有 |
 | `host`/`qemu64` | 85 | |
 
-`qemu64` 沒有這三項功能，OpenSSL 只能選不使用它們的實作，速度只有 `-cpu host` 的 85 分之一。`EPYC-Genoa` 有這三項功能，在這個量測中與 `-cpu host` 相近。以 `EPYC-Genoa` 開機時，QEMU 警告主機沒有 `pcid` 與 `la57`，原因見 [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/)。
+`qemu64` 沒有這三項功能，OpenSSL 只能選不使用它們的實作，速度只有 `-cpu host` 的 85 分之一。`EPYC-Genoa` 有這三項功能，在這個量測中與 `-cpu host` 相近。這三項只是 OpenSSL 檢查的一部分功能，它也檢查 VAES，VPCLMULQDQ 與 AVX-512 等功能 ([OPENSSL_ia32cap](https://docs.openssl.org/3.5/man3/OPENSSL_ia32cap/))，所以只有這三項的模型不一定與 `-cpu host` 相近。以 `EPYC-Genoa` 開機時，QEMU 警告主機沒有 `pcid` 與 `la57`，原因見 [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/)。
 
 ## 磁碟控制器與 cache 模式
 
@@ -241,26 +241,26 @@ virtio/ahci randwrite: …, randread: …
 
 | 控制器 | `cache` | `aio` | 隨機寫入 IOPS | 隨機讀取 IOPS |
 | --- | --- | --- | --- | --- |
-| virtio | `writeback` | `threads` | 206814 (204586 到 209286) | 209999 (207774 到 210727) |
-| virtio | `none` | `threads` | 187977 (162576 到 199652) | 115605 (113661 到 115771) |
-| virtio | `none` | `io_uring` | 212509 (192936 到 228618) | 117773 (115595 到 117839) |
-| virtio | `none` | `native` | 213222 (181346 到 230917) | 119279 (112291 到 119604) |
-| AHCI | `none` | `io_uring` | 22178 (22144 到 23922) | 26419 (26141 到 26657) |
-| virtio/AHCI | `none` | `io_uring` | 9.6 | 4.5 |
+| virtio | `writeback` | `threads` | 205358 (204400 到 207390) | 205707 (204416 到 211669) |
+| virtio | `none` | `threads` | 195744 (184725 到 199962) | 143124 (139563 到 143886) |
+| virtio | `none` | `io_uring` | 249764 (248271 到 250493) | 150686 (148169 到 151002) |
+| virtio | `none` | `native` | 249275 (248347 到 250041) | 151846 (149343 到 152708) |
+| AHCI | `none` | `io_uring` | 25775 (21399 到 26984) | 22474 (21029 到 26290) |
+| virtio/AHCI | `none` | `io_uring` | 9.7 | 6.7 |
 
 括號外是三次的中位數，括號中是最小與最大值。
 
-同樣是 `cache=none,aio=io_uring`，virtio 的隨機寫入是 AHCI 的 9.6 倍，隨機讀取是 4.5 倍。AHCI 是模擬的硬體，guest 存取它的暫存器時要由 QEMU 模擬。virtio 的驅動程式不必為每個請求通知一次 ([虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/#virtio))。
+同樣是 `cache=none,aio=io_uring`，virtio 的隨機寫入是 AHCI 的 9.7 倍，隨機讀取是 6.7 倍。AHCI 是模擬的硬體，guest 存取它的暫存器時要由 QEMU 模擬。virtio 的驅動程式不必為每個請求通知一次 ([虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/#virtio))。
 
 `cache=writeback` 的讀寫經過主機的 page cache ([磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/#cache))。1 GiB 的 `data.raw` 可以整個留在主機的記憶體中，所以它的隨機讀取最快。guest 的 `--direct=1` 只略過 guest 自己的 cache。
 
-`cache=none` 時，三種 `aio` 模式的隨機寫入與隨機讀取，三次的範圍都互相重疊，這個量測分不出它們的差別。
+`cache=none` 時，`threads` 的隨機寫入與隨機讀取都比 `io_uring` 與 `native` 慢。`io_uring` 與 `native` 三次的範圍互相重疊，這個量測分不出它們的差別。
 
-`ide-hd` 接到 q35 內建的 AHCI 控制器，guest 看到的是 SATA 磁碟。`aio=native` 只能與 `cache=none` 或 `cache=directsync` 一起使用，其他模式下 QEMU 印出 `aio=native was specified, but it requires cache.direct=on, which was not specified.` 並結束。各 `cache` 模式的意義與安全性見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
+`ide-hd` 接到 q35 內建的 AHCI 控制器 ([虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) 的 `lspci` 列出它)，guest 看到的是 SATA 磁碟。`aio=native` 只能與 `cache=none` 或 `cache=directsync` 一起使用，其他模式下 QEMU 印出 `aio=native was specified, but it requires cache.direct=on, which was not specified.` 並結束。各 `cache` 模式的意義與安全性見 [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/)。
 
 ## 固定 vCPU 執行緒
 
-每個 vCPU 是 QEMU 行程中的一個執行緒。`-name bench,debug-threads=on` 讓執行緒以 `CPU 0/KVM` 這類名稱出現，`taskset` 可以把它固定在主機的某個 CPU 上，不需要 root。主機的 CPU 有 SMT 時，兩個邏輯 CPU 共用一個實體核心。`core_cpus_list` 列出與某個 CPU 在同一個核心上的邏輯 CPU ([ABI stable symbols](https://docs.kernel.org/admin-guide/abi-stable.html))，舊的名稱是 `thread_siblings_list`。它的格式可能是 `2,10`，`2-3` 或 `2`。`cpu_list` 把它展開成一行一個 CPU，再選出與 CPU 2 在同一個核心的 `sibling`，以及在另一個核心的 `other`:
+每個 vCPU 是 QEMU 行程中的一個執行緒。從 QEMU 11.0 起，執行緒一律有 `CPU 0/KVM` 這類名稱，較舊的版本要加上 `-name bench,debug-threads=on` 才有 ([Deprecated features](https://www.qemu.org/docs/master/about/deprecated.html))。本頁的指令保留這個選項，讓 11.0 之前的 QEMU 也有這些名稱。QEMU 的文件把它列為已棄用，之後的版本移除它時，從 `vm_up` 刪掉 `,debug-threads=on`。`taskset` 可以把執行緒固定在主機的某個 CPU 上，不需要 root。主機的 CPU 有 SMT 時，兩個邏輯 CPU 共用一個實體核心。`core_cpus_list` 列出與某個 CPU 在同一個核心上的邏輯 CPU ([ABI stable symbols](https://docs.kernel.org/admin-guide/abi-stable.html))，舊的名稱是 `thread_siblings_list`。它的格式可能是 `2,10`，`2-3` 或 `2`。`cpu_list` 把它展開成一行一個 CPU，再選出與 CPU 2 在同一個核心的 `sibling`，以及在另一個核心的 `other`:
 
 ```sh
 cpu_list() {
@@ -310,12 +310,12 @@ one core/two cores: …
 
 | vCPU 的位置 | AES-128-GCM，2 個行程 |
 | --- | --- |
-| 不固定 | 30770 MB/s |
-| CPU 2 與 3，兩個核心 | 30798 MB/s |
-| CPU 2 與 10，同一個核心 | 16476 MB/s |
-| 同一個核心/兩個核心 | 0.53 |
+| 不固定 | 30716 MB/s |
+| CPU 2 與 3，兩個核心 | 30753 MB/s |
+| CPU 2 與 10，同一個核心 | 16484 MB/s |
+| 同一個核心/兩個核心 | 0.54 |
 
-本手冊的主機上，CPU 2 與 10 是同一個核心的兩個邏輯 CPU，CPU 3 在另一個核心。兩個 vCPU 固定在同一個核心時，速度是固定在兩個核心時的 0.53 倍。不固定時，主機的排程器決定 vCPU 的位置，這次量測的速度與兩個核心相近。所以固定 vCPU 前，先以 `core_cpus_list` 確認選的 CPU 不在同一個核心上。
+本手冊的主機上，CPU 2 與 10 是同一個核心的兩個邏輯 CPU，CPU 3 在另一個核心。兩個 vCPU 固定在同一個核心時，速度是固定在兩個核心時的 0.54 倍。不固定時，主機的排程器決定 vCPU 的位置，這次量測的速度與兩個核心相近。所以固定 vCPU 前，先以 `core_cpus_list` 確認選的 CPU 不在同一個核心上。
 
 QEMU 的其他執行緒，例如處理 I/O 的執行緒，仍由主機的排程器決定位置。
 
