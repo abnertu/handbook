@@ -65,7 +65,7 @@ com.docker.compose.service
 com.docker.compose.version
 ```
 
-`docker compose ps` 與 `down` 只處理 `compose.yaml` 中的 service 的容器: 另一個容器即使加上 `com.docker.compose.project=shop` label，`ps` 也不列出，`down` 也不刪除它。`docker compose ls` 列出主機上的所有 project:
+`docker compose ps` 與 `down` 只處理 `compose.yaml` 中的 service 的容器: 另一個容器即使加上 `com.docker.compose.project=shop` label，`ps` 也不列出，`down` 也不刪除它。從 `compose.yaml` 移除一個 service 之後，它留下的容器以 `docker compose down --remove-orphans` 刪除 ([docker compose down](https://docs.docker.com/reference/cli/docker/compose/down/))。`docker compose ls` 列出主機上的所有 project:
 
 ```text
 NAME                STATUS              CONFIG FILES
@@ -108,7 +108,7 @@ Container shop-web-1  Started
 Kubernetes 這類編排器以 controller 持續比對宣告的狀態與實際的狀態，並自動修正差異 ([Controllers](https://kubernetes.io/docs/concepts/architecture/controller/))。Compose 只在你執行指令時動作:
 
 - 以 `docker rm -f shop-web-1` 刪除容器後，Compose 不會重新建立它，直到下一次 `docker compose up`。
-- 被 `docker compose kill cache` 停止的容器維持 `exited`。`restart` 鍵設定的重啟策略由 dockerd 執行，不是由 Compose 執行。
+- 被 `docker compose kill cache` 停止的容器維持 `exited`，設定了 `restart: always` 也一樣: 手動停止的容器，重啟策略在 dockerd 重啟或容器被手動啟動之前不生效 ([Restart policy details](https://docs.docker.com/engine/containers/start-containers-automatically/#restart-policy-details))。`restart` 鍵設定的重啟策略由 dockerd 執行，不是由 Compose 執行。
 - 一個 project 的所有容器都在同一個引擎，也就是同一台主機上。`--scale` 在同一台主機上建立更多容器。
 
 所以 Compose 適合單機上的開發環境，測試環境與小型服務。要讓服務在開機時啟動並由 systemd 監看，見 [以 systemd 管理容器](/handbook/zh-tw/containers/engines/guides/systemd-integration/)。
