@@ -63,7 +63,7 @@ podman ps -a --pod --format '{{.Names}} {{.PodName}} {{.Image}}'
 ppweb pp docker.io/nginx/nginx-unprivileged:1.30-alpine
 ```
 
-pod 中的容器以 `127.0.0.1` 互相連線，port 發布在 pod 上。`podman kube generate pp` 把 pod 輸出成 Kubernetes 的 Pod YAML，`podman kube play` 依 YAML 建立 pod，`podman kube down` 刪除它。Docker 沒有 pod，以 `--network container:<名稱>` 讓一個容器加入另一個容器的 network namespace。
+pod 中的容器以 `127.0.0.1` 互相連線，port 發布在 pod 上。`podman kube generate pp` 把 pod 輸出成 Kubernetes 的 Pod YAML，`podman kube play` 依 YAML 建立 pod，`podman kube down` 刪除它，見 [pod 與 kube play](/handbook/zh-tw/containers/engines/guides/pods-and-kube-play/)。Docker 沒有 pod，以 `--network container:<名稱>` 讓一個容器加入另一個容器的 network namespace。
 
 infra 容器的映像檔由 Podman 在本機建置，需要 catatonit。Debian 的 `podman` 套件建議 `catatonit | tini | dumb-init` 其中之一，而 `docker.io` 依賴 `tini`。兩者都安裝時，tini 已經滿足建議，catatonit 不會安裝，建立 pod 失敗:
 

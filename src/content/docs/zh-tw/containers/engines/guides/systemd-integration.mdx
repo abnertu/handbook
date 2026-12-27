@@ -192,6 +192,8 @@ curl -s http://127.0.0.1:8084/ | grep title
 
 Docker 的重啟策略見 [Start containers automatically](https://docs.docker.com/engine/containers/start-containers-automatically/) 與 [docker run](https://docs.docker.com/reference/cli/docker/container/run/#restart)。systemd 的鍵見 [`systemd.service(5)`](https://man7.org/linux/man-pages/man5/systemd.service.5.html) 與 [`systemd.unit(5)`](https://man7.org/linux/man-pages/man5/systemd.unit.5.html)。
 
+多個容器組成一個 pod 時，以 `.kube` 檔案讓 systemd 執行 Kubernetes 的 YAML，見 [pod 與 kube play](/handbook/zh-tw/containers/engines/guides/pods-and-kube-play/)。
+
 ## 清理
 
 `docker.io/nginx/nginx-unprivileged:1.30-alpine` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 刪除。`rmdir` 只刪除空目錄，所以你原有的 Quadlet 檔案不受影響:

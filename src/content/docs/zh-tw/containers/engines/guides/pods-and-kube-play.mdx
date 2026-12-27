@@ -1,0 +1,336 @@
+---
+title: 以 pod 組合容器
+description: 以 podman pod 讓幾個容器共用網路並一起啟動與停止，再把這個 pod 寫成 Kubernetes YAML，以 podman kube play 建立，更新與刪除，最後交給 systemd 管理。
+sidebar:
+  label: pod 與 kube play
+  order: 8
+lab:
+  env: containers
+  versions: [podman]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-28
+:::
+
+有些程式要跟著另一個容器一起執行，例如替網站產生內容的程式，或轉送 log 的程式。Podman 的 pod 把它們綁成一個單位: 容器共用 network namespace，以 `127.0.0.1` 互相連線，一起啟動與停止。這個單位可以寫成 Kubernetes 的 Pod YAML，`podman kube play` 不需要叢集就能執行它。
+
+代價是同一個 pod 的容器不能監聽相同的 port，而且 Podman 只支援 Kubernetes 的一部分欄位，不支援的部分會被忽略而不報錯。Docker 沒有 pod。同一份設定要在兩個引擎上執行時，用 [Compose](/handbook/zh-tw/containers/compose/)。
+
+## 先決條件
+
+- 一台裝有 Podman 5 的 Linux 主機，以一般使用者執行。
+- 讀過 [Docker 與 Podman 指令對照](/handbook/zh-tw/containers/engines/reference/docker-podman-cli/#pod) 的 pod 一節，以及 [以 systemd 管理容器](/handbook/zh-tw/containers/engines/guides/systemd-integration/)。
+- `catatonit`。pod 的 infra 容器以它為主行程，Debian 的 `podman` 套件不一定會安裝它:
+
+```sh
+sudo apt-get install -y catatonit
+```
+
+## 以指令建立 pod
+
+先建立 pod，再把容器加進去。port 發布在 pod 上，因為 network namespace 屬於 pod，不屬於個別的容器:
+
+```sh
+podman pod create --name handbook-demo -p 127.0.0.1:8084:8080
+podman run -d --pod handbook-demo --name handbook-demo-web docker.io/nginx/nginx-unprivileged:1.30-alpine
+sleep 1
+curl -s http://127.0.0.1:8084/ | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+同一個 pod 的第二個容器以 `127.0.0.1` 連上 nginx，不需要自訂網路或容器名稱的 DNS:
+
+```sh
+podman run --rm --pod handbook-demo docker.io/library/alpine:3.25 wget -q -O - http://127.0.0.1:8080/ | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+加入 pod 的容器不能自己發布 port:
+
+{/* lab: exit=125 */}
+
+```sh
+podman run --rm --pod handbook-demo -p 8086:80 docker.io/library/alpine:3.25 true
+```
+
+```text
+Error: invalid config provided: published or exposed ports must be defined when the pod is created: network cannot be configured when it is shared with a pod
+```
+
+兩個容器也不能監聽同一個 port。第二個 nginx 啟動後立刻結束:
+
+```sh
+podman run -d --pod handbook-demo --name handbook-demo-web2 docker.io/nginx/nginx-unprivileged:1.30-alpine
+sleep 4
+podman logs handbook-demo-web2 2>&1 | grep -m 1 emerg
+```
+
+```text
+… [emerg] 1#1: bind() to 0.0.0.0:8080 failed (98: Address in use)
+```
+
+`…` 是時間。共用的是 network，IPC 與 UTS namespace。檔案系統與 PID 仍然各自獨立，要交換檔案就掛載同一個 volume ([`podman-pod-create(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-create.1.html#share-namespace))。
+
+`podman pod` 的子指令一次處理整個 pod。`podman pod rm -f` 停止並刪除所有容器:
+
+```sh
+podman pod rm -f -t 1 handbook-demo
+podman pod exists handbook-demo || echo 'handbook-demo is gone'
+```
+
+```text
+handbook-demo is gone
+```
+
+## 把 pod 寫成 YAML
+
+用指令建立的 pod 沒有留下設定。`podman kube generate <pod>` 可以把現有的 pod 輸出成 YAML，但自己寫的檔案較短，也只含你需要的欄位。下面的 pod 有兩個容器: `writer` 每秒把時間寫進網頁，`web` 提供這個網頁。檔案放在一個具名 volume，在 Kubernetes 中以 PersistentVolumeClaim 表示:
+
+```sh
+mkdir -p ~/handbook-clock
+cd ~/handbook-clock
+```
+
+{/* lab: file=clock.yaml */}
+
+```yaml title="clock.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: handbook-clock-html
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: handbook-clock
+spec:
+  terminationGracePeriodSeconds: 2
+  containers:
+    - name: web
+      image: docker.io/nginx/nginx-unprivileged:1.30-alpine
+      ports:
+        - containerPort: 8080
+          hostPort: 8085
+          hostIP: 127.0.0.1
+      volumeMounts:
+        - name: html
+          mountPath: /usr/share/nginx/html
+          readOnly: true
+    - name: writer
+      image: docker.io/library/alpine:3.25
+      command: [sh, -c]
+      args:
+        - while true; do echo "v1 $(date)" >/html/index.html; sleep 1; done
+      resources:
+        limits:
+          memory: 32Mi
+      volumeMounts:
+        - name: html
+          mountPath: /html
+  volumes:
+    - name: html
+      persistentVolumeClaim:
+        claimName: handbook-clock-html
+```
+
+`hostPort` 等同 `-p`。只寫 `containerPort` 時，Podman 不在主機上發布這個 port ([`podman-kube-play(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-kube-play.1.html#publish-all))。建立 pod:
+
+```sh
+podman kube play clock.yaml
+sleep 3
+podman ps --pod --format '{{.PodName}} {{.Names}}' --filter pod=handbook-clock --sort names | grep -v infra
+curl -s http://127.0.0.1:8085/
+```
+
+```text
+handbook-clock handbook-clock-web
+handbook-clock handbook-clock-writer
+v1 …
+```
+
+網頁中的 `…` 是目前的時間。容器的名稱是 pod 的名稱加上 YAML 中的名稱。`grep` 只去掉 infra 容器。YAML 的欄位成為容器的設定，例如 `limits.memory` 與預設的重啟策略 `always`:
+
+```sh
+podman inspect --format 'memory={{.HostConfig.Memory}} restart={{.HostConfig.RestartPolicy.Name}}' handbook-clock-writer
+```
+
+```text
+memory=33554432 restart=always
+```
+
+## 更新與刪除
+
+修改 YAML 不影響執行中的 pod。同名的 pod 存在時，再執行一次 `kube play` 會失敗:
+
+{/* lab: exit=125 */}
+
+```sh
+podman kube play clock.yaml
+```
+
+```text
+Error: adding pod to state: name "handbook-clock" is in use: pod already exists
+```
+
+`--replace` 先刪除舊的 pod，再依 YAML 建立新的，所以服務會中斷一下:
+
+```sh
+sed -i 's/v1 \$/v2 $/' clock.yaml
+podman kube play --replace clock.yaml
+sleep 3
+curl -s http://127.0.0.1:8085/
+```
+
+```text
+v2 …
+```
+
+`writer` 的主行程 `sh` 不處理 SIGTERM，所以 Podman 等待 `terminationGracePeriodSeconds` 的 2 秒後改用 SIGKILL，並印出警告。
+
+`kube down` 依同一份 YAML 停止並刪除 pod，但保留 volume:
+
+```sh
+podman kube down clock.yaml
+podman volume ls --format '{{.Name}}' --filter name=handbook-clock-html
+```
+
+```text
+handbook-clock-html
+```
+
+`podman kube down --force` 連同 PersistentVolumeClaim 的 volume 一起刪除，其中的資料無法復原。
+
+## 不支援的部分
+
+Podman 支援的類型有 Pod，Deployment，DaemonSet，Job，PersistentVolumeClaim，ConfigMap 與 Secret，每個類型也只支援一部分欄位。[`podman-kube-play(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-kube-play.1.html) 的表格逐一列出。下面的檔案有一個永遠失敗的 `readinessProbe`，`runAsNonRoot` 與一個 Service，三者都不支援:
+
+{/* lab: file=ignored.yaml */}
+
+```yaml title="ignored.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: handbook-ignored
+spec:
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+  containers:
+    - name: main
+      image: docker.io/library/alpine:3.25
+      command: [sleep, "600"]
+      readinessProbe:
+        exec:
+          command: ["false"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: handbook-ignored
+spec:
+  selector:
+    app: handbook-ignored
+  ports:
+    - port: 80
+```
+
+```sh
+podman kube play ignored.yaml
+podman exec handbook-ignored-main id -u
+```
+
+```text
+0
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+podman healthcheck run handbook-ignored-main
+```
+
+```text
+Error: container … has no defined healthcheck
+```
+
+`kube play` 成功，沒有警告: 容器以 root 執行，沒有健康檢查，Service 也沒有建立。只有把 log 層級調到 `info` 時，Podman 才提到它忽略的類型:
+
+```sh
+podman --log-level info kube play --replace ignored.yaml 2>&1 | grep -o 'Kube kind .* not supported'
+```
+
+```text
+Kube kind Service not supported
+```
+
+所以在 Podman 上能執行的 YAML，不代表在叢集中的行為相同，`runAsNonRoot` 這類安全設定更不能只靠它。要在 Podman 上以非 root 執行，寫 `runAsUser`，並進入容器確認。Deployment 的 `replicas` 一律當作 1，Podman 也不會把 pod 排到其他主機。這份 YAML 的用途是在一台主機上執行一組容器，或在開發時接近叢集的寫法，正式部署到叢集前仍要在叢集上測試。
+
+```sh
+podman kube down ignored.yaml
+```
+
+## 交給 systemd 管理
+
+`kube play` 建立的 pod 在主機重新開機後不會自己啟動。Quadlet 的 `.kube` 檔案讓 systemd 執行 `podman kube play` ([`podman-systemd.unit(5)`](https://docs.podman.io/en/v5.4.2/markdown/podman-systemd.unit.5.html#kube-units-kube)):
+
+```sh
+mkdir -p ~/.config/containers/systemd
+```
+
+{/* lab: file=~/.config/containers/systemd/handbook-clock.kube */}
+
+```ini title="handbook-clock.kube"
+[Unit]
+Description=Clock page
+
+[Kube]
+Yaml=%h/handbook-clock/clock.yaml
+
+[Install]
+WantedBy=default.target
+```
+
+`%h` 是使用者的家目錄。`daemon-reload` 之後，service 的名稱是 `handbook-clock.service`:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start handbook-clock.service
+sleep 3
+systemctl --user is-active handbook-clock.service
+curl -s http://127.0.0.1:8085/
+```
+
+```text
+active
+v2 …
+```
+
+停止 service 時，systemd 執行 `podman kube down`，pod 消失而 volume 保留。修改 `clock.yaml` 後，`systemctl --user restart handbook-clock.service` 就會套用。開機時啟動 rootless 的 service 還需要 linger，見 [設定引擎](/handbook/zh-tw/containers/engines/guides/configure-the-engine/#rootless-的-api-socket-與-linger)。
+
+## 清理
+
+`docker.io/library/alpine:3.25` 與 `docker.io/nginx/nginx-unprivileged:1.30-alpine` 留在本機，其他頁面也使用它們。
+
+```sh
+systemctl --user stop handbook-clock.service
+rm ~/.config/containers/systemd/handbook-clock.kube
+systemctl --user daemon-reload
+rmdir --ignore-fail-on-non-empty ~/.config/containers/systemd
+podman volume rm handbook-clock-html
+cd ~
+rm -r ~/handbook-clock
+```
+
+`catatonit` 可以留著，之後建立 pod 還會用到。不再需要時，以 `sudo apt-get remove catatonit` 移除。
