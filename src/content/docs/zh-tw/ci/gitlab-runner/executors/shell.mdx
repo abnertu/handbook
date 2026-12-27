@@ -53,7 +53,7 @@ job 能在容器中執行，或 runner 服務互不信任的專案時，不要�
 - 不要給 `gitlab-runner` 帳號 sudo 權限，也不要把它加入 `docker` 群組。這個群組的成員能取得主機的 root 權限，job 也就能取得。
 - 啟用 `FF_ENABLE_JOB_CLEANUP`，讓 runner 在 job 結束後清理專案目錄 ([Clean up the .git folder](https://docs.gitlab.com/runner/security/#clean-up-the-git-folder-after-each-build))。它不清理 `/tmp`，家目錄與背景行程。
 
-前兩項在建立 runner 時設定，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+前兩項在建立 runner 時設定，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。已經建立的 runner 在它的編輯頁選取 **Lock to current projects** ([Prevent a project runner from being enabled for other projects](https://docs.gitlab.com/ci/runners/runners_scope/#prevent-a-project-runner-from-being-enabled-for-other-projects))。
 
 ## 練習
 
