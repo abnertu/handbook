@@ -1,0 +1,469 @@
+---
+title: 演練 runner 部署與移除的中斷
+description: 在拋棄式主機上，於部署，註冊，停用與移除的途中強制結束 gitlab-runnerctl，觀察留下的狀態，再接續完成。
+sidebar:
+  label: 演練部署與移除的中斷
+  order: 9
+lab:
+  env: parity-runnerctl
+  versions: [gitlab, podman]
+---
+
+:::note[驗證]
+實機執行: Arch Linux VM，GitLab 19.5.3，Podman 6.2.1，2026-12-28，網頁介面步驟以 API 執行，取代 1 個讀者自訂值
+:::
+
+本指南只適用於測試主機或 VM，不要在執行正式 runner 的主機上操作，因為它強制結束部署，最後刪除整個 runner。SSH 斷線，主機重新開機或記憶體不足都會讓部署停在一半。本指南以 `SIGKILL` 結束 [gitlab-runnerctl](https://github.com/abnertu/gitlab-runnerctl/tree/v0.11.0) (以下稱 runnerctl)，讓它停在四個指令的途中，再完成同一件事。程式不能攔截 `SIGKILL`，所以 runnerctl 沒有機會收拾做到一半的工作。
+
+本頁描述 runnerctl v0.11.0 的行為，其他版本可能不同。手動部署的中斷見操作指南的 [判斷表](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來)，指令與手動步驟的對應見 [手動部署與 gitlab-runnerctl 對照](/handbook/zh-tw/ci/gitlab-runner/reference/manual-vs-runnerctl/)。
+
+:::danger
+"中斷移除" 一節結束專用帳號 `gitlab-runner-rehearsal` 的所有行程，刪除它的帳號與家目錄，並在 GitLab 刪除 runner。本頁的名稱都以 `rehearsal` 區別，不要把它們換成既有 runner 的名稱。
+:::
+
+## 先決條件
+
+- 一台可以拋棄的 Arch Linux 主機，裝有 Podman，Python 與 Git，並符合 [部署指南的先決條件](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman/#先決條件)。
+- 一個練習專案，以及在其中建立 runner 的權限。
+- GitLab 的憑證由私有 CA 簽發時，準備這個 CA 的憑證檔。
+
+## 確認名稱沒有被使用
+
+在同一個 Bash 中執行本頁的所有指令。先確認主機上沒有本頁要建立的帳號，UID，subordinate ID 範圍與目錄。這些指令只讀取，不改變主機:
+
+{/* lab: id=guard */}
+
+```sh
+RUNNER_USER=gitlab-runner-rehearsal
+RUNNER_UID=1901
+RUNNER_HOME="/home/$RUNNER_USER"
+SUBID_START=900000
+SUBID_END=$((SUBID_START + 65535))
+CONFIG="$RUNNER_HOME/gitlab-runner/config"
+
+getent passwd "$RUNNER_USER" || echo "account free"
+getent passwd "$RUNNER_UID" || echo "UID free"
+getent group "$RUNNER_USER" "$RUNNER_UID" | grep . || echo "group free"
+awk -F: -v start="$SUBID_START" -v end="$SUBID_END" '$2 <= end && $2 + $3 - 1 >= start { print FILENAME ": " $0; found = 1 } END { if (!found) print "subordinate ID range free" }' /etc/subuid /etc/subgid
+find "$RUNNER_HOME" ~/runnerctl-rehearsal /opt/runnerctl-rehearsal /etc/runnerctl-rehearsal -maxdepth 0 2>/dev/null | grep . || echo "directories free"
+```
+
+```text
+account free
+UID free
+group free
+subordinate ID range free
+directories free
+```
+
+輸出必須剛好是這五行。印出任何帳號，群組，範圍或目錄時停止，不要繼續本頁，否則後面的步驟可能改變或刪除別人的資料。上一次演練留下的項目，先以本頁的 "中斷移除" 與 "清理" 移除。
+
+## 準備
+
+建立工作目錄。GitLab 使用私有 CA 時，把 CA 憑證存成這個目錄的 `gitlab-ca.crt`。使用公開 CA 時，刪除下面 `rehearsal.toml` 中的 `ca_certificate`，並從後面的指令拿掉 `gitlab-ca.crt`:
+
+{/* lab: id=workdir */}
+
+```sh
+mkdir ~/runnerctl-rehearsal
+cd ~/runnerctl-rehearsal
+```
+
+{/* lab: hook=fetch-ca path=/home/lab/runnerctl-rehearsal/gitlab-ca.crt */}
+
+安裝 runnerctl v0.11.0 與它使用的 nix-adapter:
+
+{/* lab: id=install */}
+
+```sh
+sudo python -m venv /opt/runnerctl-rehearsal
+sudo /opt/runnerctl-rehearsal/bin/pip install --quiet --disable-pip-version-check \
+  "git+https://github.com/abnertu/nix-adapter@v0.10.1" \
+  "git+https://github.com/abnertu/gitlab-runnerctl@v0.11.0"
+/opt/runnerctl-rehearsal/bin/runnerctl --version
+```
+
+```text
+runnerctl 0.11.0
+```
+
+建立 runner 的宣告。檔名 `rehearsal.toml` 決定 instance 的名稱是 `rehearsal`，帳號是 `gitlab-runner-rehearsal`。`uid` 與 `subordinate_id_start` 要與上一節檢查的值相同。`dns` 是 job 容器使用的 DNS 伺服器，不需要時刪除 `[network]` 區段:
+
+{/* lab: file=/home/lab/runnerctl-rehearsal/rehearsal.toml replace="192.0.2.53 192.168.77.10" */}
+
+```toml title="rehearsal.toml"
+provider = "gitlab"
+uid = 1901
+subordinate_id_start = 900000
+
+[gitlab]
+  url = "https://gitlab.example.com"
+  health_url = "https://gitlab.example.com/users/sign_in"
+  ca_certificate = "gitlab-ca.crt"
+
+[runner]
+  name = "rehearsal-podman"
+  cpus = "2"
+  memory = "4g"
+  shm_size_bytes = 1073741824
+  default_job_image = "docker.io/library/node:22.22.0-bookworm"
+  allowed_images = ["docker.io/library/node:*"]
+  allowed_services = ["docker.io/library/postgres:*"]
+
+[network]
+  dns = "192.0.2.53"
+```
+
+`kill_when_reached` 在背景執行 runnerctl，每 20 ms 呼叫一次 `reached`，它成功時以 `SIGKILL` 結束 runnerctl。後面每次中斷之前，先把 `reached` 定義成那次的條件:
+
+{/* lab: id=functions */}
+
+```sh
+sudo install -d -m 755 /etc/runnerctl-rehearsal
+sudo install -m 644 rehearsal.toml gitlab-ca.crt /etc/runnerctl-rehearsal/
+
+runnerctl() {
+  sudo --preserve-env=GITLAB_RUNNER_TOKEN \
+    /opt/runnerctl-rehearsal/bin/runnerctl -c /etc/runnerctl-rehearsal/rehearsal.toml "$@"
+}
+
+kill_when_reached() {
+  runnerctl "$@" >run.log 2>&1 &
+  job=$!
+  until reached 2>/dev/null; do
+    kill -0 "$job" 2>/dev/null || {
+      echo "runnerctl finished first"
+      return 1
+    }
+    sleep 0.02
+  done
+  sudo pkill -KILL -u root -f '^/opt/runnerctl-rehearsal/bin/python.*[r]unnerctl'
+  wait "$job" 2>/dev/null || echo "runnerctl killed"
+}
+
+as_runner() {
+  (cd / && sudo runuser --user "$RUNNER_USER" -- env \
+    HOME="$RUNNER_HOME" \
+    XDG_RUNTIME_DIR="/run/user/$RUNNER_UID" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$RUNNER_UID/bus" \
+    "$@")
+}
+```
+
+印出 `runnerctl finished first` 時，指令在條件成立之前就結束了，這次沒有中斷它。原因在 `run.log`。
+
+## 中斷部署
+
+第一次中斷在帳號剛建立時。這時還沒有 pending 標記，因為 runnerctl 在第一次變更信任清單，設定，unit，映像檔或服務之前才寫入它:
+
+{/* lab: id=kill-account */}
+
+```sh
+reached() { getent passwd "$RUNNER_USER" >/dev/null; }
+kill_when_reached reconcile rehearsal
+sudo test -e "$CONFIG/.reconcile.pending" || echo "no marker"
+```
+
+```text
+runnerctl killed
+no marker
+```
+
+再執行一次 `reconcile`，第二次中斷在拉取 manager 映像檔時:
+
+{/* lab: id=kill-pull */}
+
+```sh
+reached() { grep -q "Preparing manager image" run.log && sudo test -e "$CONFIG/.reconcile.pending"; }
+kill_when_reached reconcile rehearsal
+runnerctl plan rehearsal | grep pending
+runnerctl status rehearsal
+```
+
+```text
+runnerctl killed
+~ resume pending operation /home/gitlab-runner-rehearsal/gitlab-runner/config/.reconcile.pending
+rehearsal: account=present, subids=ok, socket=present, service=inactive, container=absent, registration=absent
+```
+
+第二次沿用第一次建立的帳號，沒有因為它已經存在而失敗。帳號，subordinate ID 與 socket 已經完成，服務與 manager 容器還沒有。`plan` 只顯示標記，不改變它。
+
+兩次中斷的復原方式相同，都是再執行同一個指令:
+
+{/* lab: id=resume-reconcile */}
+
+```sh
+runnerctl reconcile rehearsal
+runnerctl status rehearsal
+sudo test -e "$CONFIG/.reconcile.pending" || echo "marker removed"
+```
+
+```text
+rehearsal: changed
+rehearsal: account=present, subids=ok, socket=present, service=active, container=matches-declaration, registration=absent
+marker removed
+```
+
+## 中斷註冊
+
+在練習專案建立 tag 是 `rehearsal`，說明是 `rehearsal-podman` 的 project runner，不要勾選 **Run untagged**，再單獨執行下列指令並輸入 token:
+
+{/* lab: hook=create-runner name=rehearsal-podman tags=rehearsal secret=rehearsal-token */}
+
+{/* lab: stdin=@secret:rehearsal-token */}
+
+```sh
+read -rs GITLAB_RUNNER_TOKEN && export GITLAB_RUNNER_TOKEN
+```
+
+`register` 先在 manager 容器中註冊，再執行 `reconcile` 與 `verify`。下列條件讓它在 `config.toml` 出現 `[[runners]]` 時中斷，這時註冊完成了，後兩者還沒有:
+
+{/* lab: id=kill-register */}
+
+```sh
+reached() { sudo grep -q "^\[\[runners\]\]" "$CONFIG/config.toml"; }
+kill_when_reached register rehearsal
+runnerctl status rehearsal
+```
+
+```text
+runnerctl killed
+rehearsal: account=present, subids=ok, socket=present, service=active, container=matches-declaration, registration=present
+```
+
+`status` 的每一項都正常，看不出 `register` 沒有做完。以同一個 token 再執行一次。runnerctl 看到相同的 token 時不再註冊，只完成剩下的部分:
+
+{/* lab: id=resume-register */}
+
+```sh
+runnerctl register rehearsal
+unset GITLAB_RUNNER_TOKEN
+sudo grep -c '^\[\[runners\]\]' "$CONFIG/config.toml"
+runnerctl verify rehearsal
+```
+
+```text
+1
+rehearsal: verified
+```
+
+設定中仍然只有一個 `[[runners]]`，GitLab 中的 runner 也只有一個 manager。
+
+{/* lab: hook=runner-status name=rehearsal-podman id=one-manager */}
+
+## 中斷停用
+
+`purge` 停用 runner，但保留帳號，註冊與資料。先推送一個執行很久的 job，讓 `purge` 必須等待它:
+
+{/* lab: file=/home/lab/rehearsal.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+rehearsal-job:
+  tags: [rehearsal]
+  image: docker.io/library/node:22.22.0-bookworm
+  script:
+    - sleep 1800
+```
+
+{/* lab: hook=pipeline ci=/home/lab/rehearsal.gitlab-ci.yml until=running job=rehearsal-job */}
+
+{/* lab: id=wait-build */}
+
+```sh
+until as_runner podman ps --format '{{.Names}}' | grep -e '-build$'; do sleep 2; done
+```
+
+`purge` 在停止服務之前寫入 `.purge.pending`。在這時中斷它:
+
+{/* lab: id=kill-purge */}
+
+```sh
+reached() { sudo test -e "$CONFIG/.purge.pending"; }
+kill_when_reached purge rehearsal
+runnerctl plan rehearsal | grep pending
+```
+
+```text
+runnerctl killed
+~ resume pending retirement /home/gitlab-runner-rehearsal/gitlab-runner/config/.purge.pending
+```
+
+停用到一半時不能直接恢復部署。`reconcile` 拒絕執行，結束碼是 `1`:
+
+{/* lab: id=refuse exit=1 */}
+
+```sh
+runnerctl reconcile rehearsal
+```
+
+```text
+runnerctl: finish pending Runner retirement before reconciliation
+```
+
+先完成停用，並使用中斷時的同一份宣告。標記記錄了原本設定的 digest，runnerctl 以它確認宣告沒有改變:
+
+{/* lab: id=resume-purge */}
+
+```sh
+runnerctl purge rehearsal
+sudo test -e "$CONFIG/.purge.pending" || echo "marker removed"
+as_runner podman ps --format '{{.Names}}' | grep -e '-build$'
+```
+
+```text
+rehearsal: changed
+marker removed
+runner-…-build
+```
+
+`…` 代表省略的文字。manager 等執行中的 job 30 秒後被強制結束，所以這次 `purge` 大約需要半分鐘。
+
+:::caution[停用不會停止 job 容器]
+在 v0.11.0，`purge` 只停止 manager 與 socket。上面最後一行就是停用之後仍在執行的 build 容器，沒有 manager 會收回它。所以停用前先在 GitLab 暫停 runner，並等待 job 結束。
+:::
+
+來不及等待時，在停用後以 GitLab Runner 加上的標籤找到這個帳號的 job 容器，再刪除它們。`podman` 印出每個刪除的容器 ID，最後一行是剩下的容器數:
+
+{/* lab: id=job-containers */}
+
+```sh
+as_runner podman ps --all --quiet --filter label=com.gitlab.gitlab-runner.managed=true |
+  as_runner xargs --no-run-if-empty podman rm --force --time 5
+as_runner podman ps --all --quiet | wc -l
+```
+
+```text
+0
+```
+
+再到 GitLab 取消 `rehearsal-job`，因為沒有 manager 會回報它的結果。
+
+完成停用之後，`reconcile` 恢復部署，不必重新註冊:
+
+{/* lab: id=return */}
+
+```sh
+runnerctl reconcile rehearsal
+runnerctl status rehearsal
+```
+
+```text
+rehearsal: changed
+rehearsal: account=present, subids=ok, socket=present, service=active, container=matches-declaration, registration=present
+```
+
+## 中斷移除
+
+`remove --yes` 不以標記記錄進度，只有更新信任清單時使用 `.trust.pending`。每次執行都重新檢查主機上還剩下什麼，再從那裡繼續。它的第一步是停用 linger，在這之後立刻中斷，再列出還沒移除的項目。不加 `--yes` 的 `remove` 只列出項目，結束碼是 `1`:
+
+{/* lab: id=kill-remove */}
+
+```sh
+reached() { test ! -e "/var/lib/systemd/linger/$RUNNER_USER"; }
+kill_when_reached remove rehearsal --yes
+runnerctl remove rehearsal || echo "exit code: $?"
+```
+
+```text
+runnerctl killed
+- stop the user manager and kill every process of UID 1901 and its sub-UID range 900000:65536, including running containers
+- delete GitLab runner …
+- delete config /home/gitlab-runner-rehearsal/gitlab-runner/config/config.toml
+- remove CA copy /etc/ca-certificates/trust-source/anchors/runnerctl-gitlab-runner-rehearsal.crt
+- remove CA copy /etc/containers/certs.d/gitlab.example.com/runnerctl-gitlab-runner-rehearsal.crt
+- remove registry certificate directory /etc/containers/certs.d/gitlab.example.com
+- refresh host trust
+- remove sub-ID allocation /etc/subuid 900000:65536
+- remove sub-ID allocation /etc/subgid 900000:65536
+- delete account gitlab-runner-rehearsal
+- delete group gitlab-runner-rehearsal
+- delete home /home/gitlab-runner-rehearsal
+exit code: 1
+```
+
+linger 已經停用，但移除的第一步還沒有完成，所以它仍在清單中。`runnerctl` 另外在 stderr 印出 `rerun with --yes to remove rehearsal`。沒有宣告 `ca_certificate` 時，不會有 CA 與信任清單的項目。
+
+最難判斷的中斷點，是 GitLab 已經刪除 runner，主機上的 `config.toml` 卻還在。這段時間很短，所以改在 GitLab 的介面刪除 `rehearsal-podman`，做出相同的狀態，再執行移除:
+
+{/* lab: hook=delete-runner name=rehearsal-podman */}
+
+{/* lab: id=rejected exit=1 */}
+
+```sh
+runnerctl remove rehearsal --yes
+```
+
+```text
+runnerctl: GitLab runner deletion failed with HTTP status 403; rerun with --keep-gitlab only after you confirm that the runner is gone in GitLab
+```
+
+GitLab 拒絕已經失效的 token，移除停在這裡，帳號與家目錄都還在。先在 GitLab 確認 runner 已經不存在，再加上 `--keep-gitlab` 跳過這一步。runner 還在時不要使用它，否則 runner 會留在 GitLab，而刪除它的 token 已經隨家目錄消失。
+
+這次在主機信任清單的 CA 副本被刪除時再中斷一次。沒有宣告 `ca_certificate` 時，跳過這次中斷:
+
+{/* lab: id=kill-remove-again */}
+
+```sh
+reached() { ! test -e "/etc/ca-certificates/trust-source/anchors/runnerctl-$RUNNER_USER.crt"; }
+kill_when_reached remove rehearsal --yes --keep-gitlab
+sudo test -e "$CONFIG/.trust.pending" && echo "trust refresh pending"
+runnerctl plan rehearsal | grep pending
+getent passwd "$RUNNER_USER" >/dev/null && echo "account left"
+```
+
+```text
+runnerctl killed
+trust refresh pending
+~ resume pending operation /home/gitlab-runner-rehearsal/gitlab-runner/config/.trust.pending
+account left
+```
+
+`remove` 在刪除 CA 副本之前寫入 `.trust.pending`，所以下一次執行知道信任清單還沒有更新。再執行同一個指令，完成移除。完成後重複執行時，它印出 `unchanged`:
+
+{/* lab: id=resume-remove */}
+
+```sh
+runnerctl remove rehearsal --yes --keep-gitlab
+runnerctl remove rehearsal --yes
+getent passwd "$RUNNER_USER" || echo "account removed"
+sudo test -e "$RUNNER_HOME" || echo "home removed"
+```
+
+```text
+rehearsal: removed
+rehearsal: unchanged
+account removed
+home removed
+```
+
+移除後從宣告清單拿掉這個 instance。留著宣告時，下一次 `reconcile` 會重新建立帳號。
+
+## 依狀態選擇下一步
+
+先看中斷的是哪個指令。中斷的是 `remove --yes` 時，不要執行 `reconcile`，因為它會重新部署 runner:
+
+| 中斷的指令 | 看到的狀態 | 下一步 |
+| --- | --- | --- |
+| `reconcile` 或 `register` | `plan` 顯示 `resume pending operation`，路徑結尾是 `.reconcile.pending` | 再執行 `reconcile`。還沒註冊時接著執行 `register` |
+| `register` | `status` 全部正常，但 `register` 沒有做完 | 以同一個 token 再執行 `register`。token 已經不在手邊時，執行 `reconcile`，再執行 `verify` |
+| `purge` | `plan` 顯示 `resume pending retirement` | 以同一份宣告再執行 `purge`，需要時再執行 `reconcile` |
+| `remove --yes` | `plan` 只顯示路徑結尾是 `.trust.pending` 的 `resume pending operation` | 再執行 `remove --yes` |
+| `remove --yes` | `remove` 的預覽還有項目 | 再執行 `remove --yes` |
+| `remove --yes` | 再執行時以 HTTP `403` 失敗 | 確認 GitLab 中沒有這個 runner，再加上 `--keep-gitlab` |
+
+runner 的設定目錄已經不存在時，`remove` 無法寫入 `.trust.pending`。`remove` 這時又在刪除 CA 副本與更新信任清單之間中斷，就要自己更新信任清單，見 runnerctl 的 [Host trust is stale](https://github.com/abnertu/gitlab-runnerctl/blob/v0.11.0/docs/removal.md#host-trust-is-stale)。
+
+## 清理
+
+runner 移除之後，刪除本頁建立的檔案與目錄。`rmdir` 只刪除空目錄，裡面還有其他檔案時失敗:
+
+{/* lab: id=cleanup */}
+
+```sh
+sudo rm -r /opt/runnerctl-rehearsal
+sudo rm /etc/runnerctl-rehearsal/rehearsal.toml /etc/runnerctl-rehearsal/gitlab-ca.crt
+sudo rmdir /etc/runnerctl-rehearsal
+rm ~/runnerctl-rehearsal/rehearsal.toml ~/runnerctl-rehearsal/gitlab-ca.crt ~/runnerctl-rehearsal/run.log
+cd ~
+rmdir ~/runnerctl-rehearsal
+```

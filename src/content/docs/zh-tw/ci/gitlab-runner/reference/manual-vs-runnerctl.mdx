@@ -77,7 +77,7 @@ runnerctl 在變更主機前拒絕下列宣告。手動部署時，在第 1 步�
 
 `plan` 在變更前逐行列出會新增，修改或保持不變的帳號，subordinate ID，目錄，檔案，CA 副本與 pending 標記。服務，映像檔與容器的檢查留到 `reconcile` 執行。手動部署沒有對應的輸出，只能在每一步之前以 `getent`，`stat` 與 `diff` 逐項比對。
 
-pending 標記是 `config/.reconcile.pending`。runnerctl 在第一個檔案寫入或映像檔拉取之前寫入它，在服務成功收斂後刪除它。中斷後下一次執行看到標記，就重新載入 unit 並重新啟動服務。手動部署時改用操作指南的 [判斷表](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來)。
+pending 標記是 `config/.reconcile.pending`。runnerctl 在第一個檔案寫入或映像檔拉取之前寫入它，在服務成功收斂後刪除它。中斷後下一次執行看到標記，就重新載入 unit 並重新啟動服務。手動部署時改用操作指南的 [判斷表](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-operations/#中斷後從哪裡重來)。每個指令中斷後的狀態與復原，見 [演練 runner 部署與移除的中斷](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-interruptions/)。
 
 變更狀態的指令與 `verify` 都持有 `/run/lock/runnerctl.lock`，所以同一時間只有一個操作執行。鎖被占用時立刻失敗。錯誤訊息不帶指令的參數與環境變數，只帶執行檔名稱與結束碼，不涉及憑證的指令另外附上輸出 ([operations.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/operations.py#L112-L125))。訊息與輸出都遮蔽 `GITLAB_RUNNER_TOKEN`，`CI_SERVER_TOKEN`，代理伺服器變數，網址中的帳號密碼，以及 `glrt-` 與 `glrtr-` 開頭的 token ([diagnostics.py](https://github.com/abnertu/gitlab-runnerctl/blob/b3881398255e2d306bb2aeae14382c0e5a7c8dda/src/runnerctl/diagnostics.py#L48-L56))。手動部署可以用 `flock -n` 包住指令，但 shell 不會遮蔽輸出，所以 token 在環境變數中時不要開啟 `set -x`。
 

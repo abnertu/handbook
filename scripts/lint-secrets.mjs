@@ -16,7 +16,14 @@ const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/;
 
 // A home directory names its owner. These accounts are examples or belong to a lab VM.
 const HOME = /\/home\/(?<account>[A-Za-z_][\w-]*)/g;
-const EXAMPLE_ACCOUNTS = ['debian', 'gitlab-runner', 'gitlab-runner-frontend', 'lab', 'user'];
+const EXAMPLE_ACCOUNTS = [
+	'debian',
+	'gitlab-runner',
+	'gitlab-runner-frontend',
+	'gitlab-runner-rehearsal',
+	'lab',
+	'user',
+];
 
 /**
  * The kinds of secrets in one line.

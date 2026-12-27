@@ -139,6 +139,8 @@ manager not restarted
 | 部署第 7，8 步或套用變更 | 檔案可能只寫了一部分 | 以 `apply_file` 重寫檔案，執行 `daemon-reload`，再重新啟動服務 |
 | 部署第 9 步 | `config.toml` 可能已經有 `[[runners]]` | 數量是 `0` 時重新註冊，`1` 時不要再註冊 |
 
+unit 只寫了一部分時，服務啟動後的瞬間仍然可能顯示 `active`，所以不要只憑它判斷 unit 完整，以 `apply_file` 比對內容。以 gitlab-runnerctl 部署的 runner，見 [演練 runner 部署與移除的中斷](/handbook/zh-tw/ci/gitlab-runner/guides/rootless-podman-interruptions/)。
+
 ## 重新開機
 
 linger 讓主機開機時啟動帳號的 user manager，user manager 再啟動 `default.target` 中的 manager 服務。重新開機後確認服務恢復:
