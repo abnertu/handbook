@@ -165,7 +165,7 @@ tools/lab/run-page.py --stamp containers/compose/labs/01-web-and-database
 ```yaml
 lab:
   env: gitlab # 執行的環境，決定使用哪些 VM
-  versions: [gitlab, podman] # 驗證區塊列出的軟體
+  versions: [gitlab, podman] # 驗證區塊列出的軟體，./actionlint 是工作目錄中的執行檔
   requires: # 先執行這些頁面，再執行本頁
     - ci/gitlab-runner/guides/rootless-podman
 ```
@@ -175,6 +175,7 @@ lab:
 - `env: host` 在主機上執行全部的區塊，不使用 VM。只在虛擬化手冊使用它。lab 工具以目前的帳號執行，只在記憶體上限 8 GiB 以下的 systemd scope 中執行這種頁面。快取 VM 仍然啟動，供 guest 下載套件與映像檔。
 - `env: host` 的頁面有自己的目錄，`HOME` 是其下的 `home/`，開始時只有空的 `.ssh/`。`PATH` 的第一個目錄是其下的 `bin/`，其中的 `ssh` 與 `scp` 以 `-F` 只讀頁面目錄的 `ssh_config`，不讀使用者與系統的 SSH 設定。這個檔案把 `UserKnownHostsFile` 設為頁面的 `HOME` 下的檔案，並設定 `GlobalKnownHostsFile /dev/null`，`IdentityAgent none`，`IdentitiesOnly yes`，`BatchMode yes`，`ControlMaster no`，`ControlPath none`，`ForwardAgent no` 與 `ConnectTimeout 10`。所以區塊不能使用 SSH agent，也不能輸入密碼。
 - `env: host` 的區塊在引號外使用 `sudo`，包括 `/usr/bin/sudo` 這種路徑時，lab 工具不執行這一頁。引號內的 `sudo` 在主機執行時，`bin/sudo` 以結束碼 126 失敗。經 `ssh` 在 guest 執行的 `sudo` 不受影響。
+- `versions` 的版本在 "清理" 一節之前讀取，所以頁面可以在清理時移除這些軟體。
 - 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。
 
 ### 區塊指示

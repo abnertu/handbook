@@ -458,14 +458,16 @@ def put_secret(request: dict) -> dict:
 
 
 def run_probe(request: dict) -> dict:
+    """Runs one command outside the shell state of the page, in the home or in its work directory."""
     acct = account(request.get("user", "lab"))
     env = login_env(acct)
+    cwd = resolve_path(".", acct) if request.get("in_work_dir") else env["HOME"]
     proc = subprocess.run(
         as_user(acct, ["bash", "--login", "-c", request["command"]]),
         env=env,
         capture_output=True,
         text=True,
-        cwd=env["HOME"],
+        cwd=cwd,
     )
 
     return {"rc": proc.returncode, "output": mask(proc.stdout + proc.stderr)}

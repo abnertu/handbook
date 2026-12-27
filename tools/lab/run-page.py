@@ -78,8 +78,10 @@ PROFILE_FACTS = {"nix": {"sandbox": ("nix config show sandbox", r"^(true|false|r
 # probe -> VM name prefix where it runs, when not the page's default VM
 PROBE_VM = {"gitlab": "gitlab"}
 
-# name -> (display name, command, regex for the version)
+# name -> (display name, command, regex for the version). A page names a tool of its work directory
+# as ./<name>; its command then runs there with that path.
 PROBES = {
+    "actionlint": ("actionlint", "actionlint -version", r"^v?(\d+\.\d+\.\d+)"),
     "bash": ("Bash", "bash --version", r"version ([0-9.]+)"),
     "kernel": ("Linux", "uname -r", r"^(\d+\.\d+\.\d+)"),
     "util-linux": ("util-linux", "unshare --version", r"util-linux (\S+)"),
@@ -550,6 +552,9 @@ class Runner:
         self.hooks: list[str] = []
         self.web_ui = False
         self.failures: list[str] = []
+        self.env = ""
+        self.versions: list[list[str]] | None = None
+        self.facts: dict[str, str] = {}
 
     def location(self, unit: lp.Unit) -> tuple[str, str | None]:
         at = str(unit.directives.get("at", ""))
@@ -780,6 +785,10 @@ class Runner:
             if prereq and unit.cleanup:
                 continue
 
+            # The cleanup can remove the tools, so their versions are read before it.
+            if unit.cleanup and self.versions is None:
+                self.record_versions(page)
+
             rec = self.run_unit(page, index, unit, prereq)
             records.append(rec)
             mark = rec["result"]
@@ -792,7 +801,18 @@ class Runner:
                 self.failures.append(f"{page.page_id} line {unit.line}: {rec.get('detail', '')}")
                 break
 
+        if not prereq and self.versions is None and not self.failures:
+            self.record_versions(page)
+
         return records
+
+    def record_versions(self, page: lp.Page) -> None:
+        self.versions = []
+        try:
+            self.env, self.versions = self.probe(list(page.lab.get("versions") or []))
+            self.facts = self.probe_facts()
+        except RunError as error:
+            self.failures.append(str(error))
 
     def probe(self, names: list[str]) -> tuple[str, list[list[str]]]:
         env = "local"
@@ -809,10 +829,12 @@ class Runner:
 
         versions = []
         for name in names:
-            if name not in PROBES:
+            in_work_dir = name.startswith("./")
+            tool = name.removeprefix("./")
+            if tool not in PROBES:
                 raise RunError(f"unknown version probe {name}; known: {', '.join(sorted(PROBES))}")
 
-            label, command, pattern = PROBES[name]
+            label, command, pattern = PROBES[tool]
             vm = self.default_vm
             if name in PROBE_VM and not self.backend.local:
                 vm = next((v for v in self.vms if v.startswith(PROBE_VM[name])), "")
@@ -821,8 +843,12 @@ class Runner:
                         f"probe {name} needs a {PROBE_VM[name]} VM in profile {self.profile}"
                     )
 
-            reply = self.backend.call(vm, {"op": "probe", "command": command})
-            match = re.search(pattern, reply["output"])
+            request = {"op": "probe", "command": command}
+            if in_work_dir:
+                request.update(command=f"./{command}", in_work_dir=True)
+
+            reply = self.backend.call(vm, request)
+            match = re.search(pattern, reply["output"], re.M)
             if reply["rc"] != 0 or not match:
                 raise RunError(f"probe {name} failed: {reply['output'][-200:]}")
 
@@ -830,7 +856,7 @@ class Runner:
 
         return env, versions
 
-    def facts(self) -> dict[str, str]:
+    def probe_facts(self) -> dict[str, str]:
         facts = {}
         for name, (command, pattern) in PROFILE_FACTS.get(self.profile, {}).items():
             reply = self.backend.call(self.default_vm, {"op": "probe", "command": command})
@@ -919,14 +945,6 @@ def cmd_run(arg: str, keep: bool, env_profile: str | None = None) -> int:
             )
 
         runner.failures += backend.host_check()
-        env, versions, facts = ("", [], {})
-        if not runner.failures:
-            try:
-                env, versions = runner.probe(list(page.lab.get("versions") or []))
-                facts = runner.facts()
-            except RunError as error:
-                runner.failures.append(str(error))
-
         transcript = {
             "page": page.page_id,
             "exec_hash": page.exec_hash,
@@ -934,9 +952,9 @@ def cmd_run(arg: str, keep: bool, env_profile: str | None = None) -> int:
             "profile": profile,
             "env_override": bool(env_profile),
             "backend": "local" if backend.local else "vm",
-            "env": env,
-            "versions": versions,
-            "facts": facts,
+            "env": runner.env,
+            "versions": runner.versions or [],
+            "facts": runner.facts,
             "date": started.date().isoformat(),
             "hooks": runner.hooks,
             "web_ui": runner.web_ui,

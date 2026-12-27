@@ -445,6 +445,29 @@ for lang in bash shell; do
   sed "s/^\`\`\`sh$/\`\`\`$lang/" "$C/fx/guides/base.mdx" >"$C/fx/guides/lang-$lang.mdx"
 done
 sed '0,/^```sh$/s//{\/* lab: at=host *\/}\n```sh/' "$C/fx/guides/base.mdx" >"$C/fx/guides/at-host.mdx"
+cat >"$C/fx/guides/work-tool.mdx" <<'EOF'
+---
+title: 工作目錄中的工具
+description: fixture
+lab:
+  env: plain
+  versions: [./actionlint]
+---
+
+```sh
+mkdir -p ~/work && cd ~/work
+printf '#!/bin/sh\necho 9.8.7\n' >actionlint
+chmod +x actionlint
+./actionlint -version
+```
+
+## 清理
+
+```sh
+cd && rm -r ~/work
+```
+EOF
+sed 's/^echo 9.8.7/&/; s/^chmod +x actionlint$/rm actionlint/; s/^\.\/actionlint -version$/true/' "$C/fx/guides/work-tool.mdx" >"$C/fx/guides/work-tool-missing.mdx"
 page() { # name block [directive]
   printf -- '---\ntitle: %s\ndescription: fixture\nlab:\n  env: plain\n---\n\n%s```sh\n%s\n```\n' \
     "$1" "${3:+{/* lab: $3 */\}$'\n'}" "$2" >"$C/fx/guides/$1.mdx"
@@ -679,6 +702,10 @@ for lang in bash shell; do
 done
 result "at=host: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/at-host)"
 grep -q "line 11: at=host is not a location" "$TMP/last.log" || result "  reason names the block" yes no
+result "version of a tool in the work directory, which the cleanup removes: run passes" pass "$(outcome "${RUN[@]}" run fx/guides/work-tool)"
+result "  the verification line names its version" pass "$(outcome grep -q '"stamp": "實機執行: local，actionlint 9.8.7，' "$STATE/transcripts/fx__guides__work-tool/1.json")"
+result "version of a tool that is not in the work directory: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/work-tool-missing)"
+grep -q 'probe ./actionlint failed' "$TMP/last.log" || result "  reason names the tool" yes no
 result "over 30% skipped: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/skips)"
 grep -q 'over 30%' "$TMP/last.log" || result "  reason names the skip limit" yes no
 
