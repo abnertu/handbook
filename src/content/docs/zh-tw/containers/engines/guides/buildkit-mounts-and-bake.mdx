@@ -1,0 +1,376 @@
+---
+title: 建置時的 cache mount，secret mount 與 Bake
+description: 以 RUN 的 cache mount 保留套件管理工具下載過的檔案，以 secret mount 把 token 交給一個建置步驟而不留在映像檔，再以 Bake 把多個映像檔的建置參數寫進一個檔案。
+sidebar:
+  label: cache mount，secret mount 與 Bake
+  order: 7
+lab:
+  env: containers
+  versions: [docker, podman]
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Docker Engine 26.1.5+dfsg1，Podman 5.4.2，2026-12-28
+:::
+
+`requirements.txt` 多一行，`pip install` 這一步的 layer 就失效，所有套件重新下載一次。以 `ARG` 傳入的 token 會留在映像檔的 history，拿到映像檔的人都讀得到。`RUN --mount` 解決這兩個問題: `type=cache` 掛載一個跨建置保留的目錄，`type=secret` 掛載一個只在這一步存在的檔案。兩者的內容都不進入 layer。
+
+代價是建置的結果開始依賴 Containerfile 以外的東西。cache mount 存在 builder 的本機儲存空間，不隨匯出的建置快取移動，所以每個 job 都用新 builder 的 CI 每次都從空的目錄開始 ([RUN --mount=type=cache](https://docs.docker.com/reference/dockerfile/#run---mounttypecache))。使用 secret mount 之後，只有 `docker build .` 不夠，建置的人還要提供密鑰。
+
+## 先決條件
+
+- 一台裝有 Docker 與 Podman 的 Linux 主機。Docker 的指令以 `sudo` 執行。Bake 是 Buildx 的指令，只用於 Docker。
+- Docker 端要有 Buildx。Debian 把它放在另一個套件 `docker-buildx`。
+- `jq`，用來讀取 Bake 的 `--print` 輸出。
+- 讀過 [撰寫 Containerfile](/handbook/zh-tw/containers/engines/guides/write-a-containerfile/)，知道 layer 的快取何時失效，以及什麼是 stage。
+
+## 範例專案
+
+範例是一個印出套件版本的 Python 程式。先以常見的寫法安裝套件，`--no-cache-dir` 讓 pip 不把下載的檔案留在 layer:
+
+```sh
+mkdir -p ~/handbook-mounts
+cd ~/handbook-mounts
+echo 'idna==3.10' >requirements.txt
+```
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/python:3.14-alpine
+LABEL handbook=mounts
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+```
+
+建置一次，加上第二個套件，再建置一次。只看第二次建置的 pip 輸出:
+
+<Tabs syncKey="engine">
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f Containerfile -t handbook-mounts:plain .
+    echo 'certifi==2025.8.3' >>requirements.txt
+    sudo docker build -f Containerfile -t handbook-mounts:plain . 2>&1 | grep -E 'Downloading .*whl \(|Using cached .*whl \('
+    ```
+
+    ```text
+    #… Downloading idna-3.10-py3-none-any.whl (70 kB)
+    #… Downloading certifi-2025.8.3-py3-none-any.whl (161 kB)
+    ```
+  </TabItem>
+
+  <TabItem label="Podman">
+    ```sh
+    echo 'idna==3.10' >requirements.txt
+    podman build -q -t handbook-mounts:plain .
+    echo 'certifi==2025.8.3' >>requirements.txt
+    podman build -t handbook-mounts:plain . 2>&1 | grep -E 'Downloading .*whl \(|Using cached .*whl \('
+    ```
+
+    ```text
+    Downloading idna-3.10-py3-none-any.whl (70 kB)
+    Downloading certifi-2025.8.3-py3-none-any.whl (161 kB)
+    ```
+  </TabItem>
+</Tabs>
+
+`idna` 在第一次建置時就下載過，但它只存在於失效的 layer 中，所以 pip 又下載一次。
+
+## 以 cache mount 保留下載的檔案
+
+把 pip 的快取目錄 `/root/.cache/pip` 掛載成 cache mount，並拿掉 `--no-cache-dir`。同時把 Containerfile 分成三個 stage，後面的 Bake 會用到:
+
+```sh
+cat >app.py <<'EOF'
+from importlib.metadata import version
+
+def report(names):
+    return [f"{name} {version(name)}" for name in names]
+
+if __name__ == "__main__":
+    print("\n".join(report(["idna", "certifi"])))
+EOF
+cat >test_app.py <<'EOF'
+import unittest
+
+from app import report
+
+class ReportTest(unittest.TestCase):
+    def test_line_has_name_and_version(self):
+        self.assertEqual(report(["idna"]), ["idna 3.10"])
+EOF
+```
+
+{/* lab: file=Containerfile */}
+
+```dockerfile title="Containerfile"
+FROM docker.io/library/python:3.14-alpine AS base
+LABEL handbook=mounts
+WORKDIR /app
+COPY requirements.txt ./
+RUN --mount=type=cache,id=handbook-mounts-pip,target=/root/.cache/pip \
+  pip install -r requirements.txt
+COPY app.py ./
+
+FROM base AS test
+COPY test_app.py ./
+RUN python -m unittest
+
+FROM base AS app
+USER 1000
+CMD ["python", "app.py"]
+```
+
+第一次建置填滿快取。加上第三個套件之後，pip 只下載新的套件:
+
+<Tabs syncKey="engine">
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f Containerfile -t handbook-mounts:app .
+    echo 'packaging==25.0' >>requirements.txt
+    sudo docker build -f Containerfile -t handbook-mounts:app . 2>&1 | grep -E 'Downloading .*whl \(|Using cached .*whl \('
+    ```
+
+    ```text
+    #… Using cached idna-3.10-py3-none-any.whl (70 kB)
+    #… Using cached certifi-2025.8.3-py3-none-any.whl (161 kB)
+    #… Downloading packaging-25.0-py3-none-any.whl (66 kB)
+    ```
+  </TabItem>
+
+  <TabItem label="Podman">
+    ```sh
+    sed -i '/^packaging/d' requirements.txt
+    podman build -q -t handbook-mounts:app .
+    echo 'packaging==25.0' >>requirements.txt
+    podman build -t handbook-mounts:app . 2>&1 | grep -E 'Downloading .*whl \(|Using cached .*whl \('
+    ```
+
+    ```text
+    Using cached idna-3.10-py3-none-any.whl (70 kB)
+    Using cached certifi-2025.8.3-py3-none-any.whl (161 kB)
+    Downloading packaging-25.0-py3-none-any.whl (66 kB)
+    ```
+  </TabItem>
+</Tabs>
+
+快取不在映像檔中。在映像檔的 `/root` 下找檔案，兩個引擎都只列出 `/root/.python_history`，沒有 `.cache` 下的檔案:
+
+```sh
+sudo docker run --rm --user 0 handbook-mounts:app find /root -type f
+podman run --rm --user 0 handbook-mounts:app find /root -type f
+```
+
+```text
+/root/.python_history
+/root/.python_history
+```
+
+`id` 是快取的名稱，沒有指定時使用 `target` 的路徑。同一個 builder 上 `id` 相同的建置共用一份快取，所以不同專案都寫 `target=/root/.cache/pip` 而不寫 `id` 時，用的是同一份。`sharing` 決定兩個建置同時寫入時怎麼辦: 預設的 `shared` 允許同時寫入，`locked` 讓後來的等待。apt 需要獨占它的目錄，所以快取 `/var/cache/apt` 時要用 `sharing=locked` ([RUN --mount=type=cache](https://docs.docker.com/reference/dockerfile/#run---mounttypecache))。
+
+:::caution
+builder 清理空間時可能刪除 cache mount，其他建置也可能改寫它。只放可以重新下載或重新產生的檔案，並確認目錄是空的時候建置也能完成。
+:::
+
+## 以 secret mount 傳入 token
+
+私有套件庫或內部 API 的 token 只有一個建置步驟需要。先產生一個練習用的假 token，再看以 `ARG` 傳入會留下什麼:
+
+```sh
+(umask 077 && head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n' >token)
+```
+
+{/* lab: file=arg.Containerfile */}
+
+```dockerfile title="arg.Containerfile"
+FROM docker.io/library/alpine:3.25
+# hadolint ignore=DL3064
+ARG TOKEN
+RUN echo "the token has ${#TOKEN} characters"
+```
+
+{/* lab: file=secret.Containerfile */}
+
+```dockerfile title="secret.Containerfile"
+FROM docker.io/library/alpine:3.25
+RUN --mount=type=secret,id=token,required=true \
+  TOKEN="$(cat /run/secrets/token)" \
+  && echo "the token has ${#TOKEN} characters"
+```
+
+hadolint 以 DL3064 拒絕把密鑰放進 `ARG`，所以第一個檔案以註解關閉這條規則。第二個檔案實際使用時，`RUN` 在 `echo` 的位置執行需要 token 的指令，例如 `wget --header "Authorization: Bearer $TOKEN"`。`TOKEN` 是這一步的 shell 變數，步驟結束就消失。`--secret` 的 `id` 對應掛載的 `id`，`src` 是主機上的檔案，在容器中的路徑預設是 `/run/secrets/<id>` ([Build secrets](https://docs.docker.com/build/building/secrets/))。
+
+各建置一個映像檔。history 記錄了 `ARG` 的值，下面以 `[token]` 取代它再印出:
+
+<Tabs syncKey="engine">
+  <TabItem label="Docker">
+    ```sh
+    sudo docker build -q -f arg.Containerfile --build-arg "TOKEN=$(cat token)" -t handbook-mounts:arg .
+    sudo docker build -q -f secret.Containerfile --secret id=token,src=token -t handbook-mounts:secret .
+    sudo docker history --no-trunc --format '{{.CreatedBy}}' handbook-mounts:arg | sed "s/$(cat token)/[token]/" | head -n 1
+    ```
+
+    ```text
+    RUN |1 TOKEN=[token] /bin/sh -c echo "the token has ${#TOKEN} characters" # buildkit
+    ```
+  </TabItem>
+
+  <TabItem label="Podman">
+    ```sh
+    podman build -q -f arg.Containerfile --build-arg "TOKEN=$(cat token)" -t handbook-mounts:arg .
+    podman build -q -f secret.Containerfile --secret id=token,src=token -t handbook-mounts:secret .
+    podman history --no-trunc --format '{{.CreatedBy}}' handbook-mounts:arg | sed "s/$(cat token)/[token]/" | head -n 1
+    ```
+
+    ```text
+    |1 TOKEN=[token] /bin/sh -c echo "the token has ${#TOKEN} characters"
+    ```
+  </TabItem>
+</Tabs>
+
+`save` 匯出的 tar 檔包含每個 layer 與 config，history 在 config 中。這兩個引擎匯出的 layer 沒有壓縮，所以可以直接搜尋 token:
+
+```sh
+scan() {
+  if [ "$(grep -a -c -F -f token)" -gt 0 ]; then echo "$1: found"; else echo "$1: not found"; fi
+}
+sudo docker save handbook-mounts:arg | scan docker-arg
+sudo docker save handbook-mounts:secret | scan docker-secret
+podman save -q handbook-mounts:arg | scan podman-arg
+podman save -q handbook-mounts:secret | scan podman-secret
+```
+
+```text
+docker-arg: found
+docker-secret: not found
+podman-arg: found
+podman-secret: not found
+```
+
+`required=true` 讓沒有提供密鑰的建置失敗。沒有它時，掛載的檔案不存在，指令可能帶著空的 token 繼續執行。`--no-cache` 是必要的，因為密鑰不影響建置快取: 這一步在快取中時，沒有密鑰也會成功:
+
+{/* lab: exit=nonzero */}
+
+```sh
+sudo docker build --no-cache -f secret.Containerfile -t handbook-mounts:missing .
+```
+
+```text
+ERROR: failed to solve: secret token: not found
+```
+
+secret mount 只保證引擎不把這個檔案寫進映像檔，下列情況它不保護:
+
+- 指令自己把 token 寫到別的檔案，例如 `git clone https://user:$TOKEN@…` 把網址存進 `.git/config`。這個檔案在 layer 中。
+- 指令把 token 印到輸出。建置的 log 會留下它。
+- `COPY . .` 把建置內容中的 token 檔案複製進去。把 token 放在專案目錄之外，或列在 ignore 檔中。
+- 不信任的 Containerfile。它的 `RUN` 讀得到你傳入的密鑰，也能把它送出去。
+
+同樣地，token 換了，但 Containerfile 沒改，這一步仍然使用快取。需要重新執行時，另外傳入一個會改變的 `ARG` ([Build cache invalidation](https://docs.docker.com/build/cache/invalidation/#build-secrets))。
+
+## 以 Bake 描述多個建置
+
+到這裡，每次建置要記得 `-f`，`-t` 與 `--secret`。Bake 把這些參數寫進一個檔案，每個 target 是一次 `docker build` ([Introduction to Bake](https://docs.docker.com/build/bake/introduction/))。Docker 的文件多以 HCL 示範，本頁用同樣支援的 JSON:
+
+{/* lab: file=docker-bake.json */}
+
+```json title="docker-bake.json"
+{
+  "group": {
+    "default": { "targets": ["app", "test", "secret"] }
+  },
+  "target": {
+    "app": {
+      "dockerfile": "Containerfile",
+      "target": "app",
+      "tags": ["handbook-mounts:app"]
+    },
+    "test": {
+      "dockerfile": "Containerfile",
+      "target": "test",
+      "output": ["type=cacheonly"]
+    },
+    "secret": {
+      "dockerfile": "secret.Containerfile",
+      "secret": ["id=token,src=token"],
+      "tags": ["handbook-mounts:secret"]
+    }
+  }
+}
+```
+
+外層的 `target` 列出 Bake 的 target，內層的 `target` 是 Containerfile 的 stage。`type=cacheonly` 只執行建置，不輸出映像檔，適合測試 ([Bake targets](https://docs.docker.com/build/bake/targets/#run-tests-and-lint-checks))。`--print` 顯示合併後的設定，不執行建置:
+
+```sh
+sudo docker buildx bake --print 2>/dev/null | jq -c '.group.default.targets, .target.app.tags'
+```
+
+```text
+["app","test","secret"]
+["handbook-mounts:app"]
+```
+
+沒有指定 target 時，Bake 建置名為 `default` 的 target 或 group。三個 target 在同一次執行中建置，`test` 失敗時整個指令以非零的結束碼結束:
+
+```sh
+sudo docker buildx bake 2>&1 | grep -E '^#[0-9]+ .*(Ran 1 test|^OK)'
+sudo docker run --rm handbook-mounts:app
+```
+
+```text
+#… Ran 1 test in …
+idna 3.10
+certifi 2025.8.3
+```
+
+只建置一個 target 時，在指令後面寫它的名稱。`--set` 覆寫一個欄位，不必修改檔案 ([Overriding configurations](https://docs.docker.com/build/bake/overrides/#command-line)):
+
+```sh
+sudo docker buildx bake --set 'app.tags=handbook-mounts:v2' app 2>&1 | tail -n 1
+sudo docker images --format '{{.Repository}}:{{.Tag}}' handbook-mounts:v2
+```
+
+```text
+handbook-mounts:v2
+```
+
+只有一個映像檔時，Bake 只是多一個檔案，一行 `docker build` 就夠了。專案已經有 `compose.yaml` 時，Bake 也直接讀取它，把每個有 `build` 的 service 當作一個 target ([Building with Bake from a Compose file](https://docs.docker.com/build/bake/compose-file/))。
+
+## 清理
+
+拉取的 `docker.io/library/alpine:3.25` 與 `docker.io/library/python:3.14-alpine` 留在本機，因為你可能也在其他地方使用它們。先刪除本頁的映像檔與 cache mount。`docker buildx du --verbose` 列出建置快取，`handbook-mounts-pip` 出現在 cache mount 的說明中，由此取得它的 ID:
+
+```sh
+sudo docker rmi handbook-mounts:plain handbook-mounts:app handbook-mounts:arg handbook-mounts:secret handbook-mounts:v2
+sudo docker image prune -f --filter label=handbook=mounts
+sudo docker images -a -q --filter label=handbook=mounts | wc -l
+ID=$(sudo docker buildx du --verbose | awk -v RS= '/handbook-mounts-pip/ && /exec.cachemount/ {print $2}')
+[ -z "$ID" ] || sudo docker builder prune -f --filter "id=$ID"
+```
+
+```text
+0
+```
+
+重新建置時，舊的映像檔失去 tag 而留下。Containerfile 中的 `LABEL` 讓 `image prune` 只刪除本頁的這些映像檔。`ID` 是空的時候，過濾條件會符合所有的建置快取，所以先檢查它。
+
+Podman 把 cache mount 放在 `/var/tmp/buildah-cache-<UID>` 下，目錄名稱是 `id` 的 SHA-256 的前 16 個字元 ([`volumes.go`](https://github.com/containers/buildah/blob/v1.39.3/internal/volumes/volumes.go)):
+
+```sh
+podman rmi handbook-mounts:plain handbook-mounts:app handbook-mounts:arg handbook-mounts:secret
+podman image prune -f --filter label=handbook=mounts
+podman images -a -q --filter label=handbook=mounts | wc -l
+KEY=$(printf handbook-mounts-pip | sha256sum | cut -c 1-16)
+[ -z "$KEY" ] || rm -r "/var/tmp/buildah-cache-$(id -u)/$KEY"
+cd ~
+rm -rf ~/handbook-mounts
+```
+
+```text
+0
+```
+
+Docker 其餘的建置快取由 builder 依設定的上限自動清理 ([Build garbage collection](https://docs.docker.com/build/cache/garbage-collection/))。以 `handbook-mounts:arg` 的方式用過真的 token 時，刪除映像檔不夠，它已經在建置快取，以及推送過的 registry 中: 撤銷這個 token。

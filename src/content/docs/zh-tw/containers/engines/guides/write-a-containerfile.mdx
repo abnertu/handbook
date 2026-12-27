@@ -296,6 +296,8 @@ RUN npm run build
   </TabItem>
 </Tabs>
 
+下載套件的步驟失效時，已下載的檔案也要重新下載。[cache mount，secret mount 與 Bake](/handbook/zh-tw/containers/engines/guides/buildkit-mounts-and-bake/) 說明以 cache mount 保留它們。
+
 ## multi-stage: 只留下建置結果
 
 到這裡，映像檔仍然帶著 Node.js，測試與原始碼，而網站只需要 `dist/` 中的 HTML。multi-stage 的 Containerfile 有多個 `FROM`，每個 `FROM` 開始一個 stage，`AS` 為它命名。最後一個 stage 是輸出的映像檔，`COPY --from=<stage>` 從前面的 stage 複製檔案，前面的 stage 不會進入輸出 ([Multi-stage builds](https://docs.docker.com/build/building/multi-stage/))。第二個 stage 以 `nginx-unprivileged` 提供 HTML:

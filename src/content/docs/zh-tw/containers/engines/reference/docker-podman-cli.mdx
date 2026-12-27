@@ -36,7 +36,7 @@ Error: short-name "nginx/nginx-unprivileged:1.30-alpine" did not resolve to an a
 ERROR: failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory
 ```
 
-Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-build.1.html)。
+Podman 接受的建置檔案名稱與 `buildx` 別名見 [`podman-build(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-build.1.html)。`RUN --mount` 與 `buildx bake` 的差別見 [cache mount，secret mount 與 Bake](/handbook/zh-tw/containers/engines/guides/buildkit-mounts-and-bake/)。
 
 ## user namespace
 
