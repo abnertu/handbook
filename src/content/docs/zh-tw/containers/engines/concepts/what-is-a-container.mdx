@@ -15,7 +15,7 @@ sidebar:
 | seccomp | 行程能呼叫哪些系統呼叫 |
 | AppArmor | 行程能存取哪些檔案與資源，由 profile 決定 |
 
-AppArmor 是一種 Linux Security Module (LSM)，使用哪一種 LSM 依發行版與引擎而不同。在本手冊的 Debian 13 VM 上，Docker 的容器套用 `docker-default` AppArmor profile ([AppArmor security profiles for Docker](https://docs.docker.com/engine/security/apparmor/))，rootless Podman 的容器是 `unconfined`。本頁說明前四種。容器引擎的工作是在啟動行程時設定好這些限制，再準備它的根檔案系統。[練習 1](/handbook/zh-tw/containers/engines/labs/01-container-by-hand/) 不用引擎，親手完成前兩種。
+AppArmor 是一種 Linux Security Module (LSM)，使用哪一種 LSM 依發行版與引擎而不同。在本手冊的 Debian 13 VM 上，Docker 的容器套用 `docker-default` AppArmor profile ([AppArmor security profiles for Docker](https://docs.docker.com/engine/security/apparmor/))，rootless Podman 的容器是 `crun (unconfined)`，也就是不受 AppArmor 限制。本頁說明前四種。容器引擎的工作是在啟動行程時設定好這些限制，再準備它的根檔案系統。[練習 1](/handbook/zh-tw/containers/engines/labs/01-container-by-hand/) 不用引擎，親手完成前兩種。
 
 ## 同一個行程的兩種視角
 
