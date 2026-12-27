@@ -56,6 +56,17 @@ async function markdown() {
 	return problems.length === 0;
 }
 
+/**
+ * The relative links and anchors of the Markdown files outside the site. The build checks the pages.
+ * @returns {Promise<boolean>}
+ */
+async function links() {
+	const files = repoFiles().filter((file) => /\.mdx?$/.test(file) && !file.startsWith('src/'));
+	const args = ['--offline', '--include-fragments', '--no-progress', ...files];
+
+	return run(await toolPath('lychee'), args);
+}
+
 /** @returns {Promise<boolean>} */
 async function codeBlocks() {
 	const files = repoFiles().filter((file) => /\.mdx?$/.test(file));
@@ -206,6 +217,7 @@ const CHECKS = {
 	typecheck: () => run(`${ROOT}node_modules/.bin/astro`, ['check']),
 	eslint,
 	markdown,
+	links,
 	'code-blocks': codeBlocks,
 	xml,
 	python,
