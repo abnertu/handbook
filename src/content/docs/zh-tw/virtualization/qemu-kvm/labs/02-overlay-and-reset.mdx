@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
 :::
 
 guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 VM 壞掉時，丟掉 overlay 再建一個新的，就回到原始映像檔的狀態。這個練習故意刪除 guest 的 kernel，讓 VM 停在 GRUB 的錯誤，再以新的 overlay 還原。
@@ -72,23 +72,25 @@ guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 
        -drive if=virtio,file=seed.iso,format=raw,readonly=on \
        -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
        -display none -serial file:serial.log -daemonize -pidfile vm.pid
-     timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+     timeout 120 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
      ```
 
   4. 在 guest 中留下一個檔案，再看 `/boot` 中的 kernel:
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'echo "written in the overlay" >note.txt; sync; ls /boot'
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'echo "written in the overlay" >note.txt; sync; ls /boot'
      ```
 
      ```text
-     System.map-6.12.121+deb13-cloud-amd64
-     config-6.12.121+deb13-cloud-amd64
+     System.map-…+deb13-cloud-amd64
+     config-…+deb13-cloud-amd64
      efi
      grub
-     initrd.img-6.12.121+deb13-cloud-amd64
-     vmlinuz-6.12.121+deb13-cloud-amd64
+     initrd.img-…+deb13-cloud-amd64
+     vmlinuz-…+deb13-cloud-amd64
      ```
+
+     `…` 是 kernel 的版本。Debian 更新映像檔時，kernel 的版本可能跟著變。
 
   5. VM 執行時，`qemu-img` 不能開啟它的 overlay:
 
@@ -116,13 +118,13 @@ guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 
   6. 刪除 guest 的 kernel 並重新開機，再看 serial console 的紀錄:
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo rm /boot/vmlinuz-*; sudo reboot'
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo rm /boot/vmlinuz-*; sudo reboot'
      timeout 60 sh -c 'until grep -a -q "you need to load the kernel first" serial.log; do sleep 1; done'
      sed 's/\x1b\[[0-9;]*m//g' serial.log | grep -a -o -E "error: .*|Press any key to continue\.\.\." | head -n 3
      ```
 
      ```text
-     error: file `/boot/vmlinuz-6.12.121+deb13-cloud-amd64' not found.
+     error: file `/boot/vmlinuz-…+deb13-cloud-amd64' not found.
      error: you need to load the kernel first.
      Press any key to continue...
      ```
@@ -161,7 +163,7 @@ guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 
      {/* lab: exit=nonzero */}
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 true
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 true
      ```
 
      ```text
@@ -175,18 +177,18 @@ guest 寫入的資料都存在 overlay 中，backing file 不會改變。所以 
 
       ```sh
       rm known_hosts
-      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new debian@127.0.0.1 'ls /boot | grep vmlinuz; test -e note.txt || echo "note.txt is gone"'
+      ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new debian@127.0.0.1 'ls /boot | grep vmlinuz; test -e note.txt || echo "note.txt is gone"'
       ```
 
       ```text
-      vmlinuz-6.12.121+deb13-cloud-amd64
+      vmlinuz-…+deb13-cloud-amd64
       note.txt is gone
       ```
 
   11. 關機:
 
       ```sh
-      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+      ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
       timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
       ```
 </Steps>

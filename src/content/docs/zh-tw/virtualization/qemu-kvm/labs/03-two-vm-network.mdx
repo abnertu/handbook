@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
 :::
 
 每台 VM 的 user-mode 網路各自獨立，兩台 VM 的位址都是 `10.0.2.15`，彼此連不到 ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack))。這個練習開兩台 VM: `web` 提供 HTTP，`app` 以名稱 `web` 連到它。兩台 VM 之間是 [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) 的 `dgram` 網路，設定全部放在 seed 中，開機後不必登入修改。
@@ -161,14 +161,14 @@ import { Steps } from '@astrojs/starlight/components';
        -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:0b \
        -display none -serial file:app.log -daemonize -pidfile app.pid
      for port in 2222 2223; do
-       timeout 120 sh -c "until ssh -n -i vm_key -p $port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done"
+       timeout 120 sh -c "until ssh -n -i vm_key -o IdentitiesOnly=yes -p $port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done"
      done
      ```
 
   9. 等 `web` 裝好 nginx:
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'cloud-init status --wait >/dev/null; systemctl is-active nginx'
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'cloud-init status --wait >/dev/null; systemctl is-active nginx'
      ```
 
      ```text
@@ -178,7 +178,7 @@ import { Steps } from '@astrojs/starlight/components';
   10. 從 `app` 以名稱連到 `web`:
 
       ```sh
-      ssh -i vm_key -p 2223 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'getent hosts web; curl -s http://web/'
+      ssh -i vm_key -o IdentitiesOnly=yes -p 2223 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'getent hosts web; curl -s http://web/'
       ```
 
       ```text
@@ -194,7 +194,7 @@ import { Steps } from '@astrojs/starlight/components';
 nginx 的存取紀錄中，請求來自 `app` 在 `dgram` 網路上的位址，而不是 user-mode 網路的 `10.0.2.15` ([Network emulation](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack)):
 
 ```sh
-ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo tail -n 1 /var/log/nginx/access.log | cut -d " " -f 1'
+ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo tail -n 1 /var/log/nginx/access.log | cut -d " " -f 1'
 ```
 
 ```text
@@ -205,7 +205,7 @@ ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo t
 
 ```sh
 for port in 2222 2223; do
-  ssh -i vm_key -p $port -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+  ssh -n -i vm_key -o IdentitiesOnly=yes -p $port -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
 done
 timeout 60 sh -c 'while [ -e web.pid ] || [ -e app.pid ]; do sleep 1; done'
 rm -rf ~/vm/lab3

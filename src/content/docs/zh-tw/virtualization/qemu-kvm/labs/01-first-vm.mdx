@@ -12,7 +12,7 @@ lab:
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-27
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
 :::
 
 一台 QEMU 的 VM 在主機上只是一個行程，它的每個 vCPU 是行程中的一個執行緒。guest 執行的卻是磁碟映像檔裡的另一個 kernel。這個練習開出一台 Debian 13 的 VM，先不給它 seed，看 cloud-init 沒有資料來源時的結果，再加上 seed 登入，最後從主機與 guest 兩邊觀察它。
@@ -74,14 +74,18 @@ import { Steps } from '@astrojs/starlight/components';
      {/* lab: exit=nonzero */}
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 debian@127.0.0.1 true
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 debian@127.0.0.1 true
      ```
 
      ```text
      Connection to 127.0.0.1 port 2222 timed out
      ```
 
-     SSH 在這一行之前印出 `Connection timed out during banner exchange`: QEMU 在主機的 port 2222 上接受了 TCP 連線，guest 卻完全沒有回應。serial console 的紀錄記下了 guest 開機時的錯誤。紀錄中有終端機的顏色碼，`sed` 先把它們刪掉:
+     SSH 在這一行之前印出 `Connection timed out during banner exchange`: QEMU 在主機的 port 2222 上接受了 TCP 連線，guest 卻完全沒有回應。
+
+     `IdentitiesOnly=yes` 讓 `ssh` 只使用 `-i` 指定的金鑰 ([`ssh_config(5)`](https://man.openbsd.org/ssh_config#IdentitiesOnly))。沒有它時，`ssh` 也會嘗試 SSH agent 中的金鑰，金鑰太多時 sshd 會在試到 `vm_key` 之前結束連線。
+
+     serial console 的紀錄記下了 guest 開機時的錯誤。紀錄中有終端機的顏色碼，`sed` 先把它們刪掉:
 
      ```sh
      sed 's/\x1b\[[0-9;]*m//g' serial.log | grep -a -o -E 'Failed to start ssh\.service.*'
@@ -128,13 +132,13 @@ import { Steps } from '@astrojs/starlight/components';
        -drive if=virtio,file=seed.iso,format=raw,readonly=on \
        -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
        -display none -serial file:serial.log -daemonize -pidfile vm.pid
-     timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+     timeout 120 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
      ```
 
   8. 從 guest 內看這台機器:
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'uname -r; systemd-detect-virt; cat /sys/class/dmi/id/product_name; ls /sys/bus/virtio/drivers'
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'uname -r; systemd-detect-virt; cat /sys/class/dmi/id/product_name; ls /sys/bus/virtio/drivers'
      ```
 
      ```text
@@ -148,10 +152,10 @@ import { Steps } from '@astrojs/starlight/components';
      virtiofs
      ```
 
-     `…` 是 kernel 的版本，Debian 更新映像檔時會跟著變。guest 的 kernel 是映像檔中的 Debian kernel，與主機的 `uname -r` 不同。`systemd-detect-virt` 印出 `kvm`，機器名稱是 `-machine q35` 的晶片組。`/sys/bus/virtio/drivers` 列出 kernel 中已註冊的 virtio 驅動程式 ([Bus Types](https://docs.kernel.org/driver-api/driver-model/bus.html#sysfs))，其中 `virtio_blk` 與 `virtio_net` 驅動磁碟與網卡。這一次 cloud-init 找到了 seed，並產生了 sshd 的主機金鑰:
+     `…` 是 kernel 的版本。Debian 更新映像檔時，kernel 的版本可能跟著變。guest 的 kernel 是映像檔中的 Debian kernel，與主機的 `uname -r` 不同。`systemd-detect-virt` 印出 `kvm`，機器名稱是 `-machine q35` 的晶片組。`/sys/bus/virtio/drivers` 列出 kernel 中已註冊的 virtio 驅動程式 ([Bus Types](https://docs.kernel.org/driver-api/driver-model/bus.html#sysfs))，其中 `virtio_blk` 與 `virtio_net` 驅動磁碟與網卡。這一次 cloud-init 找到了 seed，並產生了 sshd 的主機金鑰:
 
      ```sh
-     ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'grep -o "Found single datasource: [A-Za-z]*" /run/cloud-init/ds-identify.log; sudo grep ed25519 /var/log/cloud-init-output.log'
+     ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'grep -o "Found single datasource: [A-Za-z]*" /run/cloud-init/ds-identify.log; sudo grep ed25519 /var/log/cloud-init-output.log'
      ```
 
      ```text
@@ -179,7 +183,7 @@ import { Steps } from '@astrojs/starlight/components';
   10. 關機:
 
       ```sh
-      ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
+      ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 'sudo poweroff'
       timeout 60 sh -c 'while [ -e vm.pid ]; do sleep 1; done'
       ```
 </Steps>
