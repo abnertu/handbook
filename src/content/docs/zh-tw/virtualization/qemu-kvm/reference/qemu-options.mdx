@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-`qemu-system-x86_64` 沒有 `-accel` 時以 TCG 執行，不使用 KVM ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#沒有-kvm-時-tcg))，所以下面的組合寫上 `-accel kvm`。下表列出本手冊用到的 QEMU 旗標與 `qemu-img` 子指令。完整的清單見 [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html) 與 [qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html)。本手冊實測的版本是 QEMU 11.1.4。
+`qemu-system-x86_64` 沒有 `-accel` 時以 TCG 執行，不使用 KVM ([KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#沒有-kvm-時-tcg))，所以下面的組合寫上 `-accel kvm`。下表列出本手冊用到的 QEMU 旗標與 `qemu-img` 子指令。完整的清單見 [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html) 與 [qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html)。本手冊在主機上實測的版本是 QEMU 11.1.4 與 11.2.0，在 Debian 13 VM 中是 QEMU 10.0.13。
 
 ## 一個常用的組合
 
@@ -31,7 +31,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | `-cpu EPYC-Genoa`，`-cpu qemu64` | 具名的 CPU 模型 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-m 1G` | 記憶體 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-smp 2` | vCPU 的數量 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
-| `-name bench,debug-threads=on` | VM 的名稱。`debug-threads=on` 以用途命名 QEMU 的執行緒，例如 `CPU 0/KVM` | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-name bench,debug-threads=on` | VM 的名稱。QEMU 11.0 之前，`debug-threads=on` 以用途命名 QEMU 的執行緒，例如 `CPU 0/KVM`。從 11.0 起一律命名，這個選項已棄用並被忽略 ([Deprecated features](https://www.qemu.org/docs/master/about/deprecated.html)) | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 
 ([Standard options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))
 
@@ -87,7 +87,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 
 | 指令 | 作用 | 說明 |
 | --- | --- | --- |
-| `qemu-img create -f qcow2 -F qcow2 -b <基底> <overlay> 10G` | 建立以 `<基底>` 為 backing file 的 overlay | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
+| `qemu-img create -f qcow2 -F qcow2 -b <backing file> <overlay> 10G` | 建立只記錄與 `<backing file>` 的差異的 overlay | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
 | `qemu-img create -f raw -o preallocation=full <檔案> 1G` | 建立 raw 映像檔，並寫入整個檔案 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `qemu-img info <檔案>` | 格式，虛擬大小，實際大小與 backing file | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
 | `qemu-img info -U <檔案>` | 讀取執行中的 VM 正在使用的映像檔，不取得鎖 | [練習 2](/handbook/zh-tw/virtualization/qemu-kvm/labs/02-overlay-and-reset/) |
