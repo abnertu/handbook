@@ -9,7 +9,7 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，podman-compose 1.3.0，2026-12-15
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，Docker Compose 2.26.1-4，podman-compose 1.3.0，2026-12-28
 :::
 
 Compose 檔案是規格，Podman 有兩種方式執行它: `podman compose` 與 podman-compose。同一份檔案不一定能直接執行: `podman compose` 需要使用者的 `podman.socket`，rootless 的 UID 對應改變 secret 檔案在容器中的擁有者，所以需要一份只給 Podman 的覆寫檔，podman-compose 則使用不同的容器名稱並預設建立 pod。本頁的例子是 [練習 1](/handbook/zh-tw/containers/compose/labs/01-web-and-database/) 的 PostgreSQL 與 PostgREST。
@@ -30,7 +30,7 @@ Compose 檔案是規格，Podman 有兩種方式執行它: `podman compose` 與 
 | 容器名稱 | `todo-db-1`，與 Docker 相同 | `todo_db_1` |
 | pod | 不建立 | 預設把 project 的容器放進 pod `pod_todo` |
 
-`podman compose` 的說明見 [`podman-compose(1)`](https://docs.podman.io/en/latest/markdown/podman-compose.1.html)，podman-compose 的 Podman 專用設定見 [Podman specific extensions](https://github.com/containers/podman-compose/blob/9cbc4c1dcd4afcfef28e9efdb2287aa1bbb7cfe9/docs/Extensions.md#custom-pods-management)。
+`podman compose` 的說明見 [`podman-compose(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-compose.1.html)，podman-compose 的 Podman 專用設定見 [Podman specific extensions](https://github.com/containers/podman-compose/blob/9cbc4c1dcd4afcfef28e9efdb2287aa1bbb7cfe9/docs/Extensions.md#custom-pods-management)。
 
 ## 準備專案
 
@@ -39,7 +39,10 @@ mkdir -p ~/todo/initdb
 cd ~/todo
 (umask 077 && openssl rand -hex 16 >db_password.txt)
 (umask 077 && printf 'postgres://app:%s@db:5432/todo\n' "$(cat db_password.txt)" >db_uri.txt)
+printf 'API_UID=%s\n' "$(id -u)" >.env
 ```
+
+`.env` 讓 `api` 以你的 UID 執行，原因見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
 
 資料庫第一次啟動時，初始化腳本建立表格，角色與一筆資料:
 
@@ -77,12 +80,13 @@ services:
       - db-data:/var/lib/postgresql
       - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "app", "-d", "todo"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "todo"]
       interval: 2s
       retries: 15
 
   api:
     image: docker.io/postgrest/postgrest:v13.0.8
+    user: "${API_UID:?set API_UID in .env}"
     depends_on:
       db:
         condition: service_healthy
@@ -104,7 +108,7 @@ secrets:
     file: ./db_uri.txt
 ```
 
-每次啟動後，以 `curl` 讀取 API，確認兩個 service 都正常。預期輸出中的 `…` 代表省略的進度訊息，執行時間與檔案日期。
+每次啟動後，以 `curl` 讀取 API，確認兩個 service 都正常。預期輸出中的 `…` 代表省略的其他輸出，例如進度訊息，執行時間，檔案日期與你的 UID。
 
 ## 以 Docker 執行
 
@@ -128,7 +132,7 @@ sudo docker compose down -v
 
 ```text
 [{"id":1,"task":"hello"}]
--rw------- 1 1000 1000 33 … db_password
+-rw------- 1 … 33 … db_password
 ```
 
 Compose 以 bind mount 把每個 secret 檔案掛載到容器的 `/run/secrets/<名稱>` ([Secrets in Compose](https://docs.docker.com/compose/how-tos/use-secrets/))，在 Docker 的容器中，擁有者與主機上相同。
@@ -160,23 +164,21 @@ container todo-api-1 exited (1)
 podman logs todo-api-1
 podman compose exec db ls -ln /run/secrets
 ls -ln db_uri.txt
-podman image inspect --format '{{.Config.User}}' docker.io/postgrest/postgrest:v13.0.8
 ```
 
 ```text
 postgrest: FatalError {fatalErrorMessage = "/run/secrets/db_uri: openFile: permission denied (Permission denied)"}
 …
 -rw------- 1 0 0 33 … db_password
--rw------- 1 1000 1000 61 … db_uri.txt
-1000
+-rw------- 1 … 61 … db_uri.txt
 ```
 
-secret 檔案在主機上的擁有者是 UID 1000，權限是 `0600`。PostgREST 映像檔以 UID 1000 執行:
+secret 檔案在主機上的擁有者是你的 UID，權限是 `0600`。`api` 在容器中也以這個 UID 執行:
 
-- Docker 預設不啟用 user namespace ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，容器中的 UID 1000 就是主機的 UID 1000。這台主機的使用者剛好是 UID 1000，所以讀得到。你的 UID 不同時，Docker 也讀不到，原因見 [寫一份 compose.yaml](/handbook/zh-tw/containers/compose/guides/write-a-compose-file/#確認結果)。
-- rootless Podman 把主機的 UID 1000 對應成容器中的 root，檔案在容器中屬於 UID 0，容器中的 UID 1000 讀不到。
+- Docker 預設不啟用 user namespace ([Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/))，容器中的 UID 就是主機的 UID，所以讀得到。
+- rootless Podman 把你的 UID 對應成容器中的 root，檔案在容器中屬於 UID 0，容器中號碼與你相同的 UID 對應到主機的另一個 UID，不是檔案的擁有者，所以讀不到。
 
-`--userns keep-id` 讓主機的 UID 在容器中保持不變 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html#userns-mode))。Docker 的 `--userns` 不接受 `keep-id` ([user namespace](/handbook/zh-tw/containers/engines/reference/docker-podman-cli/#user-namespace))，所以把它放在只給 Podman 使用的覆寫檔，`compose.yaml` 保持不變:
+`--userns keep-id` 讓主機的 UID 在容器中保持不變 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#userns-mode))。Docker 的 `--userns` 不接受 `keep-id` ([user namespace](/handbook/zh-tw/containers/engines/reference/docker-podman-cli/#user-namespace))，所以把它放在只給 Podman 使用的覆寫檔，`compose.yaml` 保持不變:
 
 {/* lab: file=compose.podman.yaml check=compose-config */}
 
@@ -220,7 +222,7 @@ podman compose ps
 
 ```text
 …
-…Cannot connect to the Docker daemon at unix:///run/user/1000/podman/podman.sock. Is the docker daemon running?
+…Cannot connect to the Docker daemon at unix:///run/user/…/podman/podman.sock. Is the docker daemon running?
 ```
 
 錯誤訊息前面的 `…` 代表 provider 印出的控制字元。
@@ -243,7 +245,7 @@ todo_db_1 Up … (healthy)
 pod_todo
 ```
 
-podman-compose 的結束碼仍是 `0`，錯誤只出現在輸出中，所以以 `podman ps` 確認每個容器都已建立。podman-compose 預設把容器放進一個 pod，pod 中的容器共用 pod 的 user namespace ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))，所以不能設定 `--userns`。在覆寫檔關閉 pod:
+podman-compose 的結束碼仍是 `0`，錯誤只出現在輸出中，所以以 `podman ps` 確認每個容器都已建立。podman-compose 預設把容器放進一個 pod，pod 中的容器共用 pod 的 user namespace ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))，所以不能設定 `--userns`。在覆寫檔關閉 pod:
 
 {/* lab: file=compose.podman.yaml check=compose-config */}
 
@@ -287,9 +289,11 @@ podman-compose 1.3.0 起依照 `depends_on` 的 `condition` 等待 ([Changelog-1
 
 ## 何時改用 Quadlet
 
-Compose 只在你執行指令時動作，Podman 也沒有 daemon 在開機時重新啟動容器。啟用 `podman-restart.service` 之後，開機時只啟動重啟策略是 `always` 的容器 ([重啟策略](/handbook/zh-tw/containers/engines/guides/run-containers/#重啟策略))。Compose 適合開發與測試: 一個指令啟動整組 service，用完就刪除。一台主機上長期執行的服務，改寫成 Quadlet 檔案，讓 systemd 負責開機啟動，重新啟動與 log，見 [以 systemd 管理容器](/handbook/zh-tw/containers/engines/guides/systemd-integration/)。
+Compose 只在你執行指令時動作，Podman 也沒有 daemon 在開機時重新啟動容器。啟用 Podman 5.4.2 的 `podman-restart.service` 之後，開機時只啟動重啟策略是 `always` 的容器 ([重啟策略](/handbook/zh-tw/containers/engines/guides/run-containers/#重啟策略))。Compose 適合開發與測試: 一個指令啟動整組 service，用完就刪除。一台主機上長期執行的服務，改寫成 Quadlet 檔案，讓 systemd 負責開機啟動，重新啟動與 log，見 [以 systemd 管理容器](/handbook/zh-tw/containers/engines/guides/systemd-integration/)。
 
 ## 清理
+
+`docker.io/library/postgres:18-alpine` 與 `docker.io/postgrest/postgrest:v13.0.8` 留在本機，其他頁面也使用它們。不再需要時，以 `podman rmi` 與 `sudo docker rmi` 刪除。
 
 ```sh
 podman-compose -f compose.yaml -f compose.podman.yaml down -v
