@@ -860,6 +860,49 @@ result "pipeline jobs: wrong status fails" fail "$(outcome jobs_case test:failed
 result "pipeline jobs: present job fails absence" fail "$(outcome jobs_case test:success test)"
 result "pipeline jobs: matrix job fails absence" fail "$(outcome jobs_case test:success build)"
 
+# A pipeline that GitLab makes without jobs: its error is in the output, and error= checks it.
+error_case() { # wanted jobs
+  python3 - "$HERE/gitlab" "$1" "$2" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import labgitlab
+
+message = "'unit' job needs 'build' job, but 'build' does not exist in the pipeline."
+wanted, jobs = sys.argv[2], json.loads(sys.argv[3])
+
+class Api:
+    project = 1
+
+    def call(self, method, path, body=None, raw=False):
+        if "/repository/commits/" in path:
+            return {"id": "c" * 40}
+
+        if path.endswith("/trace"):
+            return ""
+
+        if "/jobs?" in path:
+            return jobs
+
+        if "/pipelines?" in path:
+            return [{"id": 7, "status": "failed", "source": "push"}]
+
+        return {"id": 7, "yaml_errors": None}
+
+    def graphql(self, query):
+        nodes = [{"content": message}] if "Ci::Pipeline/7" in query else []
+
+        return {"projects": {"nodes": [{"pipeline": {"errorMessages": {"nodes": nodes}}}]}}
+
+labgitlab.Api = Api
+sys.argv = ["labgitlab.py", "pipeline", "--last", "--status", "failed", "--error", wanted]
+sys.exit(labgitlab.main())
+PY
+}
+result "pipeline error: the wanted text passes" pass "$(outcome error_case "but 'build' does not exist" '[]')"
+result "pipeline error: the output has the whole message" 1 "$(error_case x '[]' | grep -cF "pipeline error: 'unit' job needs 'build' job, but 'build' does not exist in the pipeline.")"
+result "pipeline error: another text fails" fail "$(outcome error_case "jobs config should contain" '[]')"
+result "pipeline error: a pipeline with a job fails" fail "$(outcome error_case "but 'build' does not exist" '[{"id": 1, "name": "build", "status": "failed"}]')"
+
 # parity-check: a fake runnerctl repo, a comparison table and two snapshots.
 FAKE=$TMP/runnerctl
 mkdir -p "$FAKE/src/runnerctl"

@@ -4,10 +4,11 @@
 labgitlab.py create-runner NAME [--tags a,b] [--untagged] [--instance]
     create a runner and print only its authentication token
 labgitlab.py runner NAME pause|unpause|delete|show
-labgitlab.py pipeline [--status S] [--job NAME] [--trace LINE]... [--timeout SECONDS]
+labgitlab.py pipeline [--status S] [--job NAME] [--trace LINE]... [--error TEXT]
+                      [--timeout SECONDS]
     commit the files (a JSON object, path -> text, on stdin) to a branch of the lab project,
     optionally tag the commit or open a merge request, wait for the pipeline, and check its
-    jobs and trace lines
+    jobs, its trace lines and the error of a pipeline without jobs
 labgitlab.py api-token
     create a project access token with the api scope and print only the token
 """
@@ -57,12 +58,22 @@ def normalize_trace(text: str) -> list[str]:
 class Api:
     def __init__(self) -> None:
         scheme = (STATE / "scheme").read_text().strip()
-        self.base = f"{scheme}://{HOST}/api/v4"
+        self.base = f"{scheme}://{HOST}/api"
         self.token = (SECRETS / "gitlab-pat").read_text().strip()
         self.context = ssl.create_default_context() if scheme == "https" else None
         self.project = (STATE / "project.id").read_text().strip()
 
     def call(self, method: str, path: str, body: dict | None = None, raw: bool = False):
+        return self.send(method, "/v4" + path, body, raw)
+
+    def graphql(self, query: str) -> dict:
+        answer = self.send("POST", "/graphql", {"query": query})
+        if answer.get("errors"):
+            raise SystemExit(f"GraphQL: {answer['errors']}")
+
+        return answer["data"]
+
+    def send(self, method: str, path: str, body: dict | None = None, raw: bool = False):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             self.base + path,
@@ -255,6 +266,32 @@ def check_jobs(args: argparse.Namespace, jobs: list[dict]) -> bool:
     return ok
 
 
+def config_error(api: Api, pipeline_id: int) -> str:
+    """The error messages of a pipeline. The REST field yaml_errors omits those on needs."""
+    data = api.graphql(
+        f'{{ projects(ids: ["gid://gitlab/Project/{api.project}"]) {{ nodes {{'
+        f' pipeline(id: "gid://gitlab/Ci::Pipeline/{pipeline_id}") {{'
+        " errorMessages { nodes { content } } } } } }"
+    )
+    messages = data["projects"]["nodes"][0]["pipeline"]["errorMessages"]["nodes"]
+
+    return "\n".join(message["content"] for message in messages)
+
+
+def check_config_error(api: Api, pipeline_id: int, jobs: list[dict], wanted: str | None) -> bool:
+    """Prints why GitLab made a pipeline without jobs, and compares the text with --error."""
+    errors = "" if jobs else config_error(api, pipeline_id)
+    if errors:
+        print(f"pipeline error: {errors}")
+
+    if wanted is None or wanted in errors:
+        return True
+
+    print(f"no pipeline error with: {wanted}")
+
+    return False
+
+
 def pipeline(api: Api, args: argparse.Namespace) -> int:
     project = f"/projects/{api.project}"
     if args.last:
@@ -354,6 +391,7 @@ def pipeline(api: Api, args: argparse.Namespace) -> int:
     # A settled pipeline that waits has no final status, so --jobs states what is wanted.
     ok = status == args.status or (waiting and not args.job)
     ok = check_jobs(args, jobs) and ok
+    ok = check_config_error(api, found["id"], jobs, args.error) and ok
     if status != args.status and not (waiting and not args.job):
         print(f"status {status}, wanted {args.status}")
 
@@ -401,6 +439,7 @@ def main() -> int:
     pipe.add_argument("--status", default="success")
     pipe.add_argument("--job")
     pipe.add_argument("--trace", action="append", default=[])
+    pipe.add_argument("--error")
     pipe.add_argument("--timeout", type=int, default=1500)
     pipe.add_argument("--until", choices=["finished", "running", "settled"], default="finished")
     pipe.add_argument("--concurrent", action="store_true")

@@ -17,6 +17,7 @@
 #   jobs="name:status|..."    each job is in the pipeline with that status
 #   absent="name|name"        no such job is in the pipeline
 #   trace="line|line"         each line equals a log line without time stamps
+#   error="text"              the pipeline has no jobs, and its error contains the text
 #   until=settled             return once every job is finished or has been pending for 40 s,
 #                             for jobs that no runner takes. Check them with jobs=.
 #   until=running             return once the job runs, for steps that act on a running job
@@ -26,6 +27,7 @@ set -euo pipefail
 args=(pipeline --status "${LAB_ARG_STATUS:-success}" --branch "${LAB_ARG_BRANCH:-main}")
 [[ -n ${LAB_ARG_JOB:-} ]] && args+=(--job "$LAB_ARG_JOB")
 [[ -n ${LAB_ARG_UNTIL:-} ]] && args+=(--until "$LAB_ARG_UNTIL")
+[[ -n ${LAB_ARG_ERROR:-} ]] && args+=(--error "$LAB_ARG_ERROR")
 [[ -n ${LAB_ARG_TAG:-} ]] && args+=(--tag "$LAB_ARG_TAG")
 [[ ${LAB_ARG_CONCURRENT:-} == yes ]] && args+=(--concurrent)
 [[ ${LAB_ARG_MR:-} == yes ]] && args+=(--mr)
