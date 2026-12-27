@@ -16,12 +16,12 @@ KVM 是 Linux kernel 的一部分，讓 guest 的指令直接在 CPU 上執行�
 
 ## 適用版本
 
-本手冊的可執行頁面以一般帳號在 Arch Linux 主機上實機執行，最後執行日期為 2026-12-15。主機的 CPU 是 AMD Ryzen 7 7700，guest 是 Debian 13 的 cloud image:
+本手冊的可執行頁面以一般帳號在 Arch Linux 主機上實機執行，最後執行日期為 2026-12-28。主機的 CPU 是 AMD Ryzen 7 7700，guest 是 Debian 13 的 cloud image:
 
 | 軟體 | 版本 |
 | --- | --- |
-| QEMU | 11.1.4 |
-| Linux kernel (主機) | 7.3.7 |
+| QEMU | 11.1.4 與 11.2.0 |
+| Linux kernel (主機) | 7.3.7 與 7.3.9 |
 | Debian cloud image (guest) | 13 (trixie) |
 
 [以 libvirt 管理 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/manage-with-libvirt/) 需要 root 與系統服務，所以在一台 Debian 13.8 VM 中執行，使用 Debian 的 QEMU 10.0.13 與 libvirt 11.3.0。每一頁開頭的驗證區塊記錄該頁實際執行的環境與版本。
