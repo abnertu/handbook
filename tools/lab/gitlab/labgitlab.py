@@ -5,17 +5,21 @@ labgitlab.py create-runner NAME [--tags a,b] [--untagged] [--instance]
     create a runner and print only its authentication token
 labgitlab.py runner NAME pause|unpause|delete|show
 labgitlab.py pipeline [--status S] [--job NAME] [--trace LINE]... [--error TEXT]
-                      [--timeout SECONDS]
+                      [--timeout SECONDS] [--project NAME]
     commit the files (a JSON object, path -> text, on stdin) to a branch of the lab project,
     optionally tag the commit or open a merge request, wait for the pipeline, and check its
-    jobs, its trace lines and the error of a pipeline without jobs
-labgitlab.py api-token
+    jobs, its trace lines and the error of a pipeline without jobs. --project names a second
+    project next to the lab project, which the first use creates with the lab's runners.
+    --role commits as a member with that role, and --retry runs one job of the finished
+    pipeline again
+labgitlab.py api-token [--role ROLE]
     create a project access token with the api scope and print only the token
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import ssl
@@ -31,6 +35,7 @@ STATE = Path("/var/lib/lab/gitlab")
 SECRETS = Path("/var/lib/lab/secrets")
 HOST = "gitlab.example.com"
 FINISHED = {"success", "failed", "canceled", "skipped"}
+ROLES = {"reporter": 20, "developer": 30, "maintainer": 40}
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SECTION = re.compile(r"section_(?:start|end):\d+:[A-Za-z0-9_.\-]+(?:\[[^\]]*\])?\r?")
@@ -147,14 +152,16 @@ def runner_action(api: Api, args: argparse.Namespace) -> int:
     return 0
 
 
-def api_token(api: Api, args: argparse.Namespace) -> int:
+def project_token(api: Api, role: str) -> str:
+    """A new project access token. GitLab gives it a bot user that has the role."""
     expires = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 86400))
-    token = api.call(
-        "POST",
-        f"/projects/{api.project}/access_tokens",
-        {"name": "page", "scopes": ["api"], "access_level": 40, "expires_at": expires},
-    )
-    print(token["token"])
+    body = {"name": "page", "scopes": ["api"], "access_level": ROLES[role], "expires_at": expires}
+
+    return api.call("POST", f"/projects/{api.project}/access_tokens", body)["token"]
+
+
+def api_token(api: Api, args: argparse.Namespace) -> int:
+    print(project_token(api, args.role))
 
     return 0
 
@@ -179,6 +186,46 @@ def project_action(api: Api, args: argparse.Namespace) -> int:
 
         return 0
 
+    if args.action == "set-catalog":
+        path = api.call("PUT", project, {"description": args.description})["path_with_namespace"]
+        answer = api.graphql(
+            f"mutation {{ catalogResourcesCreate(input: {{ projectPath: {json.dumps(path)} }})"
+            " { errors } }"
+        )
+        errors = answer["catalogResourcesCreate"]["errors"]
+        print(f"errors: {errors}" if errors else "the project is a CI/CD Catalog project")
+
+        return 1 if errors else 0
+
+    if args.action == "protect-package":
+        rule = {
+            "package_name_pattern": args.package,
+            "package_type": "generic",
+            "minimum_access_level_for_push": "maintainer",
+        }
+        made = api.call("POST", f"{project}/packages/protection/rules", rule)
+        print(
+            f"package {made['package_name_pattern']} ({made['package_type']}): "
+            f"push needs {made['minimum_access_level_for_push']}"
+        )
+
+        return 0
+
+    if args.action == "refuse-duplicates":
+        path = api.call("GET", project)["namespace"]["full_path"]
+        answer = api.graphql(
+            "mutation { updateNamespacePackageSettings(input: {"
+            f" namespacePath: {json.dumps(path)}, genericDuplicatesAllowed: false }})"
+            " { packageSettings { genericDuplicatesAllowed } errors } }"
+        )["updateNamespacePackageSettings"]
+        if answer["errors"] or answer["packageSettings"]["genericDuplicatesAllowed"]:
+            print(f"errors: {answer['errors']}")
+            return 1
+
+        print("duplicates of generic packages are not allowed")
+
+        return 0
+
     for repository in api.call("GET", f"{project}/registry/repositories?tags=true"):
         if args.action == "delete-registry":
             api.call("DELETE", f"{project}/registry/repositories/{repository['id']}")
@@ -188,6 +235,22 @@ def project_action(api: Api, args: argparse.Namespace) -> int:
                 print(f"tag {tag['location']}")
 
     return 0
+
+
+def second_project(api: Api, name: str) -> str:
+    """The ID of another private project of the lab user. The first use creates it."""
+    path = urllib.parse.quote(f"root/{name}", safe="")
+    if exists(api, f"/projects/{path}"):
+        return str(api.call("GET", f"/projects/{path}")["id"])
+
+    body = {"name": name, "visibility": "private", "initialize_with_readme": True}
+    project = str(api.call("POST", "/projects", body | {"auto_devops_enabled": False})["id"])
+    for runner in sorted((STATE / "runners").glob("*.id")):
+        rid = runner.read_text().strip()
+        api.call("PUT", f"/runners/{rid}", {"locked": False})
+        api.call("POST", f"/projects/{project}/runners", {"runner_id": int(rid)})
+
+    return project
 
 
 def settled(jobs: list[dict]) -> bool:
@@ -293,14 +356,40 @@ def check_config_error(api: Api, pipeline_id: int, jobs: list[dict], wanted: str
     return False
 
 
+def retry_job(api: Api, project: str, pipeline_id: int, name: str, deadline: float) -> dict:
+    """Runs a job of a finished pipeline again and returns the pipeline once it has finished."""
+    jobs = api.call("GET", f"{project}/pipelines/{pipeline_id}/jobs?per_page=100")
+    old = next((job["id"] for job in jobs if job["name"] == name), None)
+    if old is None:
+        raise SystemExit(f"no job named {name} to retry")
+
+    new = api.call("POST", f"{project}/jobs/{old}/retry")["id"]
+    while time.time() < deadline:
+        if api.call("GET", f"{project}/jobs/{new}")["status"] in FINISHED:
+            found = api.call("GET", f"{project}/pipelines/{pipeline_id}")
+            if found["status"] in FINISHED:
+                return found
+
+        time.sleep(5)
+
+    raise SystemExit(f"the retried job {name} or its pipeline did not finish")
+
+
 def pipeline(api: Api, args: argparse.Namespace) -> int:
+    if args.project:
+        api.project = second_project(api, args.project)
+
     project = f"/projects/{api.project}"
     if args.last:
         # Check another job of the pipeline that an earlier unit started.
         ref = urllib.parse.quote(args.branch, safe="")
         commit = {"id": api.call("GET", f"{project}/repository/commits/{ref}")["id"]}
     else:
-        commit = {"id": push(api, project, args.branch, json.load(sys.stdin))}
+        author = copy.copy(api)
+        if args.role:
+            author.token = project_token(api, args.role)
+
+        commit = {"id": push(author, project, args.branch, json.load(sys.stdin))}
 
     # The pipelines that this event creates: by ref for a branch or a tag, by source for a
     # merge request. A pipeline that existed before the event does not count.
@@ -378,6 +467,9 @@ def pipeline(api: Api, args: argparse.Namespace) -> int:
         print(f"pipeline {found['id']} still {found['status']} after {args.timeout}s")
         return 1
 
+    if args.retry:
+        found = retry_job(api, project, found["id"], args.retry, deadline)
+
     jobs = api.call("GET", f"{project}/pipelines/{found['id']}/jobs?per_page=100")
     print(f"pipeline {found['status']}")
     for job in jobs:
@@ -445,6 +537,9 @@ def main() -> int:
     pipe.add_argument("--until", choices=["finished", "running", "settled"], default="finished")
     pipe.add_argument("--concurrent", action="store_true")
     pipe.add_argument("--last", action="store_true")
+    pipe.add_argument("--project")
+    pipe.add_argument("--role", choices=ROLES)
+    pipe.add_argument("--retry")
     pipe.add_argument("--branch", default="main")
     pipe.add_argument("--tag")
     pipe.add_argument("--mr", action="store_true")
@@ -452,12 +547,24 @@ def main() -> int:
     pipe.add_argument("--none", action="store_true")
     pipe.add_argument("--jobs", action="append", default=[])
     pipe.add_argument("--absent", action="append", default=[])
-    sub.add_parser("api-token")
+    token = sub.add_parser("api-token")
+    token.add_argument("--role", choices=ROLES, default="maintainer")
     act = sub.add_parser("project")
     act.add_argument(
-        "action", choices=["cancel-pipelines", "delete-branch", "registry-tags", "delete-registry"]
+        "action",
+        choices=[
+            "cancel-pipelines",
+            "delete-branch",
+            "registry-tags",
+            "delete-registry",
+            "set-catalog",
+            "protect-package",
+            "refuse-duplicates",
+        ],
     )
+    act.add_argument("--package")
     act.add_argument("--branch")
+    act.add_argument("--description")
     args = parser.parse_args()
     api = Api()
     if args.command == "create-runner":

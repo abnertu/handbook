@@ -903,6 +903,43 @@ result "pipeline error: the output has the whole message" 1 "$(error_case x '[]'
 result "pipeline error: another text fails" fail "$(outcome error_case "jobs config should contain" '[]')"
 result "pipeline error: a pipeline with a job fails" fail "$(outcome error_case "but 'build' does not exist" '[{"id": 1, "name": "build", "status": "failed"}]')"
 
+# The second project and the Catalog project, against a GitLab that records the calls.
+catalog_case() { # known: true if the second project exists; errors of the Catalog mutation
+  python3 - "$HERE/gitlab" "$TMP/gitlab-state" "$1" "$2" <<'PY'
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import labgitlab
+
+known, errors = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+labgitlab.STATE = Path(sys.argv[2])
+(labgitlab.STATE / "runners").mkdir(parents=True, exist_ok=True)
+(labgitlab.STATE / "runners" / "one.id").write_text("5\n")
+
+class Api:
+    project = 1
+
+    def call(self, method, path, body=None, raw=False):
+        print(method, path)
+        if method == "GET" and not known:
+            raise SystemExit(f"{method} {path}: HTTP 404")
+
+        return {"id": 9, "path_with_namespace": "root/lab"}
+
+    def graphql(self, query):
+        return {"catalogResourcesCreate": {"errors": errors if '"root/lab"' in query else ["path"]}}
+
+print("project", labgitlab.second_project(Api(), "other"))
+args = argparse.Namespace(action="set-catalog", description="text")
+sys.exit(labgitlab.project_action(Api(), args))
+PY
+}
+result "second project: the first use creates it" pass "$(outcome catalog_case false '[]')"
+result "  with the runners of the lab" 1 "$(grep -c '^POST /projects/9/runners$' "$TMP/last.log")"
+result "second project: a later use finds it" pass "$(outcome catalog_case true '[]')"
+result "  it is not created again" 0 "$(grep -c '^POST' "$TMP/last.log")"
+result "set-catalog: an error of GitLab fails" fail "$(outcome catalog_case true '["no description"]')"
+
 # parity-check: a fake runnerctl repo, a comparison table and two snapshots.
 FAKE=$TMP/runnerctl
 mkdir -p "$FAKE/src/runnerctl"
@@ -1038,6 +1075,55 @@ unset HANDBOOK_LAB_BACKEND
 printf '#!/bin/sh\necho "$1" >>"%s"\n[ "$1" != up ]\n' "$TMP/lab-calls" >"$TMP/fake-lab.sh" && chmod +x "$TMP/fake-lab.sh"
 result "up fails: run fails" fail "$(HANDBOOK_LAB_SH=$TMP/fake-lab.sh outcome "${RUN[@]}" run fx/guides/exit-one)"
 result "  the lab is taken down" "down up down" "$(xargs <"$TMP/lab-calls")"
+
+# The git hook hands the token over on stdin only. A fake lab.sh records each argument list.
+cat >"$TMP/git-lab.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GIT_HOOK_LOG"
+[[ $1 == vms ]] && echo gitlab
+[[ $* == *"labgitlab.py api-token"* ]] && echo synthetic-token-value
+[[ $1 == vms || $* == *"labgitlab.py api-token"* ]] || cat >>"$GIT_HOOK_LOG.stdin"
+exit 0
+SH
+chmod +x "$TMP/git-lab.sh"
+export GIT_HOOK_LOG=$TMP/git-hook.log
+result "git hook: clone passes" pass "$(LAB_SH=$TMP/git-lab.sh LAB_VM=x LAB_PROFILE=p LAB_ARG_DO=clone LAB_ARG_DIR=/x outcome "$HERE/hooks/git")"
+result "git hook: the token goes to the VM on stdin" 1 "$(grep -c synthetic-token-value "$GIT_HOOK_LOG.stdin")"
+result "git hook: the token is in no argument" 0 "$(grep -c synthetic-token-value "$GIT_HOOK_LOG")"
+result "git hook: a ref that is an option fails" fail "$(LAB_SH=$TMP/git-lab.sh LAB_VM=x LAB_PROFILE=p LAB_ARG_DO=push LAB_ARG_DIR=/x LAB_ARG_REF=--repo=http://other.example/x.git outcome "$HERE/hooks/git")"
+
+# Its part in the VM, with a stand-in for `git push` that asks for a password as Git does.
+V=$TMP/git-vm
+mkdir -p "$V/bin" "$V/home"
+echo synthetic-token-value >"$V/git-token"
+cat >"$V/bin/sudo" <<'SH'
+#!/usr/bin/env bash
+while [[ $1 == -* ]]; do
+  [[ $1 == --user ]] && shift
+  shift
+done
+exec env --unset=XDG_CONFIG_HOME HOME="$GIT_VM/home" "$@"
+SH
+cat >"$V/bin/git" <<'SH'
+#!/usr/bin/env bash
+[[ " $* " == *" push "* ]] || exec "$REAL_GIT" "$@"
+echo pushed >>"$GIT_VM/pushes"
+"$GIT_ASKPASS" "Password for 'http://oauth2@$PROMPT_HOST': " >"$GIT_VM/answer"
+SH
+chmod +x "$V/bin/sudo" "$V/bin/git"
+git_push_case() { # origin host, host of the password prompt
+  rm -rf "${V:?}/work" "${V:?}/pushes" "${V:?}/answer"
+  git init --quiet "$V/work"
+  git -C "$V/work" remote add origin "http://oauth2@$1/root/lab.git"
+  REAL_GIT=$(command -v git) GIT_VM=$V PROMPT_HOST=$2 LAB_SECRETS=$V PATH=$V/bin:$PATH \
+    bash -s -- push "$V/work" main <"$HERE/hooks/git-in-vm.sh"
+}
+result "git hook: a push to the lab project gets the token" pass "$(outcome git_push_case gitlab.example.com gitlab.example.com)"
+result "  the answer is the token" synthetic-token-value "$(cat "$V/answer")"
+result "git hook: an origin on another host fails" fail "$(outcome git_push_case other.example gitlab.example.com)"
+result "  nothing was pushed" no "$([[ -e $V/pushes ]] && echo yes || echo no)"
+result "git hook: a prompt of another host fails" fail "$(outcome git_push_case gitlab.example.com other.example)"
+result "  it gets no token" "" "$(cat "$V/answer")"
 
 result "ready-runner refuses a name with shell syntax" fail "$(LAB_SH=/bin/true LAB_VM=x LAB_ARG_NAME="a';b" outcome bash "$HERE/hooks/ready-runner")"
 grep -q "bad runner name: a';b" "$TMP/last.log" || result "  reason names the runner" yes no

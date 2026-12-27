@@ -5,11 +5,16 @@
 # Args:
 #   ci=<absolute path>        the file to commit as .gitlab-ci.yml (not with last=yes)
 #   files="repo=/vm/path|..." more files for the same commit
+#   project=<name>            use a second project, which the first use creates with a README and
+#                             the lab's runners (default: the lab project)
 #   branch=<name>             commit to this branch, created from main (default main)
 #   tag=<name>                check the pipeline of this tag. The tag is created on the commit,
 #                             unless it exists. With last=yes: on the branch's latest commit.
 #   mr=yes                    open a merge request from branch= and check its pipeline
 #   last=yes                  no commit: check the pipeline of the branch's latest commit
+#   role=developer            commit as a member with this role (reporter, developer, maintainer)
+#   retry=<job>               run this job again after the pipeline finished, then check the
+#                             pipeline
 #   again=yes                 with last=yes: start one more pipeline for the ref (source: api)
 #   none=yes                  GitLab must create no pipeline
 #   status=                   wanted status (default success) of the pipeline, or of job=
@@ -27,7 +32,10 @@ set -euo pipefail
 args=(pipeline --status "${LAB_ARG_STATUS:-success}" --branch "${LAB_ARG_BRANCH:-main}")
 [[ -n ${LAB_ARG_JOB:-} ]] && args+=(--job "$LAB_ARG_JOB")
 [[ -n ${LAB_ARG_UNTIL:-} ]] && args+=(--until "$LAB_ARG_UNTIL")
+[[ -n ${LAB_ARG_PROJECT:-} ]] && args+=(--project "$LAB_ARG_PROJECT")
 [[ -n ${LAB_ARG_ERROR:-} ]] && args+=(--error "$LAB_ARG_ERROR")
+[[ -n ${LAB_ARG_RETRY:-} ]] && args+=(--retry "$LAB_ARG_RETRY")
+[[ -n ${LAB_ARG_ROLE:-} ]] && args+=(--role "$LAB_ARG_ROLE")
 [[ -n ${LAB_ARG_TAG:-} ]] && args+=(--tag "$LAB_ARG_TAG")
 [[ ${LAB_ARG_CONCURRENT:-} == yes ]] && args+=(--concurrent)
 [[ ${LAB_ARG_MR:-} == yes ]] && args+=(--mr)

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Stands in for the reader's Git access to GitLab: clones the lab project into the page's VM and
+# pushes from there. A push starts the pipeline that hook=pipeline last=yes then checks.
+# The token is made in the GitLab VM and crosses the host in a pipe, as in hook=api-token. Git
+# reads it through GIT_ASKPASS (git-in-vm.sh), so it is in no argument, remote URL or output.
+# Args: do=clone | push, dir=<absolute path of the work tree>, ref=<branch, tag or :tag> (push).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+action=${LAB_ARG_DO:?do= is required}
+dir=${LAB_ARG_DIR:?dir= is required}
+[[ $dir == /* ]] || {
+  echo "dir= is not an absolute path: $dir" >&2; exit 2
+}
+[[ $action == clone ]] && args=(clone "$dir")
+[[ $action == push ]] && args=(push "$dir" "${LAB_ARG_REF:?ref= is required}")
+[[ -n ${args[*]:-} ]] || {
+  echo "unknown action: $action" >&2; exit 2
+}
+[[ ${LAB_ARG_REF:-} != -* ]] || {
+  echo "ref= starts with a dash: $LAB_ARG_REF" >&2; exit 2
+}
+
+if [[ $action == clone ]]; then
+  gitlab_call api-token </dev/null |
+    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; mkdir -p /var/lib/lab/secrets; cat > /var/lib/lab/secrets/git-token'"
+fi
+
+"$LAB_SH" ssh "$LAB_VM" "sudo bash -s -- $(printf '%q ' "${args[@]}")" <"$(dirname "$0")/git-in-vm.sh"
