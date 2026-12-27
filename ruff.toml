@@ -1,0 +1,11 @@
+# Settings of ruff, which formats and lints the Python files.
+line-length = 100
+target-version = 'py312'
+# A copy of the code-quality skill, which owns its layout.
+extend-exclude = ['scripts/blank-lines.py']
+
+[lint]
+select = ['B', 'E', 'F', 'I', 'RUF', 'SIM', 'UP', 'W']
+# E501: the formatter owns the line length.
+# RUF001, RUF002, RUF003: the pages use full-width commas and full stops, and the tool compares them.
+ignore = ['E501', 'RUF001', 'RUF002', 'RUF003']

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Prints a runner's state in GitLab: paused, status and its managers. Args: name= (required).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+gitlab_call runner "${LAB_ARG_NAME:?name= is required}" show </dev/null

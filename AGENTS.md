@@ -12,6 +12,9 @@
 ## Labs
 
 - Run each command of a page in `guides/` or `labs/` in a disposable environment before you publish it. The expected output comes from that run. The writing guide lists the exceptions.
+- Run a page with `tools/lab/run-page.py`. Read `tools/lab/README.md` before you run or change the tool.
+- Never commit the state of the lab tool, such as transcripts, images and keys. A transcript holds output of the host that ran it.
+- When you change a rule that the lab tool applies, change the writing guide and `tools/lab/test-lab.sh` in the same commit.
 - Keep large lab files, such as VM images, in `/var/tmp`. A checkout that a Nix `path:` reference copies must stay small, and `/tmp` can be in memory.
 
 ## Git
@@ -51,6 +54,7 @@
 ## Validation
 
 - After each change, run `npm run format`, `npm test`, `npm run lint` and `npm run build`.
+- After a change in `tools/lab/`, also run `systemd-run --user --scope -p MemoryMax=8G tools/lab/test-lab.sh`.
 - Give each new code or markup language a formatter and a linter. `npm run lint` fails on a file or a code block language that has none.
 
 ## CI

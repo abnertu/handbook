@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Copies the lab's checked cloud image to where the page downloads it, as if the reader had
+# downloaded it before, so the page's download step finds the file. In the host profile the
+# target is the page's home; in a VM profile it is the home of the lab account in LAB_VM.
+# Arguments: to (a path under that home), name (a file in the lab's image directory, by default
+# the Debian 13 image).
+set -euo pipefail
+: "${LAB_ARG_TO:?to=}"
+case $LAB_ARG_TO in /* | *..*)
+  echo "to must be a relative path without .." >&2; exit 2
+  ;;
+esac
+src=${HANDBOOK_LAB_DIR:-/var/tmp/handbook-lab}/images/${LAB_ARG_NAME:-debian-13-genericcloud-amd64.qcow2}
+if [[ ${LAB_PROFILE:-} == host ]]; then
+  : "${LAB_GUEST_BASE:?the host profile sets LAB_GUEST_BASE}"
+  dest=$LAB_GUEST_BASE/home/$LAB_ARG_TO
+  mkdir -p "$(dirname "$dest")"
+  cp --reflink=auto "$src" "$dest"
+else
+  : "${LAB_SH:?}" "${LAB_VM:?}"
+  target=$(printf '%q' "$LAB_ARG_TO")
+  "$LAB_SH" ssh "$LAB_VM" "sudo -u lab sh -c 'cd ~lab && mkdir -p \"\$(dirname $target)\" && cat >$target'" <"$src"
+fi
+echo "seeded $LAB_ARG_TO"

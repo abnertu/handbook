@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Watches every process command line in the page's VM for a secret.
+# action=start starts a root scanner in the background, then a canary process whose command line
+# holds a random value. action=stop ends the scanner. The secret is read from
+# /var/lib/lab/secrets/<secret> inside the VM and is never printed or passed as an argument.
+# stop fails unless the scanner found the canary (so it can see a value on a command line), saw a
+# `gitlab-runner register` process (so the scans overlapped the registration) and never found the
+# secret. Shell history is not checked: the lab runs blocks in a non-interactive shell, which
+# writes no history.
+# Args: action=start|stop (required), secret= (default runner-token).
+set -euo pipefail
+action=${LAB_ARG_ACTION:?action= is required}
+secret=${LAB_ARG_SECRET:-runner-token}
+[[ $secret =~ ^[A-Za-z0-9_.-]+$ ]] || {
+  echo "bad secret name: $secret" >&2
+  exit 1
+}
+state=/var/lib/lab/watch-cmdline
+case $action in
+  start)
+    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; mkdir -p $state; rm -f $state/stop $state/result.json; cat > $state/scan.py'" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+
+secret = Path(sys.argv[1]).read_bytes().strip()
+state = Path(sys.argv[2])
+canary = (state / "canary").read_bytes().strip()
+if len(secret) < 8 or len(canary) < 8:
+    raise SystemExit("secret or canary too short")
+scans = matches = canary_seen = 0
+register_seen = False
+while not (state / "stop").exists():
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit() or entry.name == str(os.getpid()):
+            continue
+        try:
+            data = (Path(entry.path) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if secret in data:
+            matches += 1
+        if canary in data:
+            canary_seen += 1
+        if b"gitlab-runner\0register" in data:
+            register_seen = True
+    scans += 1
+    time.sleep(0.02)
+(state / "result.json").write_text(json.dumps(
+    {"scans": scans, "canary_seen": canary_seen, "register_seen": register_seen, "cmdline_matches": matches}))
+PY
+    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; head -c 18 /dev/urandom | base64 | tr -d /+= > $state/canary; nohup python3 $state/scan.py /var/lib/lab/secrets/$secret $state >$state/log 2>&1 &'"
+    # The canary process outlives several scans; its argument is the random value, not the secret.
+    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'c=\$(cat $state/canary); nohup sh -c \"sleep 2\" \"lab-canary-\$c\" >/dev/null 2>&1 &'"
+    echo "cmdline watch started"
+    ;;
+  stop)
+    "$LAB_SH" ssh "$LAB_VM" "sudo touch $state/stop"
+    for _ in $(seq 50); do
+      if result=$("$LAB_SH" ssh "$LAB_VM" "sudo cat $state/result.json" 2>/dev/null); then
+        python3 - "$result" <<'PY'
+import json
+import sys
+
+r = json.loads(sys.argv[1])
+print(f"scans: {r['scans']}; canary seen: {r['canary_seen'] > 0}; register seen: {r['register_seen']}; "
+      f"secret in command lines: {r['cmdline_matches']}")
+ok = r["scans"] > 0 and r["canary_seen"] > 0 and r["register_seen"] and not r["cmdline_matches"]
+sys.exit(0 if ok else 1)
+PY
+        exit
+      fi
+      sleep 0.2
+    done
+    echo "scanner gave no result" >&2
+    "$LAB_SH" ssh "$LAB_VM" "sudo cat $state/log" >&2 || true
+    exit 1
+    ;;
+  *)
+    echo "unknown action: $action" >&2
+    exit 1
+    ;;
+esac

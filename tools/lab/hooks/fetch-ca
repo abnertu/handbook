@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stands in for "get the CA certificate from the GitLab administrator": copies the lab CA
+# certificate (public) from the GitLab VM to the page's VM.
+# Args: path= (default /home/lab/gitlab-ca.crt), owned by the lab account, mode 644.
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+path=${LAB_ARG_PATH:-/home/lab/gitlab-ca.crt}
+"$LAB_SH" ssh "$(gitlab_vm)" 'sudo cat /var/lib/lab/gitlab/ca.crt' |
+  "$LAB_SH" ssh "$LAB_VM" "sudo install -m 644 -o lab -g lab /dev/stdin $(printf '%q' "$path")"
+"$LAB_SH" ssh "$LAB_VM" "head -n 1 $(printf '%q' "$path")"

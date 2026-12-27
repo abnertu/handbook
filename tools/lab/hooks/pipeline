@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# web-ui: replaces git push, a new tag, a merge request and "Run pipeline" in the GitLab UI.
+# Commits the .gitlab-ci.yml that a page block wrote (ci=<path> in the page's VM) to the lab
+# project, waits for the pipeline and checks it.
+# Args:
+#   ci=<absolute path>        the file to commit as .gitlab-ci.yml (not with last=yes)
+#   files="repo=/vm/path|..." more files for the same commit
+#   branch=<name>             commit to this branch, created from main (default main)
+#   tag=<name>                check the pipeline of this tag. The tag is created on the commit,
+#                             unless it exists. With last=yes: on the branch's latest commit.
+#   mr=yes                    open a merge request from branch= and check its pipeline
+#   last=yes                  no commit: check the pipeline of the branch's latest commit
+#   again=yes                 with last=yes: start one more pipeline for the ref (source: api)
+#   none=yes                  GitLab must create no pipeline
+#   status=                   wanted status (default success) of the pipeline, or of job=
+#   job=<name>                check that job instead of the pipeline
+#   jobs="name:status|..."    each job is in the pipeline with that status
+#   absent="name|name"        no such job is in the pipeline
+#   trace="line|line"         each line equals a log line without time stamps
+#   until=settled             return once every job is finished or has been pending for 40 s,
+#                             for jobs that no runner takes. Check them with jobs=.
+#   until=running             return once the job runs, for steps that act on a running job
+#   concurrent=yes            all jobs of the pipeline overlapped in time
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+args=(pipeline --status "${LAB_ARG_STATUS:-success}" --branch "${LAB_ARG_BRANCH:-main}")
+[[ -n ${LAB_ARG_JOB:-} ]] && args+=(--job "$LAB_ARG_JOB")
+[[ -n ${LAB_ARG_UNTIL:-} ]] && args+=(--until "$LAB_ARG_UNTIL")
+[[ -n ${LAB_ARG_TAG:-} ]] && args+=(--tag "$LAB_ARG_TAG")
+[[ ${LAB_ARG_CONCURRENT:-} == yes ]] && args+=(--concurrent)
+[[ ${LAB_ARG_MR:-} == yes ]] && args+=(--mr)
+[[ ${LAB_ARG_AGAIN:-} == yes ]] && args+=(--again)
+[[ ${LAB_ARG_NONE:-} == yes ]] && args+=(--none)
+
+add_list() { # flag value: one flag for each item between "|"
+  local item items
+  IFS='|' read -ra items <<<"$2"
+  for item in "${items[@]}"; do args+=("$1" "$item"); done
+}
+
+[[ -n ${LAB_ARG_TRACE:-} ]] && add_list --trace "$LAB_ARG_TRACE"
+[[ -n ${LAB_ARG_JOBS:-} ]] && add_list --jobs "$LAB_ARG_JOBS"
+[[ -n ${LAB_ARG_ABSENT:-} ]] && add_list --absent "$LAB_ARG_ABSENT"
+
+if [[ ${LAB_ARG_LAST:-} == yes ]]; then
+  gitlab_call "${args[@]}" --last </dev/null
+  exit
+fi
+
+[[ ${LAB_ARG_AGAIN:-} != yes ]] || {
+  echo "again=yes needs last=yes" >&2; exit 2
+}
+pairs=".gitlab-ci.yml=${LAB_ARG_CI:?ci= is required}"
+[[ -n ${LAB_ARG_FILES:-} ]] && pairs+="|$LAB_ARG_FILES"
+collect='import json, sys
+files = {}
+for pair in sys.argv[1].split("|"):
+    name, _, path = pair.partition("=")
+    files[name] = open(path, encoding="utf-8").read()
+json.dump(files, sys.stdout)'
+"$LAB_SH" ssh "$LAB_VM" "sudo python3 -c $(printf '%q' "$collect") $(printf '%q' "$pairs")" | gitlab_call "${args[@]}"

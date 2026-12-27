@@ -12,3 +12,10 @@ trim_trailing_whitespace = true
 [*.{mjs,svg,ts}]
 indent_style = tab
 max_line_length = 100
+
+# shfmt reads these. They match the options for `sh` blocks in scripts/format-markdown.mjs.
+[*.sh]
+switch_case_indent = true
+
+[tools/lab/hooks/*]
+switch_case_indent = true

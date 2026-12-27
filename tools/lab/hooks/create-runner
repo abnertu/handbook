@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# web-ui: replaces creating a runner in the GitLab UI.
+# Creates a project runner through the API and stores its token as a secret in the page's
+# VM (/var/lib/lab/secrets/<secret>), where stdin=@secret:<secret> reads it.
+# Args: name= (required), tags=a,b, untagged=yes, instance=yes, protected=yes, secret= (default runner-token).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+name=${LAB_ARG_NAME:?name= is required}
+secret=${LAB_ARG_SECRET:-runner-token}
+[[ $secret =~ ^[A-Za-z0-9_.-]+$ ]] || {
+  echo "bad secret name: $secret" >&2; exit 1
+}
+args=(create-runner "$name")
+[[ -n ${LAB_ARG_TAGS:-} ]] && args+=(--tags "$LAB_ARG_TAGS")
+[[ ${LAB_ARG_UNTAGGED:-} == yes ]] && args+=(--untagged)
+[[ ${LAB_ARG_INSTANCE:-} == yes ]] && args+=(--instance)
+[[ ${LAB_ARG_PROTECTED:-} == yes ]] && args+=(--protected)
+gitlab_call "${args[@]}" </dev/null |
+  "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; mkdir -p /var/lib/lab/secrets; cat > /var/lib/lab/secrets/$secret'"
+echo "created runner $name; its token is the secret $secret"

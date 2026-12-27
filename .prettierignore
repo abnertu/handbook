@@ -5,6 +5,13 @@
 *.md
 *.mdx
 
+# Formatted by ruff and scripts/blank-lines.py.
+*.py
+
+# Formatted by shfmt.
+*.sh
+tools/lab/hooks/
+
 # Written by npm.
 package-lock.json
 
@@ -18,6 +25,9 @@ LICENSE-CONTENT
 .gitignore
 .nvmrc
 .prettierignore
+
+# A public key, kept as published.
+*.asc
 
 # Binary images. The coverage check in scripts/lint.mjs exempts the same extensions.
 *.avif

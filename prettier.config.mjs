@@ -7,11 +7,11 @@ export default {
 	printWidth: 100,
 	singleQuote: true,
 	useTabs: true,
-	plugins: ['@prettier/plugin-xml'],
+	plugins: ['@prettier/plugin-xml', 'prettier-plugin-toml'],
 	overrides: [
 		{
 			// npm writes package.json with two spaces, and YAML does not allow tabs.
-			files: ['*.json', '*.yml'],
+			files: ['*.json', '*.toml', '*.yml'],
 			options: { tabWidth: 2, useTabs: false },
 		},
 		{

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# web-ui: replaces deleting a runner in the GitLab UI. Args: name= (required).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+gitlab_call runner "${LAB_ARG_NAME:?name= is required}" delete </dev/null

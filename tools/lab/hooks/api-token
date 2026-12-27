@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# web-ui: replaces creating a project access token (scope api) in the GitLab UI.
+# Stores the token as the secret api-token in the page's VM, where stdin=@secret:api-token
+# reads it. Args: none.
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+gitlab_call api-token </dev/null |
+  "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; mkdir -p /var/lib/lab/secrets; cat > /var/lib/lab/secrets/api-token'"
+echo "created a project access token; it is the secret api-token"

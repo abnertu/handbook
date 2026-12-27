@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# web-ui: replaces project actions in the GitLab UI.
+# Args: do=cancel-pipelines | clear-caches | delete-branch (with branch=) | registry-tags
+# (prints the tags) | delete-registry.
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+action=${LAB_ARG_DO:?do= is required}
+if [[ $action == clear-caches ]]; then
+  # The button has no REST endpoint, so call the service behind it.
+  "$LAB_SH" ssh "$(gitlab_vm)" 'sudo podman exec gitlab gitlab-rails runner '\''p = Project.last; ok = ResetProjectCacheService.new(p, User.find_by_username!("root")).execute; puts "caches cleared, index #{p.reload.jobs_cache_index}" if ok; exit(ok ? 0 : 1)'\' </dev/null
+  exit
+fi
+gitlab_call project "$action" ${LAB_ARG_BRANCH:+--branch "$LAB_ARG_BRANCH"} </dev/null

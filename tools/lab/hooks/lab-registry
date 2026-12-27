@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Replaces a container registry with a public certificate. Turns on the registry of the lab
+# GitLab (http://registry.example.com) and lets the runner's jobs use it: the runner VM's
+# config.toml gets three read-only mounts: for the daemon in docker:dind, for Buildah and for rootless BuildKit.
+# Args: config= (default /srv/gitlab-runner/config/config.toml).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+"$LAB_SH" ssh "$(gitlab_vm)" 'sudo bash -s' <<'VM'
+set -euo pipefail
+if ! grep -q registry.example.com /etc/dnsmasq.d/lab.conf; then
+  echo 'host-record=registry.example.com,192.168.77.10' >>/etc/dnsmasq.d/lab.conf
+  systemctl restart dnsmasq
+  sed -i "s/gitlab_rails\['registry_enabled'\] = false/registry_external_url 'http:\/\/registry.example.com'/" /var/lib/lab/gitlab/gitlab.env
+  systemctl restart lab-gitlab.service
+fi
+ok=0
+for _ in $(seq 180); do
+  site=$(curl -s -o /dev/null -w '%{http_code}' http://gitlab.example.com/users/sign_in || true)
+  registry=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: registry.example.com' http://192.168.77.10/v2/ || true)
+  if [[ $site == 200 && $registry == 401 ]]; then ok=$((ok + 1)); else ok=0; fi
+  ((ok >= 6)) && { echo "registry is ready"; exit 0; }
+  sleep 5
+done
+echo "sign-in page $site, registry $registry" >&2
+exit 1
+VM
+"$LAB_SH" ssh "$LAB_VM" "sudo python3 - $(printf '%q' "${LAB_ARG_CONFIG:-/srv/gitlab-runner/config/config.toml}")" <<'PY'
+import json, pathlib, re, sys
+lab = pathlib.Path("/etc/lab-registry"); lab.mkdir(exist_ok=True)
+(lab / "daemon.json").write_text(json.dumps({"registry-mirrors": ["http://10.0.2.2:22810"],
+    "insecure-registries": ["10.0.2.2:22810", "registry.example.com"], "dns": ["192.168.77.10"]}))
+(lab / "registries.conf").write_text('[[registry]]\nlocation = "registry.example.com"\ninsecure = true\n')
+(lab / "buildkitd.toml").write_text(
+    '[registry."docker.io"]\n  mirrors = ["10.0.2.2:22810"]\n\n'
+    '[registry."10.0.2.2:22810"]\n  http = true\n\n'
+    '[registry."registry.example.com"]\n  http = true\n')
+mounts = [f"{lab}/daemon.json:/etc/docker/daemon.json:ro",
+          f"{lab}/registries.conf:/etc/containers/registries.conf.d/99-lab.conf:ro",
+          f"{lab}/buildkitd.toml:/home/user/.config/buildkit/buildkitd.toml:ro"]
+config = pathlib.Path(sys.argv[1]); text = config.read_text()
+def add(match):
+    volumes = json.loads(match[2]) if match[2].strip() != "[]" else []
+    return match[1] + json.dumps(volumes + [m for m in mounts if m not in volumes])
+text, count = re.subn(r"(?m)^(\s*volumes = )(\[.*\])$", add, text)
+assert count, "no volumes in config.toml"
+config.write_text(text)
+print(f"jobs of {count} runner(s) can use the registry")
+PY
+# The runner checks its config every 3 seconds. The next job must see the new mounts.
+sleep 5

@@ -32,7 +32,7 @@ sidebar:
 | R8 用詞 | 一個概念一個詞，與手冊其他頁一致。 |
 | R9 事實 | 版本，預設值，旗標，行為與數字都能對到執行紀錄，事實來源表或頁面內的官方文件連結。審查者找到一個對不到來源的事實，該頁就不通過。 |
 
-執行紀錄是 lab 工具實機執行一頁後留下的紀錄。事實來源表逐列記載頁面中的一個事實與它的來源網址，供審查者對照。兩者與 lab 工具都放在維護者 checkout 中的 `.blueprints/` 目錄，Git 不追蹤這個目錄，所以不在本 repo 內。
+執行紀錄是 lab 工具實機執行一頁後留下的紀錄。事實來源表逐列記載頁面中的一個事實與它的來源網址，供審查者對照。lab 工具在 `tools/lab/`，主機需要的軟體與用法見 [`tools/lab/README.md`](https://github.com/abnertu/handbook/blob/main/tools/lab/README.md)。執行紀錄留在執行者的主機，事實來源表留在維護者的 checkout，兩者都不在本 repo 內。
 
 下表的原句取自本站的頁面，或描述頁面中的問題。改寫是依準則修改後的寫法。
 
@@ -130,7 +130,12 @@ GitLab Runner 手冊的 `executors/` 是概念頁，說明與比較各種 execut
 
 ## 可執行頁面
 
-`guides/` 與 `labs/` 的指令應在 VM 中實機執行。lab 工具依頁面內的設定在 VM 中執行每個程式碼區塊，留下執行紀錄，再依紀錄寫出驗證區塊。沒有 lab 工具時，驗證區塊使用未實機執行的格式。本節描述的工具行為都是 lab 工具必須符合的規格。
+`guides/` 與 `labs/` 的指令應在 VM 中實機執行。lab 工具依頁面內的設定在 VM 中執行每個程式碼區塊，留下執行紀錄，再依紀錄寫出驗證區塊。不能執行 lab 工具時，驗證區塊使用未實機執行的格式。本節描述的工具行為都是 lab 工具必須符合的規格。執行一頁並寫入驗證區塊:
+
+```sh
+tools/lab/run-page.py run containers/compose/labs/01-web-and-database
+tools/lab/run-page.py --stamp containers/compose/labs/01-web-and-database
+```
 
 ### 驗證區塊
 
@@ -167,7 +172,9 @@ lab:
 
 - `requires` 的頁面在同一個環境依序執行，但略過它們 "清理" 一節的區塊。執行紀錄保存每個前置頁面的程式碼區塊，指示與 `lab` 設定的雜湊。前置頁面的程式碼區塊，指示或 `lab` 設定改了，本頁就要重跑。
 - `requires` 的頁面的 `env` 必須與本頁相同，否則 lab 工具不執行本頁。
-- `env: host` 在主機上執行全部的區塊，不使用 VM。只在虛擬化手冊使用它。lab 工具以目前的帳號，在頁面自己的目錄中執行，`HOME` 指向其下的空目錄。lab 工具只在記憶體上限 8 GiB 以下的 systemd scope 中執行這種頁面。區塊在引號外使用 `sudo` 時，lab 工具不執行這一頁。在主機執行的其他 `sudo` 以結束碼 126 失敗，經 `ssh` 在 guest 執行的 `sudo` 不受影響。
+- `env: host` 在主機上執行全部的區塊，不使用 VM。只在虛擬化手冊使用它。lab 工具以目前的帳號執行，只在記憶體上限 8 GiB 以下的 systemd scope 中執行這種頁面。快取 VM 仍然啟動，供 guest 下載套件與映像檔。
+- `env: host` 的頁面有自己的目錄，`HOME` 是其下的 `home/`，開始時只有空的 `.ssh/`。`PATH` 的第一個目錄是其下的 `bin/`，其中的 `ssh` 與 `scp` 以 `-F` 只讀頁面目錄的 `ssh_config`，不讀使用者與系統的 SSH 設定。這個檔案把 `UserKnownHostsFile` 設為頁面的 `HOME` 下的檔案，並設定 `GlobalKnownHostsFile /dev/null`，`IdentityAgent none`，`IdentitiesOnly yes`，`BatchMode yes`，`ControlMaster no`，`ControlPath none`，`ForwardAgent no` 與 `ConnectTimeout 10`。所以區塊不能使用 SSH agent，也不能輸入密碼。
+- `env: host` 的區塊在引號外使用 `sudo`，包括 `/usr/bin/sudo` 這種路徑時，lab 工具不執行這一頁。引號內的 `sudo` 在主機執行時，`bin/sudo` 以結束碼 126 失敗。經 `ssh` 在 guest 執行的 `sudo` 不受影響。
 - 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。
 
 ### 區塊指示
@@ -200,7 +207,8 @@ lab:
 
 - 指令區塊後緊接的 `text` 區塊是預期輸出。lab 工具依序確認每一行都等於實際輸出中的一整行，比對前把連續的空白視為一個。
 - 預期輸出中的 `…` 代表省略的文字，例如 `Verifying runner... is valid …`。會變動的值以 `…` 省略，或不寫進預期輸出。正文要說明 `…` 的意思。
-- VM 中同一個帳號的區塊共用 shell 的狀態: 工作目錄，變數與函式保留到下一個區塊。shell 選項，alias 與 `OLDPWD` 不保留。沒有 `stdin=` 時，區塊的 stdin 是空的。`env: host` 的區塊也是如此。
+- VM 中同一個帳號的區塊共用 shell 的狀態: 工作目錄，變數與函式保留到下一個區塊。shell 選項，alias，唯讀變數，`umask`，`trap`，`IFS`，`PS1`，`OLDPWD`，`OPTIND`，`RANDOM` 的種子與 `SECONDS` 的計時不保留。背景行程在區塊結束後繼續執行，但下一個區塊的 `jobs`，`fg` 與 `wait` 找不到它，所以要用到它的 PID 時，先把 `$!` 存進變數。`EXIT` 的 `trap` 在它所在的區塊結束時就執行。沒有 `stdin=` 時，區塊的 stdin 是空的。`env: host` 的區塊也是如此。
+- 跨行的指令是一個指令，有一個結束碼，例如以 `\` 接續的行，`if` 與函式。heredoc 從第一行到結束標記也是一個指令。
 - `at=container:` 區塊的每一行指令在容器中各自以 `sh -c` 執行，不保留工作目錄與變數。這類區塊的 `file=` 相對路徑以容器的工作目錄為準。
 - `at=container:` 區塊的 `as=` 是擁有容器的 VM 帳號。lab 工具以這個帳號執行 `podman exec`，找不到容器時以 root 執行 `docker exec`。容器內的使用者不變。
 - 每個帶 `title` 的區塊都要有 `file=` 或 `show=`。
@@ -283,6 +291,12 @@ npm run lint
 npm run build
 ```
 
-`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML 與 SVG 檔案的格式。`npm run lint` 依序執行 token，私鑰與個人家目錄的掃描，`astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
+`npm run format` 修正 Markdown，MDX，JavaScript，TypeScript，JSON，YAML，TOML，SVG，Python 與 shell 檔案的格式。`npm run lint` 依序執行 token，私鑰與個人家目錄的掃描，`astro sync`，格式檢查，型別檢查，ESLint，remark-lint，程式碼區塊檢查，SVG 的 XML 檢查，Python 檔案的 ruff 與空行檢查，shell 檔案的 ShellCheck，actionlint，`npm run lint:prose` 的檢查與 linter 覆蓋檢查。它列出每個問題的檔案，能定位到行時也列出行號。覆蓋檢查在有檔案沒有 linter 時失敗。
 
-`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`，Podman 的 `quadlet` 與 Nix 的 `nix-instantiate`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint，actionlint 與 nixfmt。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。
+`npm test` 與 `npm run lint` 只能在 Linux x86_64 上執行，並需要主機的 `systemd-analyze`，Podman 的 `quadlet`，Nix 的 `nix-instantiate` 與 `python3`。linter 在 `/usr/lib/podman/` 與 `/usr/libexec/podman/` 找 `quadlet`，Podman 裝在其他位置時，把 `HANDBOOK_QUADLET` 設為它的路徑。`quadlet` 沒有固定版本，不同版本的 Podman 接受的 Quadlet 鍵可能不同，以 CI 的結果為準。第一次執行時，它們從 GitHub release 下載固定版本的 ShellCheck，hadolint，actionlint，nixfmt，ruff 與 shfmt。只檢查標點，空格與禁用語時，執行 `npm run lint:prose`。
+
+修改 `tools/lab/` 時，另外執行不需要 VM 的測試:
+
+```sh
+systemd-run --user --scope -p MemoryMax=8G tools/lab/test-lab.sh
+```

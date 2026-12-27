@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Gives a page about pipelines the runner that its prerequisites name: a project runner with the
+# Docker executor, untagged jobs and four slots. The manager uses the VM's root Podman socket,
+# because the VM is disposable. Args: tags=a,b (optional), name= (default lab-runner).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+name=${LAB_ARG_NAME:-lab-runner}
+[[ $name =~ ^[A-Za-z0-9_.-]+$ ]] || {
+  echo "bad runner name: $name" >&2; exit 1
+}
+args=(create-runner "$name" --untagged)
+[[ -n ${LAB_ARG_TAGS:-} ]] && args+=(--tags "$LAB_ARG_TAGS")
+gitlab_call "${args[@]}" </dev/null |
+  "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; mkdir -p /var/lib/lab/secrets; cat > /var/lib/lab/secrets/$name'"
+"$LAB_SH" ssh "$LAB_VM" "sudo bash -s $(printf '%q' "$name")" <<'VM'
+set -euo pipefail
+name=$1
+umask 077
+mkdir -p /srv/lab-runner
+cat >/srv/lab-runner/config.toml <<EOF
+concurrent = 4
+check_interval = 1
+
+[[runners]]
+  name = "$name"
+  url = "http://gitlab.example.com"
+  token = "$(cat "/var/lib/lab/secrets/$name")"
+  executor = "docker"
+
+  [runners.docker]
+    image = "docker.io/library/alpine:3.22"
+    pull_policy = "if-not-present"
+    dns = ["192.168.77.10"]
+    volumes = ["/cache"]
+EOF
+systemctl enable --quiet --now podman.socket
+podman run --quiet --detach --name lab-runner --network host \
+  --volume /srv/lab-runner:/etc/gitlab-runner \
+  --volume /run/podman/podman.sock:/var/run/docker.sock \
+  docker.io/gitlab/gitlab-runner:v19.5.3 >/dev/null
+for _ in $(seq 30); do
+  podman exec lab-runner gitlab-runner verify >/dev/null 2>&1 && { echo "runner $name is ready"; exit 0; }
+  sleep 2
+done
+podman logs --tail 20 lab-runner >&2
+exit 1
+VM

@@ -59,7 +59,9 @@ npm run lint
 npm run build
 ```
 
-`npm test` and `npm run lint` run on Linux x86_64 only. They need `systemd-analyze`, Podman's `quadlet` and Nix's `nix-instantiate` on the host. They download the pinned ShellCheck, hadolint, actionlint and nixfmt on first use. The linter looks for `quadlet` in `/usr/lib/podman/` and `/usr/libexec/podman/`. Set `HANDBOOK_QUADLET` to its path when Podman is installed elsewhere. `quadlet` is not pinned, so Podman versions can accept different Quadlet keys. The result in CI decides.
+[tools/lab/README.md](tools/lab/README.md) describes the tool that runs the commands of a page in disposable VMs.
+
+`npm test` and `npm run lint` run on Linux x86_64 only. They need `systemd-analyze`, Podman's `quadlet`, Nix's `nix-instantiate` and `python3` on the host. They download the pinned ShellCheck, hadolint, actionlint, nixfmt, ruff and shfmt on first use. The linter looks for `quadlet` in `/usr/lib/podman/` and `/usr/libexec/podman/`. Set `HANDBOOK_QUADLET` to its path when Podman is installed elsewhere. `quadlet` is not pinned, so Podman versions can accept different Quadlet keys. The result in CI decides.
 
 ## Content
 

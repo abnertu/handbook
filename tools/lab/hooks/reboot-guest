@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Reboots the page's VM (or LAB_ARG_VM) and waits for SSH. The overlay keeps its changes.
+set -euo pipefail
+vm=${LAB_ARG_VM:-$LAB_VM}
+if [[ ${HANDBOOK_LAB_BACKEND:-vm} == local ]]; then
+  echo "local backend: reboot of $vm skipped"
+  exit 0
+fi
+"$LAB_SH" reboot "$vm"
+echo "rebooted $vm"

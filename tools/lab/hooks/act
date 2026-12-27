@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Runs a GitHub Actions workflow that a page block wrote with act (nektos/act), in a temporary
+# Git repository in the page's VM. act is not GitHub's runner: checkout copies the directory,
+# and permissions, environments and caches differ.
+# Args: workflow=<absolute path in the VM> (required), event= (default push), tag=<name> (the push is of this
+# tag), files="repo=/vm/path|...", job=<id>, status=success|failed (default success),
+# failed-step="Name" (with status=failed: exactly this step fails),
+# trace="line|line" (each equals an output line of a step), absent="job|job" (these jobs did not run).
+set -euo pipefail
+V=0.2.99
+SHA=244abf6b011257ae959be907d618a8243863991020190c9107e151b545e32cdd
+IMAGE=docker.io/library/node:24-bookworm-slim
+cache=${HANDBOOK_LAB_DIR:-/var/tmp/handbook-lab}/images/act-$V.tar.gz
+workflow=${LAB_ARG_WORKFLOW:?workflow= is required}
+if [[ ! -f $cache ]]; then
+  curl --fail --location --silent --show-error --retry 3 -o "$cache.part" \
+    "https://github.com/nektos/act/releases/download/v$V/act_Linux_x86_64.tar.gz"
+  mv "$cache.part" "$cache"
+fi
+echo "$SHA  $cache" | sha256sum --check --quiet
+"$LAB_SH" ssh "$LAB_VM" 'sudo tar -xz -C /usr/local/bin act' <"$cache"
+pairs=".github/workflows/${workflow##*/}=$workflow"
+[[ -n ${LAB_ARG_FILES:-} ]] && pairs+="|$LAB_ARG_FILES"
+out=$("$LAB_SH" ssh "$LAB_VM" "sudo bash -s $(printf '%q ' "$pairs" "${LAB_ARG_EVENT:-push}" "${LAB_ARG_TAG:-}" "${LAB_ARG_JOB:-}" "$IMAGE")" <<'VM'
+pairs=$1 event=$2 tag=$3 job=$4 image=$5
+set -euo pipefail
+command -v git >/dev/null || apt-get install -y -q git >/dev/null
+work=$(mktemp -d /var/tmp/act.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+IFS='|' read -ra list <<<"$pairs"
+for pair in "${list[@]}"; do
+  install -D -m 644 "${pair#*=}" "$work/${pair%%=*}"
+done
+cd "$work"
+git init -q -b main
+git -c user.name=lab -c user.email=lab@example.invalid add -A
+git -c user.name=lab -c user.email=lab@example.invalid commit -q -m lab
+git remote add origin https://github.com/example/lab.git
+args=("$event" -P "ubuntu-latest=$image" -P "ubuntu-24.04=$image" --pull=false --rm)
+if [[ -n $tag ]]; then
+  git tag "$tag"
+  printf '{"ref": "refs/tags/%s"}' "$tag" >"$work.json"
+  args+=(-e "$work.json")
+fi
+[[ -n $job ]] && args+=(-j "$job")
+if [[ -S /run/docker.sock ]]; then export DOCKER_HOST=unix:///run/docker.sock
+else systemctl start podman.socket; export DOCKER_HOST=unix:///run/podman/podman.sock; fi
+docker=$(command -v docker || command -v podman)
+"$docker" image inspect "$image" >/dev/null 2>&1 || "$docker" pull -q "$image" >/dev/null
+rc=0
+act "${args[@]}" 2>&1 </dev/null || rc=$?
+rm -f "$work.json"
+echo "act exit $rc"
+VM
+)
+# shellcheck disable=SC2001 # a parameter expansion has no repeated character class
+out=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out")
+rc=${out##*act exit }
+fail=0
+ran=$(sed -nE 's/^\[[^]]*\/([^]]+)\] .*(Job (succeeded|failed)).*/\1: \2/p' <<<"$out" | sed 's/ *: /: /')
+printf '%s\n' "$ran"
+want=${LAB_ARG_STATUS:-success}
+if [[ ($want == success && $rc != 0) || ($want == failed && $rc == 0) ]]; then
+  echo "act exit $rc, wanted $want"
+  fail=1
+fi
+if [[ -n ${LAB_ARG_FAILED_STEP:-} ]]; then
+  broken=$(sed -nE 's/^\[[^]]*\] .*Failure - Main (.*) \[[^]]*\]$/\1/p' <<<"$out")
+  if [[ $broken == "$LAB_ARG_FAILED_STEP" ]]; then
+    echo "only failed step: $broken"
+  else
+    echo "failed steps: ${broken:-none}, wanted $LAB_ARG_FAILED_STEP"
+    fail=1
+  fi
+fi
+[[ -n $ran ]] || {
+  echo "no job ran"
+  fail=1
+}
+lines=$(sed -nE 's/^\[[^]]*\] +\| ?//p' <<<"$out")
+IFS='|' read -ra traces <<<"${LAB_ARG_TRACE:-}"
+for line in "${traces[@]}"; do
+  if grep -qxF -- "$line" <<<"$lines"; then echo "trace found: $line"; else
+    echo "trace missing: $line"
+    fail=1
+  fi
+done
+IFS='|' read -ra gone <<<"${LAB_ARG_ABSENT:-}"
+for name in "${gone[@]}"; do
+  if grep -qE "^${name}(-[0-9]+)?: " <<<"$ran"; then
+    echo "job $name ran"
+    fail=1
+  else echo "job $name absent"; fi
+done
+((fail == 0)) || tail -30 <<<"$out"
+exit "$fail"

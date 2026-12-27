@@ -1,0 +1,1250 @@
+#!/usr/bin/env bash
+# Tests of the lab tools. Fixture pages live in a temporary Git repo, so hashes and
+# `git show HEAD:` behave as in the handbook.
+#   test-lab.sh          cases that need no VM (local backend)
+#   test-lab.sh --vm     also an end-to-end run in the plain VM
+#   test-lab.sh --cache  the cache serves a pull and an apt install while it is offline
+# shellcheck disable=SC2016 # the fixture pages hold shell code that only the tool runs
+# shellcheck disable=SC2329 # outcome calls functions by name
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+MODE=${1:-}
+RUN=(python3 "$HERE/run-page.py")
+FAILED=0
+RESULTS=()
+
+result() { # name expected actual
+  local mark=ok
+  [[ $2 == "$3" ]] || {
+    mark=MISMATCH
+    FAILED=1
+  }
+  RESULTS+=("$(printf '%-9s %-58s expected=%-5s actual=%s' "$mark" "$1" "$2" "$3")")
+}
+
+outcome() { "$@" >"$TMP/last.log" 2>&1 && echo pass || echo fail; }
+
+cleanup() {
+  [[ -n ${KEEP:-} ]] && echo "kept $TMP" && return
+  rm -rf "$TMP"
+}
+
+# Without a directory, the git commands below would change the repository of the caller.
+TMP=$(mktemp -d /var/tmp/handbook-lab-test.XXXXXX) && [[ -d $TMP ]] || exit 1
+trap cleanup EXIT
+LAB_DIR=$(realpath -m -- "${HANDBOOK_LAB_DIR:-/var/tmp/handbook-lab}")
+# The space proves that each path is quoted.
+STATE="$TMP/lab state"
+export HANDBOOK_ROOT=$TMP HANDBOOK_LAB_DIR=$STATE HANDBOOK_LAB_ALLOW_LOCAL=1
+VERDICT=(python3 "$HERE/verdict.py" --pages-dir "$TMP/plan/pages" --reviews-dir "$TMP/plan/reviews")
+C=$TMP/src/content/docs/zh-tw
+# The host profile runs only under a memory limit, so without one its cases would fail.
+if [[ $(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max" 2>/dev/null || echo max) == max ]]; then
+  echo "run the suite with a memory limit: systemd-run --user --scope -p MemoryMax=8G $0 $*" >&2
+  exit 2
+fi
+mkdir -p "$C/fx/guides" "$TMP/plan/pages" "$TMP/plan/reviews"
+fixture_git() { git -C "${TMP:?}" "$@"; }
+fixture_git init -q
+fixture_git config user.email lab@example.test
+fixture_git config user.name lab
+
+commit() { fixture_git add -A src && fixture_git commit -q -m "$1"; }
+undo() { fixture_git reset -q --hard HEAD~1; }
+list() { # code rows...
+  local code=$1; shift
+  printf 'path\ttype\tbatch\tmethod\tstatus\n' >"$TMP/plan/pages/$code.tsv"
+  printf '%s\n' "$@" >>"$TMP/plan/pages/$code.tsv"
+}
+review() { # code page
+  local hash
+  hash=$("${RUN[@]}" --hash "$C/$2.mdx" | awk '/^body/{print $2}')
+  printf '%s.mdx\t%s\t1\tpass\tpass\tpass\tpass\tpass\tpass\tpass\tpass\tpass\ttest\t2026-01-01\n' "$2" "$hash" \
+    >>"$TMP/plan/reviews/$1.tsv"
+}
+
+# ---------------------------------------------------------------- local fixtures
+cat >"$C/fx/guides/base.mdx" <<'EOF'
+---
+title: 前置頁
+description: fixture
+lab:
+  env: plain
+---
+
+建立前置檔案:
+
+```sh
+mkdir -p ~/fx
+echo base-ready > ~/fx/base.txt
+```
+
+## 清理
+
+```sh
+rm -rf ~/fx
+```
+EOF
+
+cat >"$C/fx/guides/good.mdx" <<'EOF'
+---
+title: 好頁面
+description: fixture
+lab:
+  env: plain
+  versions: [bash]
+  requires:
+    - fx/guides/base
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+前置頁的檔案還在:
+
+```sh
+cat ~/fx/base.txt
+```
+
+```text
+base-ready
+```
+
+<Steps>
+
+1. 進入目錄並設定變數:
+
+   ```sh
+   cd ~/fx
+   NAME=fixture
+   ```
+
+2. 寫入設定檔:
+
+   {/* lab: file=app.conf */}
+   ```ini title="app.conf"
+   name = fixture
+   ```
+
+3. 讀取它:
+
+   ```sh
+   cat app.conf
+   echo "name=$NAME"
+   ```
+
+   ```text
+   name = fixture
+   name=fixture
+   ```
+
+</Steps>
+
+<Tabs>
+<TabItem label="Debian">
+
+```sh
+echo debian
+```
+
+</TabItem>
+<TabItem label="Fedora">
+
+{/* lab: skip=other-distro */}
+```sh
+echo fedora
+```
+
+</TabItem>
+</Tabs>
+
+讀者自訂的網址:
+
+{/* lab: replace="https://gitlab.example.com http://gitlab.lab.test 192.0.2.53 10.0.2.3" */}
+```sh
+echo "url=https://gitlab.example.com dns=192.0.2.53"
+```
+
+```text
+url=https://gitlab.example.com dns=192.0.2.53
+```
+
+錯誤訊息:
+
+{/* lab: exit=nonzero */}
+```sh
+ls /nonexistent-fixture
+```
+
+```text
+ls: cannot access '/nonexistent-fixture': No such file or directory
+```
+
+{/* lab: hook=reboot-guest */}
+
+## 清理
+
+```sh
+rm -rf ~/fx
+```
+EOF
+
+variant() { # name sed-expression
+  sed "$2" "$C/fx/guides/good.mdx" >"$C/fx/guides/$1.mdx"
+}
+variant bad-expect 's/^   name=fixture$/   name=wrong/'
+variant partial-expect 's/^   name=fixture$/   name=fix/'
+variant elided-expect 's/^   name=fixture$/   name=…ture/'
+python3 - "$C/fx/guides/ansi-expect.mdx" "$C/fx/guides/good.mdx" <<'EOF'
+import sys
+text = open(sys.argv[2]).read()
+text = text.replace('   echo "name=$NAME"\n', "   printf 'name=%s\\033[0m\\n' \"$NAME\"\n")
+open(sys.argv[1], "w").write(text)
+EOF
+variant unread 's/^   cat app.conf$/   true/; /^   name = fixture$/d'
+variant no-file 's|^   {/\* lab: file=app.conf \*/}$||'
+variant blank-after-directive 's|^   {/\* lab: file=app.conf \*/}$|&\n|'
+variant two-blanks-after-directive 's|^   {/\* lab: file=app.conf \*/}$|&\n\n|'
+variant bad-replace 's|^echo "url=https://gitlab.example.com dns=192.0.2.53"$|echo "url=https://other.example.com dns=192.0.2.53"|'
+python3 - "$C/fx/guides/skips.mdx" "$C/fx/guides/good.mdx" <<'EOF'
+import sys
+text = open(sys.argv[2]).read()
+text = text.replace("```sh\necho debian\n```", "{/* lab: skip=alternative */}\n```sh\necho debian\n```")
+text = text.replace("{/* lab: exit=nonzero */}\n```sh", "{/* lab: exit=nonzero skip=destructive */}\n```sh")
+open(sys.argv[1], "w").write(text)
+EOF
+python3 - "$C/fx/guides/distro.mdx" "$C/fx/guides/good.mdx" <<'EOF'
+import sys
+text = open(sys.argv[2]).read()
+text = text.replace("```sh\necho debian\n```", "{/* lab: distro=debian */}\n```sh\necho debian\n```\n\n{/* lab: distro=arch */}\n```sh\necho arch\n```")
+open(sys.argv[1], "w").write(text)
+EOF
+variant bad-distro 's|^{/\* lab: skip=other-distro \*/}$|{/* lab: distro=fedora */}|'
+python3 - "$C/fx/guides/rewrite.mdx" "$C/fx/guides/good.mdx" <<'EOF'
+import sys
+text = open(sys.argv[2]).read()
+block = '   {/* lab: file=app.conf */}\n   ```ini title="app.conf"\n   name = fixture\n   ```\n'
+assert block in text
+text = text.replace(block, block.replace("name = fixture", "name = draft") + "\n" + block)
+open(sys.argv[1], "w").write(text)
+EOF
+python3 - "$C/fx/guides/replaced.mdx" "$C/fx/guides/good.mdx" "$C/fx/guides/replaced-read.mdx" <<'EOF'
+import sys
+text = open(sys.argv[2]).read()
+old = '   ```sh\n   cat app.conf\n   echo "name=$NAME"\n   ```\n'
+assert old in text
+new = '   ```sh\n   printf \'name = fixture\\n\' >app.conf\n   echo "name=$NAME"\n   ```\n'
+text = text.replace(old, new).replace("   name = fixture\n   name=fixture\n", "   name=fixture\n")
+open(sys.argv[1], "w").write(text)
+if len(sys.argv) > 3:
+    # A later block reads the replaced file.
+    assert "```sh\necho debian\n```" in text
+    text = text.replace("```sh\necho debian\n```", "```sh\necho debian\ncat app.conf\n```")
+    open(sys.argv[3], "w").write(text)
+EOF
+cat >"$C/fx/guides/compose-files.mdx" <<'EOF'
+---
+title: Compose 檔案
+description: fixture
+lab:
+  env: plain
+---
+
+{/* lab: file=compose.yaml */}
+
+```yaml title="compose.yaml"
+services: {}
+```
+
+{/* lab: file=compose.override.yaml */}
+
+```yaml title="compose.override.yaml"
+services: {}
+```
+
+{/* lab: id=up-a */}
+
+```sh
+cat compose.yaml compose.override.yaml >/dev/null
+compose() { :; }
+compose -f compose.yaml up
+```
+EOF
+cat >"$C/fx/guides/compose-more.mdx" <<'EOF'
+---
+title: 更多 Compose 檔案
+description: fixture
+lab:
+  env: plain
+---
+
+```sh
+mkdir -p sub other
+```
+
+{/* lab: file=sub/compose.yaml check=compose-config */}
+
+```yaml title="sub/compose.yaml"
+services:
+  b:
+    image: docker.io/library/alpine:3.25
+```
+
+{/* lab: file=compose.yaml check=compose-config */}
+
+```yaml title="compose.yaml"
+include:
+  - sub/compose.yaml
+services:
+  a:
+    image: docker.io/library/alpine:3.25
+```
+
+{/* lab: file=prod.yml check=compose-config */}
+
+```yaml title="prod.yml"
+services:
+  a:
+    image: docker.io/library/alpine:3.25
+```
+
+{/* lab: file=other/compose.yaml */}
+
+```yaml title="other/compose.yaml"
+services: {}
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+cat other/compose.yaml >/dev/null
+compose() { [ "$2" = compose.yaml ]; }
+compose -f compose.yaml up
+compose -f other/compose.yaml up
+```
+EOF
+sed 's/^include:$/x-include:/' "$C/fx/guides/compose-more.mdx" >"$C/fx/guides/compose-noinclude.mdx"
+cat >"$C/fx/guides/host.mdx" <<'EOF'
+---
+title: 主機
+description: fixture
+lab:
+  env: host
+---
+
+```sh
+test "$HOME" != "$(getent passwd "$(id -un)" | cut -d: -f6)" && echo own-home
+env | grep -c SSH_AUTH_SOCK || true
+ssh -G 192.0.2.1 | grep '^userknownhostsfile'
+s=su
+command -v "${s}do"
+"${s}do" true; echo "rc=$?"
+```
+
+```text
+own-home
+0
+userknownhostsfile …/home/.ssh/known_hosts
+…/bin/sudo
+sudo is not available in the host profile
+rc=126
+```
+EOF
+sed 's/^"${s}do" true; echo "rc=$?"$/sudo true/' "$C/fx/guides/host.mdx" >"$C/fx/guides/host-sudo.mdx"
+cat >"$C/fx/guides/host-leftover.mdx" <<'EOF'
+---
+title: 留下 QEMU
+description: fixture
+lab:
+  env: host
+---
+
+```sh
+cp /usr/bin/bash ./qemu-system-x86_64
+"$PWD/qemu-system-x86_64" -c 'read -rt 300 _ <> <(:)' >/dev/null 2>&1 &
+```
+EOF
+cat >"$C/fx/guides/host-leftover-relative.mdx" <<'EOF'
+---
+title: 留下 QEMU，相對路徑
+description: fixture
+lab:
+  env: host
+---
+
+```sh
+cp /usr/bin/bash ./qemu-system-x86_64
+./qemu-system-x86_64 -c 'read -rt 300 _ <> <(:)' >/dev/null 2>&1 &
+```
+EOF
+cat >"$C/fx/guides/numbers.mdx" <<'EOF'
+---
+title: 數字
+description: fixture
+lab:
+  env: host
+---
+
+{/* lab: id=m1 */}
+
+```sh
+printf 'kvm: boot 6 s, run 12.5 s\ntcg: boot 16 s, run 250.0 s\n'
+```
+
+{/* lab: id=m2 */}
+
+```sh
+echo "ratio 20.0"
+```
+
+{/* lab: numbers=m1 */}
+
+| 模式 | 開機 | 執行 |
+| --- | --- | --- |
+| KVM，qcow2 | 6 | 12.5 |
+| TCG | 16 | 250.0 |
+
+{/* lab: numbers=m2 */}
+
+| 比較 | 比例 |
+| --- | --- |
+| TCG 與 KVM | 20.0 |
+EOF
+sed 's/^{\/\* lab: numbers=m2 \*\/}$/{\/* lab: numbers=m1 *\/}/' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-other.mdx"
+sed '0,/^{\/\* lab: numbers=m1 \*\/}$/s//{\/* lab: numbers=m9 *\/}/' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-noid.mdx"
+sed 's/^| TCG 與 KVM | 20.0 |$/| TCG 與 KVM | 20.0 |\n| 差距 | 237.5 |/' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-derived.mdx"
+sed 's/^{\/\* lab: numbers=m2 \*\/}$/{\/* lab: numbers=m2 *\/}\n\nThe table is missing./' "$C/fx/guides/numbers.mdx" | sed '/^| 比較 | 比例 |$/,$d' >"$C/fx/guides/numbers-notable.mdx"
+sed -e 's/^| KVM，qcow2 | 6 | 12.5 |$/| KVM，qcow2 | 6 | 250.0 |/' -e 's/^| TCG | 16 | 250.0 |$/| TCG | 16 | 12.5 |/' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-swapped.mdx"
+sed '/^{\/\* lab: numbers=m2 \*\/}$/d' "$C/fx/guides/numbers.mdx" >"$C/fx/guides/numbers-unmarked.mdx"
+page() { # name block [directive]
+  printf -- '---\ntitle: %s\ndescription: fixture\nlab:\n  env: plain\n---\n\n%s```sh\n%s\n```\n' \
+    "$1" "${3:+{/* lab: $3 */\}$'\n'}" "$2" >"$C/fx/guides/$1.mdx"
+}
+page exit-one false
+page exit-first $'false\ntrue'
+page exit-unmet true exit=nonzero
+page exit-met $'true\nfalse' exit=nonzero
+# The token is made at run time, so no file holds one.
+page leak "echo glrt-$(tr -dc A-Za-z0-9 </dev/urandom | head -c 24)"
+cat >"$C/fx/guides/compose-user.mdx" <<'EOF'
+---
+title: 使用 Compose 檔案的頁面
+description: fixture
+lab:
+  env: plain
+  requires:
+    - fx/guides/compose-files
+---
+
+```sh
+true
+```
+EOF
+commit fixtures
+list fx $'fx/guides/base.mdx\tguide\t1\trun' $'fx/guides/good.mdx\tguide\t1\trun'
+
+export HANDBOOK_LAB_BACKEND=local
+result "local: base page runs" pass "$(outcome "${RUN[@]}" run fx/guides/base)"
+result "local: good page with requires runs" pass "$(outcome "${RUN[@]}" run fx/guides/good)"
+"${RUN[@]}" --stamp fx/guides/base >/dev/null && "${RUN[@]}" --stamp fx/guides/good >/dev/null
+commit stamps
+result "stamp names the skipped block" pass "$(outcome grep -q '略過 1 個區塊' "$C/fx/guides/good.mdx")"
+result "stamp counts the replaced value" pass "$(outcome grep -q '，取代 2 個讀者自訂值，略過' "$C/fx/guides/good.mdx")"
+for n in exit-one exit-first exit-unmet; do
+  result "$n: a wrong exit code fails the run" fail "$(outcome "${RUN[@]}" run "fx/guides/$n")"
+  grep -q '  fx/guides/.*exit codes \[' "$TMP/last.log" || result "  reason names the exit codes" yes no
+done
+result "exit-met: the last command fails as the page says: run passes" pass "$(outcome "${RUN[@]}" run fx/guides/exit-met)"
+"${RUN[@]}" run fx/guides/leak >"$TMP/last.log" 2>&1
+result "a token on the page: run exits 3" 3 "$?"
+result "  no transcript is written" no "$([[ -e $STATE/transcripts/fx__guides__leak ]] && echo yes || echo no)"
+"${RUN[@]}" run fx/guides/exit-met >/dev/null 2>&1 && rm "$STATE/transcripts/fx__guides__exit-met/1.json"
+"${RUN[@]}" run fx/guides/exit-met >/dev/null 2>&1
+result "a new transcript does not overwrite one after a gap" "2.json 3.json" "$(find "$STATE/transcripts/fx__guides__exit-met" -name "*.json" -printf "%f\n" | sort | xargs)"
+result "pages verdict on the stamped pages" pass "$(outcome "${VERDICT[@]}" pages fx)"
+mkdir -p "$C/fx/concepts"
+cat >"$C/fx/concepts/idea.mdx" <<'EOF'
+---
+title: 不執行的概念頁
+description: fixture
+---
+
+{/* lab: parse=expr */}
+
+```nix
+{ a = 1; }
+```
+EOF
+commit concept
+list fx $'fx/guides/base.mdx\tguide\t1\trun' $'fx/guides/good.mdx\tguide\t1\trun' $'fx/concepts/idea.mdx\tconcept\t1\tnone'
+result "page without a run and a parsed nix block: pages verdict passes" pass "$(outcome "${VERDICT[@]}" pages fx)"
+undo
+list fx $'fx/guides/base.mdx\tguide\t1\trun' $'fx/guides/good.mdx\tguide\t1\trun'
+review fx fx/guides/base
+review fx fx/guides/good
+result "reviews verdict on the reviewed pages" pass "$(outcome "${VERDICT[@]}" reviews fx)"
+
+sed -i 's/^錯誤訊息:$/指令失敗時的錯誤訊息:/' "$C/fx/guides/good.mdx"
+commit prose
+result "prose change: pages verdict still passes" pass "$(outcome "${VERDICT[@]}" pages fx)"
+result "prose change: reviews verdict fails" fail "$(outcome "${VERDICT[@]}" reviews fx)"
+undo
+
+sed -i 's/^echo debian$/echo debian-changed/' "$C/fx/guides/good.mdx"
+commit code
+result "code block changed after the run" fail "$(outcome "${VERDICT[@]}" pages fx)"
+grep -q 'code blocks changed' "$TMP/last.log" || result "  reason names the code change" yes no
+undo
+
+sed -i 's/^echo base-ready > ~\/fx\/base.txt$/echo base-ready >> ~\/fx\/base.txt/' "$C/fx/guides/base.mdx"
+commit prereq
+result "prerequisite code block changed" fail "$(outcome "${VERDICT[@]}" pages fx)"
+grep -q 'prerequisites changed' "$TMP/last.log" || result "  reason names the prerequisite" yes no
+undo
+
+sed -i 's/，20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\(，\|$\)/，1999-01-01\1/' "$C/fx/guides/good.mdx"
+commit stamp
+result "verification block differs from the transcript" fail "$(outcome "${VERDICT[@]}" pages fx)"
+undo
+
+mv "$STATE/transcripts/scans.tsv" "$TMP/scans.tsv"
+result "transcript without a scan record" fail "$(outcome "${VERDICT[@]}" pages fx)"
+mv "$TMP/scans.tsv" "$STATE/transcripts/scans.tsv"
+
+result "expected output differs: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/bad-expect)"
+result "expected line is only part of an output line: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/partial-expect)"
+result "expected line with … for omitted text: run passes" pass "$(outcome "${RUN[@]}" run fx/guides/elided-expect)"
+result "output line with a color reset code matches its expected line" pass "$(outcome "${RUN[@]}" run fx/guides/ansi-expect)"
+list fx-expect $'fx/guides/base.mdx\tguide\t1\trun' $'fx/guides/bad-expect.mdx\tguide\t1\trun'
+result "expected output differs: pages verdict fails" fail "$(outcome "${VERDICT[@]}" pages fx-expect)"
+result "written file never read: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/unread)"
+grep -q 'never read' "$TMP/last.log" || result "  reason names the unread file" yes no
+result "titled block without file=: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/no-file)"
+result "one blank line after a directive: run passes" pass "$(outcome "${RUN[@]}" run fx/guides/blank-after-directive)"
+result "two blank lines after a directive: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/two-blanks-after-directive)"
+list fx-nofile $'fx/guides/no-file.mdx\tguide\t1\trun'
+result "titled block without file=: pages verdict fails" fail "$(outcome "${VERDICT[@]}" pages fx-nofile)"
+result "each file: written file read by a later command passes" pass \
+  "$(outcome "${VERDICT[@]}" units fx --each-file 'app.*' --followed-by 'cat app\.conf')"
+result "each file: no later matching command fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx --each-file 'app.*' --followed-by 'compose up')"
+grep -q 'line [0-9]*: app.conf has no later passing' "$TMP/last.log" || result "  reason names the file" yes no
+result "each file: no file matches the glob fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx --each-file 'compose*.yaml' --followed-by 'compose up')"
+result "rewritten file whose earlier version was never read: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/rewrite)"
+grep -q 'written at line [0-9]* was never read' "$TMP/last.log" || result "  reason names the unread version" yes no
+result "file replaced by a command that names it, never read: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/replaced)"
+grep -q 'file .*app.conf was never read (replaced)' "$TMP/last.log" || result "  reason names the replaced file" yes no
+list fx-compose $'fx/guides/compose-files.mdx\tguide\t1\trun' $'fx/guides/compose-user.mdx\tguide\t1\trun'
+result "compose fixture runs" pass "$(outcome "${RUN[@]}" run fx/guides/compose-files)"
+result "compose user fixture runs" pass "$(outcome "${RUN[@]}" run fx/guides/compose-user)"
+result "each file --compose: a file that no matching line loads fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx-compose --each-file 'compose*.yaml' --followed-by 'compose( -f \S+)* up' --compose)"
+grep -q 'compose.override.yaml has no later passing .* that loads it' "$TMP/last.log" || result "  reason names the override file" yes no
+result "each file --compose: the file that -f names passes" pass \
+  "$(outcome "${VERDICT[@]}" units fx-compose --each-file 'compose.yaml' --followed-by 'compose( -f \S+)* up' --compose)"
+result "each file --check: a file without that check fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx-compose --each-file 'compose.yaml' --followed-by 'compose( -f \S+)* up' --check compose-config)"
+grep -q 'has no check=compose-config' "$TMP/last.log" || result "  reason names the check" yes no
+result "require --page --compose-loads: the page's unit loads the file" pass \
+  "$(outcome "${VERDICT[@]}" units fx-compose --require up-a --page fx/guides/compose-files --compose-loads compose.yaml)"
+result "require --compose-loads: a file that the unit does not load fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx-compose --require up-a --page fx/guides/compose-files --compose-loads other.yaml)"
+result "require --page: a unit of a prerequisite page does not count" fail \
+  "$(outcome "${VERDICT[@]}" units fx-compose --require up-a --page fx/guides/compose-user)"
+result "plan codes separated by commas" pass "$(outcome "${VERDICT[@]}" units fx,fx-compose --require up-a)"
+result "each page: a page without a matching command fails" fail "$(outcome "${VERDICT[@]}" units fx --each-page --followed-by '^cat ')"
+grep -q 'fx/guides/base: no passing command' "$TMP/last.log" || result "  reason names the page" yes no
+result "each page: every page has a matching command" pass "$(outcome "${VERDICT[@]}" units fx --each-page --followed-by '^(cat|mkdir) ')"
+result "each page: --page selects the pages" fail "$(outcome "${VERDICT[@]}" units fx --each-page --page guides/base --followed-by '^cat ')"
+grep -q '1 run pages\|guides/base' "$TMP/last.log" || result "  reason names the selected page" yes no
+result "each page: a glob without a page fails" fail "$(outcome "${VERDICT[@]}" units fx --each-page --page 'none/*' --followed-by '.')"
+result "host: own home, no agent, ssh reads its own config, sudo refused" pass "$(outcome "${RUN[@]}" run fx/guides/host)"
+mkdir -p "$TMP/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+for limit in max $((9 * 1024 ** 3)); do
+  echo "$limit" >"$TMP/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max"
+  result "host: MemoryMax $limit is refused" fail "$(HANDBOOK_LAB_CGROUPS=$TMP/cgroup outcome "${RUN[@]}" run fx/guides/host)"
+  grep -q 'only in a scope with MemoryMax of 8G or less' "$TMP/last.log" || result "  reason names the limit" yes no
+done
+result "host: a block with sudo is refused" fail "$(outcome "${RUN[@]}" run fx/guides/host-sudo)"
+grep -q 'must not use sudo' "$TMP/last.log" || result "  reason names sudo" yes no
+result "host: a QEMU process left running fails the run" fail "$(outcome "${RUN[@]}" run fx/guides/host-leftover)"
+result "host: a QEMU process with only relative paths left running fails the run" fail "$(outcome "${RUN[@]}" run fx/guides/host-leftover-relative)"
+grep -q 'left 1 QEMU process' "$TMP/last.log" || result "  reason names the process" yes no
+result "host: the left process was stopped" no "$(pgrep -f "$STATE/virt/.*qemu-system-x86_64" >/dev/null && echo yes || echo no)"
+mkdir -p "$TMP/realhome/.ssh" && printf 'old\n' >"$TMP/realhome/.ssh/known_hosts"
+printf -- '---\ntitle: 改 known_hosts\ndescription: fixture\nlab:\n  env: host\n---\n\n```sh\necho new >>%s\n```\n' \
+  "$TMP/realhome/.ssh/known_hosts" >"$C/fx/guides/host-known.mdx"
+commit host-known
+result "host: a change to the user's known_hosts fails the run" fail "$(HOME="$TMP/realhome" outcome "${RUN[@]}" run fx/guides/host-known)"
+grep -q 'changed ~/.ssh/known_hosts' "$TMP/last.log" || result "  reason names known_hosts" yes no
+for n in numbers numbers-other numbers-noid numbers-derived numbers-notable numbers-swapped numbers-unmarked; do "${RUN[@]}" run "fx/guides/$n" >/dev/null 2>&1; done
+NUM=(units --numbers-from-transcript --at host)
+result "numbers: each number is in its unit's output" pass "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers.mdx")"
+result "numbers: a number only in another unit's output fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-other.mdx")"
+grep -q '20.0 (比例) is not in the output of m1' "$TMP/last.log" || result "  reason names the number" yes no
+result "numbers: a directive that names no unit fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-noid.mdx")"
+grep -q "no unit 'm9'" "$TMP/last.log" || result "  reason names the unit" yes no
+result "numbers: a derived number that no unit prints fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-derived.mdx")"
+grep -q '237.5 (比例) is not in the output of m2' "$TMP/last.log" || result "  reason names the derived number" yes no
+result "numbers: a directive without a table fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-notable.mdx")"
+grep -q 'numbers=m2 is not followed by a table' "$TMP/last.log" || result "  reason names the directive" yes no
+result "numbers: values swapped between rows fail" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-swapped.mdx")"
+grep -q 'the numbers of this row are not on one output line of m1' "$TMP/last.log" || result "  reason names the row" yes no
+result "numbers: a table with numbers and no directive fails" fail "$(outcome "${VERDICT[@]}" "${NUM[@]}" "$C/fx/guides/numbers-unmarked.mdx")"
+grep -q 'a table with numbers has no numbers= directive' "$TMP/last.log" || result "  reason names the table" yes no
+result "numbers: --at names another place fails" fail "$(outcome "${VERDICT[@]}" units --numbers-from-transcript --at local "$C/fx/guides/numbers.mdx")"
+# A nix page records whether the build sandbox was on. A fake nix stands for the VM's.
+mkdir -p "$TMP/fakebin-on" "$TMP/fakebin-off"
+printf '#!/bin/sh\necho true\n' >"$TMP/fakebin-on/nix"
+printf '#!/bin/sh\necho false\n' >"$TMP/fakebin-off/nix"
+chmod +x "$TMP/fakebin-on/nix" "$TMP/fakebin-off/nix"
+for state in on off; do
+  printf -- '---\ntitle: nix %s\ndescription: fixture\nlab:\n  env: nix\n---\n\n```sh\necho %s\n```\n' "$state" "$state" >"$C/fx/guides/nix-$state.mdx"
+done
+commit nix-facts
+PATH="$TMP/fakebin-on:$PATH" "${RUN[@]}" run fx/guides/nix-on >/dev/null 2>&1
+PATH="$TMP/fakebin-off:$PATH" "${RUN[@]}" run fx/guides/nix-off >/dev/null 2>&1
+list fx-nix-on $'fx/guides/nix-on.mdx\tguide\t1\trun'
+list fx-nix-off $'fx/guides/nix-on.mdx\tguide\t1\trun' $'fx/guides/nix-off.mdx\tguide\t1\trun'
+result "env fact: a page that ran with the sandbox on passes" pass "$(outcome "${VERDICT[@]}" units --env-fact sandbox=true fx-nix-on)"
+result "env fact: a page that ran with the sandbox off fails" fail "$(outcome "${VERDICT[@]}" units --env-fact sandbox=true fx-nix-off)"
+grep -q "fx/guides/nix-off: sandbox is 'false', not 'true'" "$TMP/last.log" || result "  reason names the page and the value" yes no
+result "env fact: a page of another profile records no fact and fails" fail "$(outcome "${VERDICT[@]}" units --env-fact sandbox=true fx)"
+result "replaced file named by a later command: run passes" pass "$(outcome "${RUN[@]}" run fx/guides/replaced-read)"
+"${RUN[@]}" --stamp fx/guides/replaced-read >/dev/null && commit replaced-read
+list fx-replaced $'fx/guides/base.mdx\tguide\t1\trun' $'fx/guides/replaced-read.mdx\tguide\t1\trun'
+result "replaced file named by a later command: pages verdict passes" pass "$(outcome "${VERDICT[@]}" pages fx-replaced)"
+list fx-more $'fx/guides/compose-more.mdx\tguide\t1\trun' $'fx/guides/compose-noinclude.mdx\tguide\t1\trun'
+result "compose-more fixture runs" pass "$(outcome "${RUN[@]}" run fx/guides/compose-more)"
+result "compose-noinclude fixture runs" pass "$(outcome "${RUN[@]}" run fx/guides/compose-noinclude)"
+list fx-more $'fx/guides/compose-more.mdx\tguide\t1\trun'
+"${VERDICT[@]}" units fx-more --each-file 'compose.yaml' --followed-by 'compose( -f \S+)* up' --compose >"$TMP/last.log" 2>&1
+result "each file --compose: an included file passes" no "$(grep -q 'sub/compose.yaml' "$TMP/last.log" && echo yes || echo no)"
+result "each file --compose: a load by a command that failed as expected does not count" yes \
+  "$(grep -q 'other/compose.yaml has no later passing' "$TMP/last.log" && echo yes || echo no)"
+result "each check: a checked file that no command loads fails" fail \
+  "$(outcome "${VERDICT[@]}" units fx-more --each-check compose-config --followed-by 'compose( -f \S+)* (up|config)' --compose)"
+grep -q 'prod.yml has no later passing' "$TMP/last.log" || result "  reason names the checked file" yes no
+list fx-noinclude $'fx/guides/compose-noinclude.mdx\tguide\t1\trun'
+"${VERDICT[@]}" units fx-noinclude --each-file 'compose.yaml' --followed-by 'compose( -f \S+)* up' --compose >"$TMP/last.log" 2>&1
+result "each file --compose: a file that is not included fails" yes \
+  "$(grep -q 'sub/compose.yaml has no later passing' "$TMP/last.log" && echo yes || echo no)"
+result "replace value missing from its block: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/bad-replace)"
+grep -q 'is not in the block' "$TMP/last.log" || result "  reason names the replace value" yes no
+result "over 30% skipped: run fails" fail "$(outcome "${RUN[@]}" run fx/guides/skips)"
+grep -q 'over 30%' "$TMP/last.log" || result "  reason names the skip limit" yes no
+
+# distro= runs a block only on its distribution; run --env picks the profile and keeps its
+# transcript apart from the page's own runs.
+units_of() { # transcript -> "text:result:reason" for the echo debian/arch blocks
+  python3 -c 'import json,sys
+for u in json.load(open(sys.argv[1]))["units"]:
+    if u["text"].strip() in ("echo debian", "echo arch"):
+        print(u["text"].strip().split()[1], u["result"], u.get("reason", ""), sep=":")' "$1"
+}
+D=$STATE/transcripts/fx__guides__distro
+result "distro: page profile runs the debian block" pass "$(outcome "${RUN[@]}" run fx/guides/distro)"
+result "  debian runs, arch is other-distro" "debian:PASS: arch:SKIP:other-distro" "$(units_of "$D/1.json" | xargs)"
+result "distro: run --env parity-manual" pass "$(outcome "${RUN[@]}" run fx/guides/distro --env parity-manual)"
+result "  arch runs, debian is other-distro" "debian:SKIP:other-distro arch:PASS:" "$(units_of "$D/env-parity-manual-1.json" | xargs)"
+result "  env run writes no stamp" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stamp"])' "$D/env-parity-manual-1.json")"
+"${RUN[@]}" --stamp fx/guides/distro >"$TMP/last.log" 2>&1
+result "  stamp still comes from the page's own run" pass "$(outcome grep -q '^實機執行: local，' "$C/fx/guides/distro.mdx")"
+fixture_git checkout -q -- "$C/fx/guides/distro.mdx"
+"${RUN[@]}" --stamp fx/guides/distro >/dev/null 2>&1 && commit distro-stamp
+list fx-env $'fx/guides/distro.mdx\tguide\t1\trun\t\tparity-manual'
+result "listed env run is current: pages verdict passes" pass "$(outcome "${VERDICT[@]}" pages fx-env)"
+mv "$D/env-parity-manual-1.json" "$TMP/env.json"
+result "listed env run missing: pages verdict fails" fail "$(outcome "${VERDICT[@]}" pages fx-env)"
+mv "$TMP/env.json" "$D/env-parity-manual-1.json"
+sed -i 's/^echo arch$/echo arch linux/' "$C/fx/guides/distro.mdx"
+"${RUN[@]}" run fx/guides/distro >/dev/null 2>&1 && "${RUN[@]}" --stamp fx/guides/distro >/dev/null 2>&1 && commit distro-change
+result "code changed after the env run: pages verdict fails" fail "$(outcome "${VERDICT[@]}" pages fx-env)"
+grep -q '(env parity-manual)' "$TMP/last.log" || result "  reason names the env run" yes no
+undo && undo && rm -f "$D/2.json"
+result "unknown distro: run refuses" fail "$(outcome "${RUN[@]}" run fx/guides/bad-distro)"
+grep -q "distro 'fedora'" "$TMP/last.log" || result "  reason names the distro" yes no
+
+# Scans: every file needs a clean ledger row for its current content.
+O=$STATE/observations
+mkdir -p "$O" && echo "plain observation" >"$O/a.txt"
+result "scans: transcripts are recorded" pass "$(outcome "${VERDICT[@]}" scans "$STATE/transcripts")"
+result "scans: unrecorded file fails" fail "$(outcome "${VERDICT[@]}" scans "$O")"
+python3 "$HERE/labscan.py" record "$STATE/transcripts/scans.tsv" n/a "$O/a.txt" >/dev/null
+result "scans: recorded file passes" pass "$(outcome "${VERDICT[@]}" scans "$O")"
+echo "changed" >>"$O/a.txt"
+result "scans: file changed after its record fails" fail "$(outcome "${VERDICT[@]}" scans "$O")"
+printf 'token glrt-%s\n' abcdefghijklmnop >"$O/a.txt"
+python3 "$HERE/labscan.py" record "$STATE/transcripts/scans.tsv" n/a "$O/a.txt" >/dev/null
+result "scans: recorded file with a token fails" fail "$(outcome "${VERDICT[@]}" scans "$O")"
+rm -rf "$O"
+
+# Job logs: time stamps, stream markers, colors and section markers are removed.
+trace_case() {
+  python3 - "$HERE/gitlab" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from labgitlab import normalize_trace
+raw = ("2026-12-14T10:00:00.123456Z 00O Running with gitlab-runner 19.5.3\n"
+       "2026-12-14T10:00:01.000001Z 00O section_start:1765706401:step_script\r\x1b[0K\x1b[0K\x1b[36;1mExecuting \"step_script\" stage of the job script\x1b[0;m\n"
+       "2026-12-14T10:00:01.200000Z 00O \x1b[32;1m$ cat /sys/fs/cgroup/cpu.max\x1b[0;m\n"
+       "2026-12-14T10:00:01.300000Z 01E+100000 100000\n"
+       "2026-12-14T10:00:02.000000Z 00O section_end:1765706402:step_script\r\x1b[0K\x1b[32;1mJob succeeded\x1b[0;m\n")
+want = ["Running with gitlab-runner 19.5.3", 'Executing "step_script" stage of the job script',
+        "$ cat /sys/fs/cgroup/cpu.max", "100000 100000", "Job succeeded"]
+got = normalize_trace(raw)
+print(got)
+sys.exit(0 if got == want else 1)
+PY
+}
+result "job log lines lose time stamps and markers" pass "$(outcome trace_case)"
+
+# GitHub workflows: rules for linked files, and the check that each workflow block needs.
+workflow_case() { # timeout-line uses-ref
+  python3 - "$HERE" "$1" "$2" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from verdict import workflow_problems
+text = f"on: push\njobs:\n  a:\n    runs-on: x\n{sys.argv[2]}\n    steps:\n      - uses: {sys.argv[3]}\n  b:\n    uses: ./.github/workflows/c.yml\n"
+found = workflow_problems(text)
+print(found)
+sys.exit(1 if found else 0)
+PY
+}
+PIN=actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+result "workflow rules: time limit and pinned action pass" pass "$(outcome workflow_case '    timeout-minutes: 5' $PIN)"
+result "workflow rules: an expression as time limit passes" pass "$(outcome workflow_case '    timeout-minutes: ${{ matrix.limit }}' $PIN)"
+result "workflow rules: missing time limit fails" fail "$(outcome workflow_case '' $PIN)"
+result "workflow rules: action by tag fails" fail "$(outcome workflow_case '    timeout-minutes: 5' actions/checkout@v6)"
+
+workflow_page() { # directive
+  cat >"$C/fx/guides/wf.mdx" <<EOF2
+---
+title: wf
+description: fixture
+---
+
+$1
+
+\`\`\`yaml
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+\`\`\`
+EOF2
+  commit wf
+}
+list fx-wf $'fx/guides/wf.mdx\tguide\t1\tnone'
+workflow_page '{/* lab: check=actionlint */}'
+result "workflow block with a check passes" pass "$(outcome "${VERDICT[@]}" units fx-wf --workflows-have-check)"
+undo
+workflow_page '文字'
+result "workflow block without a check fails" fail "$(outcome "${VERDICT[@]}" units fx-wf --workflows-have-check)"
+undo
+
+# Pipeline jobs: a wanted status, and a job that must not be there.
+jobs_case() { # jobs absent
+  python3 - "$HERE/gitlab" "$1" "$2" <<'PY'
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+from labgitlab import check_jobs
+args = argparse.Namespace(jobs=[sys.argv[2]], absent=[sys.argv[3]])
+jobs = [{"name": "test", "status": "success"}, {"name": "build: [x]", "status": "failed"}]
+sys.exit(0 if check_jobs(args, jobs) else 1)
+PY
+}
+result "pipeline jobs: status and absence hold" pass "$(outcome jobs_case test:success publish)"
+result "pipeline jobs: wrong status fails" fail "$(outcome jobs_case test:failed publish)"
+result "pipeline jobs: present job fails absence" fail "$(outcome jobs_case test:success test)"
+result "pipeline jobs: matrix job fails absence" fail "$(outcome jobs_case test:success build)"
+
+# parity-check: a fake runnerctl repo, a comparison table and two snapshots.
+FAKE=$TMP/runnerctl
+mkdir -p "$FAKE/src/runnerctl"
+printf '"""model"""\n\ndef validate_instances(instances):\n    return instances\n' >"$FAKE/src/runnerctl/model.py"
+git -C "${FAKE:?}" init -q && git -C "${FAKE:?}" add -A && git -C "${FAKE:?}" -c user.email=f@example.test -c user.name=f commit -q -m init && git -C "${FAKE:?}" tag v0.4.6
+SHA=$(git -C "$FAKE" rev-parse HEAD)
+printf 'id\tpath\tsymbol\tproof\tpage\nP01\tsrc/runnerctl/model.py\tdef validate_instances(\tread\tx\n' >"$TMP/matrix.tsv"
+parity_page() { # verdict sha line [proof]
+  cat <<EOF2
+| 編號 | 能力 | 判定 | 依據 | 手動指南 | runnerctl |
+| --- | --- | --- | --- | --- | --- |
+| P01 | 宣告驗證 | $1 | ${4-只以閱讀為據} | [檢查清單](/handbook/zh-tw/ci/gitlab-runner/guides/x/#y) | [\`model.py\`](https://github.com/example/gitlab-runnerctl/blob/$2/src/runnerctl/model.py#L$3) |
+
+## 差異
+
+| 項目 | 手動 | runnerctl |
+| --- | --- | --- |
+| \`unit.restart\` | always | on-failure |
+EOF2
+}
+PARITY=(env RUNNERCTL_REPO="$FAKE" python3 "$HERE/parity-check.py")
+parity_page 不涵蓋 "$SHA" 3 >"$TMP/parity.mdx"
+result "parity table: complete row passes" pass "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page "" "$SHA" 3 >"$TMP/parity.mdx"
+result "parity table: blank verdict fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page 不涵蓋 "$(printf '%040d' 0)" 3 >"$TMP/parity.mdx"
+result "parity table: wrong commit fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page 不涵蓋 "$SHA" 1 >"$TMP/parity.mdx"
+result "parity table: line without the symbol fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page 不涵蓋 "$SHA" 3 "lab 實測" >"$TMP/parity.mdx"
+result "parity table: lab proof on a read row fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page 不涵蓋 "$SHA" 3 "" >"$TMP/parity.mdx"
+result "parity table: missing proof fails" fail "$(outcome "${PARITY[@]}" table "$TMP/parity.mdx" "$TMP/matrix.tsv")"
+parity_page 不涵蓋 "$SHA" 3 >"$TMP/parity.mdx"
+BASE_HASH=$("${RUN[@]}" --hash fx/guides/base | awk '/^exec/{print $2}')
+snapshot() { # dir restart hash
+  mkdir -p "$TMP/$1"
+  printf '{"page": "fx/guides/base", "exec_hash": "%s", "items": {"unit.restart": "%s", "account.locked": "L"}}\n' "$3" "$2" >"$TMP/$1/state.json"
+}
+snapshot sa always "$BASE_HASH"
+snapshot sb on-failure "$BASE_HASH"
+result "parity diff: listed difference passes" pass "$(outcome "${PARITY[@]}" diff "$TMP/sa" "$TMP/sb" "$TMP/parity.mdx")"
+snapshot sb always "$BASE_HASH"
+result "parity diff: listed but equal fails" fail "$(outcome "${PARITY[@]}" diff "$TMP/sa" "$TMP/sb" "$TMP/parity.mdx")"
+snapshot sb on-failure "$BASE_HASH"
+sed -i 's/"L"/"P"/' "$TMP/sb/state.json"
+result "parity diff: unlisted difference fails" fail "$(outcome "${PARITY[@]}" diff "$TMP/sa" "$TMP/sb" "$TMP/parity.mdx")"
+snapshot sb on-failure "$(printf '%064d' 0)"
+result "parity diff: stale page hash fails" fail "$(outcome "${PARITY[@]}" diff "$TMP/sa" "$TMP/sb" "$TMP/parity.mdx")"
+
+# Checkers run on the host; the page needs no lab.
+cat >"$C/fx/guides/checks.mdx" <<'EOF2'
+---
+title: 檢查器
+description: fixture
+---
+
+{/* lab: parse=attrs */}
+```nix
+services.nginx.enable = true;
+```
+
+{/* lab: file=flake.nix check=nix-parse */}
+```nix title="flake.nix"
+{ outputs = { self }: { }; }
+```
+
+{/* lab: file=.github/workflows/validate.yml check=actionlint */}
+```yaml title=".github/workflows/validate.yml"
+name: Validate
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: echo ok
+```
+
+{/* lab: file=compose.yaml check=compose-config */}
+```yaml title="compose.yaml"
+services:
+  web:
+    image: docker.io/library/nginx:1.29
+    ports:
+      - "8080:80"
+```
+EOF2
+result "checkers accept valid blocks" pass "$(outcome "${RUN[@]}" --check-only fx/guides/checks)"
+sed 's/services.nginx.enable = true;/services.nginx.enable = ;/' "$C/fx/guides/checks.mdx" >"$C/fx/guides/checks-nix.mdx"
+result "nix parse rejects a broken snippet" fail "$(outcome "${RUN[@]}" --check-only fx/guides/checks-nix)"
+result "check-only counts the parsed nix blocks of all its pages" yes "$(
+  "${RUN[@]}" --check-only fx/guides/checks fx/guides/checks >"$TMP/last.log" 2>&1
+  grep -q '^已解析的 nix 區塊數: 4$' "$TMP/last.log" && echo yes || echo no
+)"
+sed 's/^services.nginx.enable = true;$/services.nginx.package = pkgs.nginx;/' "$C/fx/guides/checks.mdx" >"$C/fx/guides/checks-nofree.mdx"
+result "nix parse rejects a variable that free= does not declare" fail "$(outcome "${RUN[@]}" --check-only fx/guides/checks-nofree)"
+sed -e 's/^services.nginx.enable = true;$/services.nginx.package = pkgs.nginx;/' -e 's/^{\/\* lab: parse=attrs \*\/}$/{\/* lab: parse=attrs free=pkgs *\/}/' "$C/fx/guides/checks.mdx" >"$C/fx/guides/checks-free.mdx"
+result "nix parse accepts a variable that free= declares" pass "$(outcome "${RUN[@]}" --check-only fx/guides/checks-free)"
+printf -- '---\ntitle: show\ndescription: fixture\n---\n\n{/* lab: show=flake.nix */}\n```nix title="flake.nix"\n{ }\n```\n' >"$C/fx/guides/checks-show.mdx"
+result "a nix excerpt without parse= is a page problem" fail "$(outcome "${RUN[@]}" --check-only fx/guides/checks-show)"
+grep -q 'a nix excerpt needs parse=' "$TMP/last.log" || result "  reason names parse=" yes no
+sed 's/    runs-on: ubuntu-latest/    runs-on: [ubuntu-latest/' "$C/fx/guides/checks.mdx" >"$C/fx/guides/checks-gha.mdx"
+result "actionlint rejects a broken workflow" fail "$(outcome "${RUN[@]}" --check-only fx/guides/checks-gha)"
+sed 's/    image: docker.io/    imagee: docker.io/' "$C/fx/guides/checks.mdx" >"$C/fx/guides/checks-compose.mdx"
+result "compose config rejects a broken file" fail "$(outcome "${RUN[@]}" --check-only fx/guides/checks-compose)"
+
+python3 -S "$HERE/format-check.py" verify >"$TMP/last.log" 2>&1
+result "without PyYAML a tool names it in one line" "1 1" "$? $(grep -c 'needs PyYAML' "$TMP/last.log")$(sed 1d "$TMP/last.log")"
+
+# check-host sees lab footprints in a temporary HOME.
+mkdir -p "$TMP/home/.ssh" "$TMP/home/.config/systemd/user"
+echo '[127.0.0.1]:22801 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKeyFixtureKeyFixtureKeyFixtureKe' >"$TMP/home/.ssh/known_hosts"
+printf '[Service]\nExecStart=/var/tmp/handbook-lab/x\n' >"$TMP/home/.config/systemd/user/fixture.service"
+# A copy of bash stands in for QEMU. `sleep` is a link to a multi-call binary on some systems, which
+# does not run under another name.
+mkdir -p "$TMP/no-lab/virt/fx/home" && cp /usr/bin/bash "$TMP/no-lab/qemu-system-x86_64"
+(cd "$TMP/no-lab/virt/fx/home" && HOME=$PWD exec ../../../qemu-system-x86_64 -c 'read -rt 60 _ <> <(:)' >/dev/null 2>&1) &
+fake_qemu=$!
+HANDBOOK_LAB_HOME=$TMP/home HANDBOOK_LAB_DIR=$TMP/no-lab bash "$HERE/lab.sh" check-host >"$TMP/check-host.log" 2>&1
+kill "$fake_qemu" 2>/dev/null
+wait "$fake_qemu" 2>/dev/null
+result "check-host reports the planted known_hosts entry" 1 "$(grep -c '^FAIL  lab entry in known_hosts' "$TMP/check-host.log")"
+result "check-host reports the planted user unit" 1 "$(grep -c '^FAIL  lab user unit' "$TMP/check-host.log")"
+result "check-host reports a QEMU process with a HOME in the lab, named by relative paths" 1 "$(grep -c '^FAIL  lab QEMU process' "$TMP/check-host.log")"
+mkdir -p "$TMP/home2/.ssh"
+echo '[127.0.0.1]:2223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKeyFixtureKeyFixtureKeyFixtureKe' >"$TMP/home2/.ssh/known_hosts"
+HANDBOOK_LAB_HOME=$TMP/home2 HANDBOOK_LAB_DIR=$TMP/no-lab bash "$HERE/lab.sh" check-host >"$TMP/check-host2.log" 2>&1
+result "check-host reports a known_hosts entry of a host page port" 1 "$(grep -c '^FAIL  lab entry in known_hosts' "$TMP/check-host2.log")"
+
+# A failed `up` must not leave the VMs that did start.
+unset HANDBOOK_LAB_BACKEND
+printf '#!/bin/sh\necho "$1" >>"%s"\n[ "$1" != up ]\n' "$TMP/lab-calls" >"$TMP/fake-lab.sh" && chmod +x "$TMP/fake-lab.sh"
+result "up fails: run fails" fail "$(HANDBOOK_LAB_SH=$TMP/fake-lab.sh outcome "${RUN[@]}" run fx/guides/exit-one)"
+result "  the lab is taken down" "down up down" "$(xargs <"$TMP/lab-calls")"
+
+result "ready-runner refuses a name with shell syntax" fail "$(LAB_SH=/bin/true LAB_VM=x LAB_ARG_NAME="a';b" outcome bash "$HERE/hooks/ready-runner")"
+grep -q "bad runner name: a';b" "$TMP/last.log" || result "  reason names the runner" yes no
+
+# ------------------------------------------------------ lab.sh with stand-ins for QEMU and SSH
+F=$TMP/fake-vm
+mkdir -p "$F/bin"
+cat >"$F/bin/qemu-img" <<'EOF'
+#!/usr/bin/env bash
+# An image is a file whose first line names its backing file.
+command=$1; shift
+if [[ $command == info ]]; then
+  file=${*: -1}
+  while [[ -n $file ]]; do
+    [[ -f $file ]] || exit 1
+    read -r file <"$file"
+  done
+  exit 0
+fi
+back="" file=""
+while (($#)); do
+  case $1 in
+  -b) back=$2; shift ;;
+  -f | -F) shift ;;
+  -q) ;;
+  *) file=${file:-$1} ;;
+  esac
+  shift
+done
+printf '%s\n' "$back" >"$file"
+[[ $file != */base/* ]] || basename "$file" .qcow2 >>"$FAKE_VM/built"
+EOF
+cat >"$F/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+while (($#)); do
+  [[ $1 == -o ]] && file=$2
+  shift
+done
+image=$(printf '\nversion %s' "$(cat "$FAKE_VM/version")"; echo x)
+if [[ $file == */SHA512SUMS* ]]; then
+  printf '%s' "${image%x}" | sha512sum | sed 's/-$/debian-13-genericcloud-amd64.qcow2/' >"$file"
+else
+  printf '%s' "${image%x}" >"$file"
+  echo download >>"$FAKE_VM/built"
+fi
+EOF
+cat >"$F/bin/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+port=$(grep -oE '127\.0\.0\.1:[0-9]+-:22' <<<"$*" | head -1 | cut -d: -f2 | cut -d- -f1)
+while (($#)); do
+  [[ $1 == -pidfile ]] && file=$2
+  shift
+done
+bash -c 'read -rt 300 _ <> <(:)' "$file" >/dev/null 2>&1 &
+echo "$!" | tee "$file" >"$FAKE_VM/port.$port"
+EOF
+cat >"$F/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+port=$(grep -oE -- '-p [0-9]+' <<<"$*" | head -1 | cut -c4-)
+case $* in
+*poweroff*) kill "$(<"$FAKE_VM/port.$port")" ;;
+*'cat > '*) cat >/dev/null ;;
+esac
+EOF
+printf '#!/bin/sh\n' >"$F/bin/xorriso"
+chmod +x "$F"/bin/*
+echo 1 >"$F/version"
+S=$F/state
+fake_lab() { FAKE_VM=$F HANDBOOK_LAB_DIR=$S PATH=$F/bin:$PATH bash "$HERE/lab.sh" "$@" >"$TMP/last.log" 2>&1; }
+built() {
+  [[ ! -f $F/built ]] || xargs <"$F/built"
+  rm -f "$F/built"
+}
+bases() { (cd "$S/base" && printf '%s\n' *.ready | sed 's/\.ready$//' | xargs); }
+
+fake_lab up containers
+result "lab up: an empty state directory gets its images, parents first" "0 download cache debian containers" "$? $(built)"
+fake_lab build debian
+result "lab build: a VM on top of the base refuses the build" 1 "$?"
+grep -q 'containers is running on debian' "$TMP/last.log" || result "  reason names the VM" yes no
+fake_lab down
+fake_lab up containers
+result "lab up: present images are not built again" "0 " "$? $(built)"
+fake_lab down
+fake_lab build runner-docker
+result "lab build: a missing parent stops the build" 1 "$?"
+fake_lab build runner && fake_lab build runner-docker && fake_lab build debian
+result "lab build: a rebuilt base removes all images on top of it" "0 cache debian" "$? $(bases)"
+fake_lab down
+built >/dev/null
+
+# systemd removes old files under /var/tmp one by one.
+rm "$S/images/debian-13-genericcloud-amd64.qcow2.ok"
+fake_lab up containers
+result "lab up: an image that still matches its checksum stays" "0 containers" "$? $(built)"
+fake_lab down
+rm "$S/images/debian-13-genericcloud-amd64.qcow2.ok" "$S/images/SHA512SUMS" "$S/base/containers.ready"
+fake_lab up containers
+result "lab up: an image without its checksum files stays under its bases" "0 containers" "$? $(built)"
+fake_lab down
+find "$S" -type f -exec touch -d '40 days ago' {} +
+fake_lab up containers
+result "lab up: the files that only mark a state do not grow old" "" \
+  "$(find "$S" \( -name .handbook-lab -o -name SHA512SUMS -o -name '*.ok' -o -name '*.ready' -o -name id.pub \) -mtime +30 -printf '%f ')"
+fake_lab down
+echo 2 >"$F/version"
+rm "$S/images/debian-13-genericcloud-amd64.qcow2"
+fake_lab up containers
+result "lab up: a removed cloud image rebuilds the images on top of it" "0 download cache debian containers" "$? $(built)"
+fake_lab down
+rm "$S/base/debian.qcow2"
+fake_lab up containers
+result "lab up: a removed parent rebuilds it and its children" "0 debian containers" "$? $(built)"
+fake_lab down
+rm "$S/ssh/id"
+fake_lab up containers
+result "lab up: a removed SSH key rebuilds the images that trust it" "0 cache debian containers" "$? $(built)"
+
+mkdir -p "$S/transcripts" && : >"$S/transcripts/keep"
+pid=$(<"$S/run/containers.pid")
+fake_lab destroy
+result "lab destroy: only the transcripts stay" "0 transcripts" "$? $(find "$S" -mindepth 1 -maxdepth 1 -name "[!.]*" -printf "%f\n" | xargs)"
+result "  the VMs are stopped" no "$(grep -q . "/proc/$pid/cmdline" 2>/dev/null && echo yes || echo no)"
+S=$TMP/foreign
+mkdir -p "$S/images" "$S/run" "$S/overlays" && : | tee "$S/images/keep" "$S/run/keep.pid" >"$S/overlays/keep.qcow2"
+for command in destroy down "up plain" "build cache"; do
+  # shellcheck disable=SC2086 # a command and its argument
+  fake_lab $command
+  rc=$?
+  # `down` runs before each page, so it only finds nothing to stop.
+  [[ $command == down ]] && expected=0 || expected=1
+  result "lab $command: leaves a directory that the lab did not make" "$expected" "$rc"
+done
+result "  nothing in it changes" "images images/keep overlays overlays/keep.qcow2 run run/keep.pid" "$(cd "$S" && find . -mindepth 1 -printf '%P\n' | sort | xargs)"
+
+# -------------------------------------------------------------------- VM fixtures
+if [[ $MODE == --vm ]]; then
+  # The VMs use the real images and bases. Their transcripts stay in the temporary directory.
+  mkdir -p "$STATE"/{logs,run,seed,overlays}
+  : >"$STATE/.handbook-lab"
+  for dir in images base cache ssh; do ln -s "$LAB_DIR/$dir" "$STATE/$dir"; done
+  cat >"$C/fx/guides/vm-base.mdx" <<'EOF'
+---
+title: VM 前置頁
+description: fixture
+lab:
+  env: plain
+---
+
+```sh
+echo base-ready > ~/base.txt
+sudo apt-get install -y -q podman >/dev/null
+```
+
+## 清理
+
+```sh
+rm -f ~/base.txt
+```
+EOF
+  cat >"$C/fx/guides/vm-good.mdx" <<'EOF'
+---
+title: VM 頁面
+description: fixture
+lab:
+  env: plain
+  versions: [bash, podman]
+  requires:
+    - fx/guides/vm-base
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+```sh
+cat ~/base.txt
+```
+
+```text
+base-ready
+```
+
+<Steps>
+
+1. 建立目錄:
+
+   ```sh
+   mkdir -p ~/fx && cd ~/fx
+   NAME=vm-fixture
+   ```
+
+2. 寫入設定檔:
+
+   {/* lab: file=app.conf mode=600 */}
+   ```ini title="app.conf"
+   name = vm-fixture
+   ```
+
+3. 讀取:
+
+   ```sh
+   cat app.conf
+   echo "name=$NAME"
+   stat -c %a app.conf
+   ```
+
+   ```text
+   name = vm-fixture
+   name=vm-fixture
+   600
+   ```
+
+</Steps>
+
+以 root 執行:
+
+{/* lab: as=root */}
+```sh
+id -u
+```
+
+```text
+0
+```
+
+<Tabs>
+<TabItem label="Debian">
+
+```sh
+podman run -d --name fx docker.io/library/alpine:3.22 sleep 600
+```
+
+</TabItem>
+<TabItem label="Fedora">
+
+{/* lab: skip=other-distro */}
+```sh
+sudo dnf install -y podman
+```
+
+</TabItem>
+</Tabs>
+
+{/* lab: at=container:fx */}
+```sh
+cat /etc/alpine-release
+```
+
+```text
+3.22
+```
+
+{/* lab: at=container:fx file=/tmp/c.txt */}
+```text title="/tmp/c.txt"
+inside
+```
+
+{/* lab: at=container:fx */}
+```sh
+cat /tmp/c.txt
+```
+
+```text
+inside
+```
+
+{/* lab: hook=test-secret */}
+
+{/* lab: stdin=@secret:test-token */}
+```sh
+read -rs TOKEN
+echo "token=$TOKEN"
+unset TOKEN
+```
+
+```text
+token=[secret:test-token]
+```
+
+{/* lab: exit=nonzero */}
+```sh
+ls /nonexistent-fixture
+```
+
+```text
+ls: cannot access '/nonexistent-fixture': No such file or directory
+```
+
+{/* lab: hook=reboot-guest */}
+
+```sh
+cat ~/fx/app.conf
+```
+
+```text
+name = vm-fixture
+```
+
+## 清理
+
+```sh
+podman rm -f fx
+rm -rf ~/fx
+```
+EOF
+  commit vm-fixtures
+  list fx-vm $'fx/guides/vm-base.mdx\tguide\t1\trun' $'fx/guides/vm-good.mdx\tguide\t1\trun'
+  result "vm: base page runs" pass "$(outcome "${RUN[@]}" run fx/guides/vm-base)"
+  cp "$TMP/last.log" "$TMP/vm-base.log"
+  result "vm: page with root, container, hook, stdin, reboot runs" pass "$(outcome "${RUN[@]}" run fx/guides/vm-good)"
+  cp "$TMP/last.log" "$TMP/vm-good.log"
+  "${RUN[@]}" --stamp fx/guides/vm-base >/dev/null && "${RUN[@]}" --stamp fx/guides/vm-good >"$TMP/vm-stamp.txt"
+  commit vm-stamps
+  result "vm: stamp names Debian, Bash, Podman and the skip" pass \
+    "$(outcome grep -qE '^實機執行: Debian 13\.[0-9]+ VM，Bash [0-9.]+，Podman [0-9.]+，[0-9-]+，略過 1 個區塊$' "$TMP/vm-stamp.txt")"
+  result "vm: pages verdict" pass "$(outcome "${VERDICT[@]}" pages fx-vm)"
+  t=$STATE/transcripts/fx__guides__vm-good/1.json
+  result "vm: the secret value is masked in the transcript" pass "$(outcome grep -qF 'token=[secret:test-token]' "$t")"
+  if [[ $FAILED != 0 ]]; then tail -30 "$TMP/vm-good.log"; fi
+fi
+
+# ------------------------------------------------------------------------- cache
+if [[ $MODE == --cache ]]; then
+  LAB=(env HANDBOOK_LAB_DIR="$LAB_DIR" bash "$HERE/lab.sh")
+  ENV='export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus;'
+  # Prime the cache while it is online.
+  "${LAB[@]}" down >/dev/null 2>&1
+  "${LAB[@]}" up plain >/dev/null 2>&1
+  "${LAB[@]}" ssh plain "$ENV sudo apt-get install -y -q tree podman >/dev/null && podman pull -q docker.io/library/busybox:1.37 >/dev/null" </dev/null
+  result "cache: online prime" 0 "$?"
+  "${LAB[@]}" down >/dev/null 2>&1
+  "${LAB[@]}" up plain >/dev/null 2>&1
+  # systemd-networkd re-adds default routes from DHCP and RA, so lower-metric unreachable
+  # routes cut egress for good. The registry reuses keep-alive connections to the upstream,
+  # which hang once the route is gone, so the cut also destroys the established sockets.
+  "${LAB[@]}" ssh cache 'sudo ip route add unreachable default metric 1 && sudo ip -6 route add unreachable default metric 1 && sudo ss -K state established "( dport = :443 )" >/dev/null && ! curl -s --max-time 5 -o /dev/null https://deb.debian.org/ && ! curl -s -6 --max-time 5 -o /dev/null https://registry-1.docker.io/v2/' </dev/null
+  result "cache: offline (unreachable default routes, no HTTPS)" 0 "$?"
+  since=$("${LAB[@]}" ssh cache 'date +%s' </dev/null)
+  "${LAB[@]}" ssh plain 'sudo apt-get install -y -q tree podman >/dev/null && tree --version && podman --version' </dev/null >"$TMP/apt.log" 2>&1
+  result "cache: fresh VM installs a cached apt package offline" 0 "$?"
+  "${LAB[@]}" ssh plain "$ENV timeout 300 podman pull -q docker.io/library/busybox:1.37" </dev/null >"$TMP/pull.log" 2>&1
+  result "cache: fresh VM pulls a cached image offline" 0 "$?"
+  "${LAB[@]}" ssh cache "sudo journalctl -u lab-registry@docker --since @$since --no-pager | grep -q '10.0.2.2 .*GET /v2/library/busybox/manifests/1.37 HTTP/1.1\" 200'" </dev/null
+  result "cache: the registry cache answered the pull" 0 "$?"
+  "${LAB[@]}" ssh cache "sudo grep -q '|O|.*tree_' /var/log/apt-cacher-ng/apt-cacher.log" </dev/null
+  result "cache: apt-cacher-ng answered the install" 0 "$?"
+  "${LAB[@]}" down >/dev/null 2>&1
+fi
+
+printf '%s\n' "${RESULTS[@]}"
+if [[ $FAILED == 0 ]]; then echo "ALL OK (${#RESULTS[@]} checks)"; else echo "FAILURES"; fi
+exit "$FAILED"

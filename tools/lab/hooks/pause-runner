@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# web-ui: replaces pausing (or resuming, action=unpause) a runner in the GitLab UI.
+# Args: name= (required), action=pause|unpause (default pause).
+set -euo pipefail
+. "$(dirname "$0")/gitlab-common.sh"
+gitlab_call runner "${LAB_ARG_NAME:?name= is required}" "${LAB_ARG_ACTION:-pause}" </dev/null

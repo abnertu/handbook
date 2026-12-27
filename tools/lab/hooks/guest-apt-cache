@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Adds vendor-data to a NoCloud seed directory, so that the guest's apt goes through the cache VM
+# at 10.0.2.2:22814. In the host profile the directory is under the page's home. In a VM profile
+# it is under the home of the lab account in LAB_VM: a nested guest reaches 10.0.2.2 through that
+# VM's NAT and user-mode network. The seed directory must be built into the seed image after this
+# hook. Argument: dir (the seed directory under that home).
+set -euo pipefail
+: "${LAB_ARG_DIR:?dir=}"
+case $LAB_ARG_DIR in /* | *..*)
+  echo "dir must be a relative path without .." >&2; exit 2
+  ;;
+esac
+vendor_data() {
+  cat <<'CFG'
+#cloud-config
+apt:
+  proxy: http://10.0.2.2:22814
+  primary:
+    - arches: [default]
+      uri: http://deb.debian.org/debian
+  security:
+    - arches: [default]
+      uri: http://deb.debian.org/debian-security
+CFG
+}
+if [[ ${LAB_PROFILE:-} == host ]]; then
+  : "${LAB_GUEST_BASE:?the host profile sets LAB_GUEST_BASE}"
+  dir=$LAB_GUEST_BASE/home/$LAB_ARG_DIR
+  [[ -d $dir ]] || {
+    echo "no seed directory $LAB_ARG_DIR" >&2; exit 2
+  }
+  vendor_data >"$dir/vendor-data"
+else
+  : "${LAB_SH:?}" "${LAB_VM:?}"
+  target=$(printf '%q' "$LAB_ARG_DIR")
+  vendor_data | "$LAB_SH" ssh "$LAB_VM" "sudo -u lab sh -c 'cd ~lab && test -d $target && cat >$target/vendor-data'" ||
+    {
+      echo "no seed directory $LAB_ARG_DIR in $LAB_VM" >&2; exit 2
+    }
+fi
+echo "vendor-data in $LAB_ARG_DIR"

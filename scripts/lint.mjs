@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { ESLint } from 'eslint';
-import { ROOT, repoFiles } from './files.mjs';
+import { BLANK_LINES, ROOT, pythonFiles, repoFiles, shellFiles } from './files.mjs';
 import { lintCodeBlockFiles } from './lint-code-blocks.mjs';
 import { lintMarkdownFiles } from './lint-markdown.mjs';
 import { secretProblems } from './lint-secrets.mjs';
@@ -104,6 +104,29 @@ async function actionlint() {
 	return result.status === 0;
 }
 
+/** @returns {Promise<boolean>} */
+async function python() {
+	const files = pythonFiles();
+	const linted = run(await toolPath('ruff'), ['check', '--no-cache', ...files]);
+	const spaced = run('python3', [BLANK_LINES, ...files]);
+
+	console.log(`python: ${String(files.length)} files`);
+
+	return linted && spaced;
+}
+
+/** @returns {Promise<boolean>} */
+async function shellcheck() {
+	const files = shellFiles();
+	// -x follows a sourced file. The user's .shellcheckrc must not change the result.
+	const args = ['--norc', '-x', '--source-path=SCRIPTDIR', ...files];
+	const passed = run(await toolPath('shellcheck'), args);
+
+	console.log(`shellcheck: ${String(files.length)} files`);
+
+	return passed;
+}
+
 /** @returns {boolean} */
 function secrets() {
 	const { count, problems } = secretProblems(ROOT);
@@ -120,6 +143,7 @@ const LINTERS = [
 	{ pattern: /^\.github\/workflows\/[^/]+\.yml$/, linter: 'actionlint' },
 	{ pattern: /\.(mjs|ts|json)$/, linter: 'eslint' },
 	{ pattern: /\.mdx?$/, linter: 'markdown, code-blocks, prose' },
+	{ pattern: /\.py$/, linter: 'python' },
 	{ pattern: /\.svg$/, linter: 'xml' },
 ];
 
@@ -133,14 +157,19 @@ const UNLINTED = {
 	'LICENSE-CONTENT': 'a standard license text',
 	'.prettierignore': 'a list of ignored paths',
 	'package-lock.json': 'written by npm',
+	'ruff.toml': 'ruff rejects an unknown setting',
+	[BLANK_LINES]: 'a copy of a file that has its own checks',
+	'tools/lab/keys/arch-boxes.asc': 'a public key',
 };
 
 // Binary images have no text to lint. .prettierignore lists the same extensions.
 const BINARY_IMAGE = /\.(avif|gif|ico|jpe?g|png|webp)$/;
 
 function coverage() {
+	const shell = new Set(shellFiles());
 	const missing = repoFiles().filter(
 		(file) =>
+			!shell.has(file) &&
 			!UNLINTED[file] &&
 			!BINARY_IMAGE.test(file) &&
 			!LINTERS.some(({ pattern }) => pattern.test(file)),
@@ -164,6 +193,8 @@ const CHECKS = {
 	markdown,
 	'code-blocks': codeBlocks,
 	xml,
+	python,
+	shellcheck,
 	actionlint,
 	prose: () => run('node', ['scripts/lint-prose.mjs']),
 	coverage,
