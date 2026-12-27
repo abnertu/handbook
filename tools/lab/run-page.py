@@ -99,6 +99,13 @@ PROBES = {
     "nix": ("Nix", "nix --version", r"(\d+\.\d+\.\d+)"),
     "qemu": ("QEMU", "qemu-system-x86_64 --version", r"version (\S+)"),
     "libvirt": ("libvirt", "virsh --version", r"(\S+)"),
+    "kind": ("kind", "kind version", r"kind v(\S+)"),
+    "helm": ("Helm", "helm version --short", r"v(\d+\.\d+\.\d+)"),
+    "kubernetes": (
+        "Kubernetes",
+        "kubectl get nodes --output 'jsonpath={.items[0].status.nodeInfo.kubeletVersion}'",
+        r"v(\S+)",
+    ),
     "gitlab": (
         "GitLab",
         "sudo podman exec gitlab cat /opt/gitlab/embedded/service/gitlab-rails/VERSION",

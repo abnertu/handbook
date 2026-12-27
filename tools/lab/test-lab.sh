@@ -1042,6 +1042,12 @@ result "  the lab is taken down" "down up down" "$(xargs <"$TMP/lab-calls")"
 result "ready-runner refuses a name with shell syntax" fail "$(LAB_SH=/bin/true LAB_VM=x LAB_ARG_NAME="a';b" outcome bash "$HERE/hooks/ready-runner")"
 grep -q "bad runner name: a';b" "$TMP/last.log" || result "  reason names the runner" yes no
 
+mkdir -p "$TMP/tools/images" && echo changed >"$TMP/tools/images/kind-0.33.0"
+printf '#!/bin/sh\necho "$@" >>"%s"\n' "$TMP/tools/calls" >"$TMP/tools/lab.sh" && chmod +x "$TMP/tools/lab.sh"
+result "kubernetes-tools refuses a file with another checksum" fail "$(HANDBOOK_LAB_DIR=$TMP/tools LAB_SH=$TMP/tools/lab.sh LAB_VM=x outcome bash "$HERE/hooks/kubernetes-tools")"
+grep -q "wrong checksum: $TMP/tools/images/kind-0.33.0;" "$TMP/last.log" || result "  reason names the file" yes no
+result "  nothing reaches the VM" no "$([[ -e $TMP/tools/calls ]] && echo yes || echo no)"
+
 # The guest of this case has Bash as sh, as Arch has. The stand-in runs only the line that starts the canary.
 W=$TMP/watch
 mkdir -p "$W/bin" && ln -s "$(command -v bash)" "$W/bin/sh"

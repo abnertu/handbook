@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Installs kind, kubectl and helm in the page's VM, as the page lists them as prerequisites.
+# Each download has a fixed version and checksum, and it stays in the lab's image directory.
+set -euo pipefail
+cache=${HANDBOOK_LAB_DIR:-/var/tmp/handbook-lab}/images
+
+fetch() { # <file> <sha256> <url>
+  if [[ ! -f $cache/$1 ]]; then
+    curl --fail --location --silent --show-error --retry 3 -o "$cache/$1.part" "$3"
+    mv "$cache/$1.part" "$cache/$1"
+  fi
+  echo "$2  $cache/$1" | sha256sum --check --quiet || {
+    echo "wrong checksum: $cache/$1; inspect the file, then delete it to download it again" >&2
+    return 1
+  }
+}
+
+install_tool() { # <name>: the program comes from stdin
+  "$LAB_SH" ssh "$LAB_VM" "cat >/tmp/$1 && sudo install -m 755 /tmp/$1 /usr/local/bin/$1 && rm /tmp/$1"
+}
+
+fetch kind-0.33.0 aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d \
+  https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+fetch kubectl-1.37.0 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f \
+  https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+fetch helm-4.3.3.tar.gz 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 \
+  https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+install_tool kind <"$cache/kind-0.33.0"
+install_tool kubectl <"$cache/kubectl-1.37.0"
+tar -xzO -f "$cache/helm-4.3.3.tar.gz" linux-amd64/helm | install_tool helm
+echo "installed kind 0.33.0, kubectl 1.37.0 and helm 4.3.3"
