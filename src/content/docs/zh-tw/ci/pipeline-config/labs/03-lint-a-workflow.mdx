@@ -6,15 +6,16 @@ sidebar:
   order: 3
 lab:
   env: plain
+  versions: [./actionlint]
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，2026-12-26
+實機執行: Debian 13.8 VM，actionlint 1.7.12，2026-12-28
 :::
 
-打錯的鍵或 job 名稱不會讓 YAML 解析失敗，所以一般的 YAML 檢查找不到它們。[actionlint](https://github.com/rhysd/actionlint) 依 workflow 的語法檢查檔案，不需要推送到 GitHub。這個練習檢查一份故意寫錯的 workflow，分兩輪修正它，再補上 actionlint 不檢查的部分。
+打錯的鍵或 job 名稱不會讓 YAML 解析失敗，所以一般的 YAML 檢查找不到它們。[actionlint](https://github.com/rhysd/actionlint) 依 workflow 的語法檢查檔案，不需要推送到 GitHub。這個練習的 workflow 故意寫錯，其中有些問題 actionlint 也不會回報。
 
 ## 目標
 
