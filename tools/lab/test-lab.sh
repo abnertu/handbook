@@ -1042,6 +1042,17 @@ result "  the lab is taken down" "down up down" "$(xargs <"$TMP/lab-calls")"
 result "ready-runner refuses a name with shell syntax" fail "$(LAB_SH=/bin/true LAB_VM=x LAB_ARG_NAME="a';b" outcome bash "$HERE/hooks/ready-runner")"
 grep -q "bad runner name: a';b" "$TMP/last.log" || result "  reason names the runner" yes no
 
+# The guest of this case has Bash as sh, as Arch has. The stand-in runs only the line that starts the canary.
+W=$TMP/watch
+mkdir -p "$W/bin" && ln -s "$(command -v bash)" "$W/bin/sh"
+printf '#!/bin/bash\nexec "$@"\n' >"$W/bin/sudo"
+printf '#!/bin/bash\necho fixture-%s\n' "$$" >"$W/bin/cat"
+printf '#!/bin/bash\n[[ $3 != *lab-canary* ]] || PATH=%q:$PATH bash -c "$3"\n' "$W/bin" >"$W/lab.sh"
+chmod +x "$W/bin/sudo" "$W/bin/cat" "$W/lab.sh"
+LAB_SH=$W/lab.sh LAB_VM=x LAB_ARG_ACTION=start bash "$HERE/hooks/watch-cmdline" >"$TMP/last.log" 2>&1
+sleep 0.5
+result "watch-cmdline: the canary keeps its value when sh is Bash" pass "$(outcome pgrep -f "lab-canary-fixture-$$")"
+
 # ------------------------------------------------------ lab.sh with stand-ins for QEMU and SSH
 F=$TMP/fake-vm
 mkdir -p "$F/bin"

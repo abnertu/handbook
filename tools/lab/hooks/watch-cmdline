@@ -50,7 +50,8 @@ while not (state / "stop").exists():
 PY
     "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'umask 077; head -c 18 /dev/urandom | base64 | tr -d /+= > $state/canary; nohup python3 $state/scan.py /var/lib/lab/secrets/$secret $state >$state/log 2>&1 &'"
     # The canary process outlives several scans; its argument is the random value, not the secret.
-    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'c=\$(cat $state/canary); nohup sh -c \"sleep 2\" \"lab-canary-\$c\" >/dev/null 2>&1 &'"
+    # The `:` keeps Bash as the process: with one command, it execs `sleep` and drops the argument.
+    "$LAB_SH" ssh "$LAB_VM" "sudo sh -c 'c=\$(cat $state/canary); nohup sh -c \"sleep 2; :\" \"lab-canary-\$c\" >/dev/null 2>&1 &'"
     echo "cmdline watch started"
     ;;
   stop)
