@@ -81,14 +81,14 @@ concurrent = 10
 gitlab-runner fleeting install
 ```
 
-`concurrent` 設為 `max_instances` 乘以 `capacity_per_instance`，讓所有機器的容量都能使用。修改 `[runners.autoscaler]` 後要重新啟動 runner，只有 `[[runners.autoscaler.policy]]` 會自動重新載入 ([The `[runners.autoscaler]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersautoscaler-section))。
+`concurrent` 設為 `max_instances` 乘以 `capacity_per_instance`，讓所有機器的容量都能使用。修改 `[runners.autoscaler]` 後要重新啟動 runner，只有 `[[runners.autoscaler.policy]]` 會自動重新載入 ([The `[runners.autoscaler]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersautoscaler-section))。runner 啟動時刪除群組中現有的機器，因為它不知道這些機器用過幾次。runner 17.5 起，在 `[runners.autoscaler.state_storage]` 設定 `enabled = true` (Beta)，重新啟動後會保留這些機器與使用次數，但預設仍刪除正在執行 job 的機器 ([The `[runners.autoscaler.state_storage]` section](https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-runnersautoscalerstate_storage-section))。
 
 ## 容量設計
 
 | 設定 | 小的值 | 大的值 |
 | --- | --- | --- |
 | `capacity_per_instance` | `1`: 每個 job 獨占一台機器 | 多個 job 共用一台機器，費用分攤，但互相影響效能 |
-| `max_use_count` | `1`: 每個 job 都用新機器 | 機器重複使用，後面的 job 不必等機器啟動。`0` 代表不限次數 |
+| `max_use_count` | `1`: 每個 job 都用新機器 | 機器重複使用，後面的 job 不必等機器啟動。`0` 代表不限次數 ([Five jobs per instance with unlimited uses](https://docs.gitlab.com/runner/executors/instance/#five-jobs-per-instance-with-unlimited-uses)) |
 | `max_instances` | 費用有上限，超出的 job 等待 | 尖峰時等待較短。預設的 `0` 不限制數量，費用也沒有上限 |
 | `idle_count` | 閒置費用低，job 要等機器啟動 | job 立即開始，閒置費用高 |
 | `idle_time` | 閒置機器很快被刪除 | 兩次尖峰之間保留機器 |
@@ -117,6 +117,6 @@ gitlab-runner fleeting install
 
 - AWS 的 Auto Scaling group 都要開啟 instance scale-in protection ([AWS 的設定範例](https://docs.gitlab.com/runner/executors/docker_autoscaler/#example-aws-autoscaling-for-1-job-per-instance))。跨多個可用區域時，還要關閉 `AZRebalance`。否則 AWS 會自行終止機器，job 以 `unable to acquire instance: context deadline exceeded` 失敗，或在執行中斷線。
 - Azure 的 scale set 關閉 overprovisioning。Azure 會先建立多餘的 VM 再刪除，runner 可能把 job 分配到即將刪除的 VM。
-- Instance executor 執行使用 `run` 關鍵字的 job (native steps) 時，每個 job 開啟兩個 SSH session。`capacity_per_instance` 大於 `1` 時，機器上 `sshd_config` 的 `MaxSessions` 至少設為它的 2 倍。只用 `script` 的 job 不受這項限制 ([SSH session limits](https://docs.gitlab.com/runner/executors/instance/#gitlab-runner-binary-for-native-steps))。
+- Instance executor 執行使用 `run` 關鍵字的 job (native steps) 時，每個 job 開啟兩個 SSH session。`capacity_per_instance` 大於 `1` 時，機器上 `sshd_config` 的 `MaxSessions` 至少設為它的 2 倍 ([SSH session limits](https://docs.gitlab.com/runner/executors/instance/#gitlab-runner-binary-for-native-steps))。
 
 `AZRebalance` 與 overprovisioning 的說明見 [Troubleshooting](https://docs.gitlab.com/runner/executors/docker_autoscaler/#troubleshooting)。
