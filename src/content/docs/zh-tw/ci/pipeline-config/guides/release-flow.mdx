@@ -1,0 +1,461 @@
+---
+title: 發布版本
+description: 從 commit 訊息產生變更紀錄，讓 release 的說明與套件都來自同一個版本 tag，限制誰能上傳套件，並在缺少變更紀錄時停止發布。
+sidebar:
+  label: 發布版本
+  order: 8
+lab:
+  env: gitlab
+  versions: [gitlab]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，2026-12-28，網頁介面步驟以 API 執行，取代 2 個讀者自訂值
+:::
+
+[分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/) 建立的 release 只有版本號。使用者還需要兩樣東西: 這一版改了什麼，以及可以下載的檔案。
+
+本指南以 [git-cliff](https://git-cliff.org/docs/) 從 commit 訊息產生 `CHANGELOG.md` 的一節，由人檢查後 commit。版本 tag 的 pipeline 取出這一節作為 release 的說明，把程式打包上傳到 GitLab 的 package registry，再建立連到套件的 release。代價是 commit 訊息要遵守 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)，寫錯類型的 commit 不會出現在變更紀錄中，而且每次發布多一個 commit。使用者直接從 repository 取得程式，專案不發布版本時，不需要這些。
+
+GitLab 也有內建的 [changelog](https://docs.gitlab.com/user/project/changelogs/)，它以 commit 中的 `Changelog:` trailer 分類，由 GitLab 的 API 產生。本指南選擇 git-cliff，因為它只讀取本機的 Git 歷史，推送之前就能看到結果。
+
+## 先決條件
+
+- 為本指南建立的新專案 `release-guide`，有 `README.md`，預設分支是 `main`。清理時會刪除它，所以不要使用既有的專案。它的 [package registry](https://docs.gitlab.com/user/packages/package_registry/) 要啟用。
+- 你在這個專案中的角色是 Maintainer 或 Owner，因為要加上套件的保護規則。
+- `git`，`curl`，以及 Podman 或 Docker。使用 Docker 時把指令中的 `podman` 換成 `docker`。
+- 一個使用 Docker executor，執行沒有 tags 的 job 的 runner，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- 一個 scope 是 `api` 的 [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 或 personal access token，用於從 package registry 下載 ([Authenticate to the package registry](https://docs.gitlab.com/user/packages/generic_packages/#authenticate-to-the-package-registry))。它只讀取 release 與套件，所以 project access token 的角色選 Reporter 就夠了。公開的專案不需要它。
+
+{/* lab: hook=ready-runner */}
+
+{/* lab: hook=api-token role=reporter */}
+
+先以 `git clone <專案的網址> ~/release-guide` 取得專案，再進入這個目錄:
+
+{/* lab: hook=git do=clone dir=/home/lab/release-guide */}
+
+```sh
+cd ~/release-guide
+```
+
+## 1. 產生變更紀錄
+
+git-cliff 依設定檔把 commit 分組。這份設定使用 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 的格式:
+
+{/* lab: file=/home/lab/release-guide/cliff.toml */}
+
+```toml title="cliff.toml"
+[changelog]
+  header = "# Changelog\n"
+  body = """
+## [{{ version | default(value="Unreleased") }}]{% if version %} - {{ timestamp | date(format="%Y-%m-%d") }}{% endif %}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group }}
+{% for commit in commits %}
+- {{ commit.message | upper_first }}
+{%- endfor %}
+{% endfor %}"""
+  trim = false
+
+[git]
+  filter_commits = true
+  sort_commits = "oldest"
+  tag_pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+  commit_parsers = [
+    { message = "^feat", group = "Added" },
+    { message = "^fix", group = "Fixed" },
+  ]
+```
+
+`commit_parsers` 由上往下使用第一個符合的規則。`filter_commits = true` 去掉都不符合的 commit，例如 `docs:` 與 `chore:`，因為使用者不需要知道它們 ([`filter_commits`](https://git-cliff.org/docs/configuration/git#filter_commits))。
+
+加入程式並 commit。`-m` 的第一行就是變更紀錄的內容，所以寫給使用者看，而不是寫給審查者看:
+
+{/* lab: file=/home/lab/release-guide/greet.sh */}
+
+```sh title="greet.sh"
+#!/bin/sh
+echo "Hello, ${1:-world}"
+```
+
+```sh
+git add cliff.toml greet.sh
+git commit --quiet -m "feat: greet a person by name"
+```
+
+定義一個函式，在容器中執行固定版本的 git-cliff，再產生 `1.0.0` 的變更紀錄。`--tag` 把還沒有 tag 的 commit 歸在這個版本 ([`--tag`](https://git-cliff.org/docs/usage/args)):
+
+```sh
+cliff() {
+  podman run --rm --volume "$PWD:/app" \
+    ghcr.io/orhun/git-cliff/git-cliff:2.14.2 "$@"
+}
+cliff --tag 1.0.0 --output CHANGELOG.md
+cat CHANGELOG.md
+```
+
+```text
+# Changelog
+
+## [1.0.0] - …
+
+### Added
+
+- Greet a person by name
+```
+
+`…` 是執行當天的日期。新專案原有的 `Initial commit` 不符合 Conventional Commits，git-cliff 略過它並印出警告。
+
+## 2. 寫設定
+
+{/* lab: file=/home/lab/release-guide/.gitlab-ci.yml */}
+
+```yaml title=".gitlab-ci.yml"
+stages:
+  - test
+  - prepare
+  - publish
+  - release
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+
+default:
+  image: docker.io/library/buildpack-deps:bookworm-scm
+
+variables:
+  PACKAGE_URL: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/greet/$CI_COMMIT_TAG/greet-$CI_COMMIT_TAG.tar.gz
+
+test_greet:
+  stage: test
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG == null
+  script:
+    - test "$(sh greet.sh CI)" = "Hello, CI"
+
+prepare_notes:
+  stage: prepare
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      git merge-base --is-ancestor HEAD "origin/$CI_DEFAULT_BRANCH" || {
+        echo "tag $CI_COMMIT_TAG is not on $CI_DEFAULT_BRANCH"
+        exit 1
+      }
+    - |
+      awk -v heading="## [$CI_COMMIT_TAG]" '
+        /^## \[/ { found = index($0, heading) == 1; next }
+        found
+      ' CHANGELOG.md >notes.md
+    - |
+      grep --quiet . notes.md || {
+        echo "CHANGELOG.md has no section for $CI_COMMIT_TAG"
+        exit 1
+      }
+    - cat notes.md
+  artifacts:
+    paths:
+      - notes.md
+    expire_in: 1 week
+
+publish_package:
+  stage: publish
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - tar --create --gzip --file greet.tar.gz greet.sh CHANGELOG.md
+    - |
+      printf 'header = "JOB-TOKEN: %s"\n' "$CI_JOB_TOKEN" |
+        curl --config - --fail-with-body --silent --show-error \
+          --upload-file greet.tar.gz "$PACKAGE_URL"
+
+create_release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:v1.141.0
+  timeout: 10 minutes
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - test -s notes.md
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: notes.md
+    assets:
+      links:
+        - name: greet.tar.gz
+          url: $PACKAGE_URL
+          filepath: /greet.tar.gz
+          link_type: package
+```
+
+`workflow:rules` 與 `git merge-base` 的檢查見 [分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/)。三個發布的 job 依 stage 的順序執行，順序有兩個理由:
+
+- `prepare_notes` 最先執行，因為套件上傳或 release 建立之後，使用者就看得到，失敗時還要收回。它只讀取 repository，失敗時什麼都還沒發布。
+- `create_release` 最後執行，所以 release 出現時，它連到的套件已經存在。它失敗時只重試這個 job，不要對同一個 tag 再執行整條 pipeline: release 已經存在時 GitLab 不會更新它，`create_release` 會失敗 ([`release`](https://docs.gitlab.com/ci/yaml/#release))。`test -s notes.md` 在說明檔遺失時讓 job 失敗，例如 artifact 過期之後才重試。
+
+`prepare_notes` 從 commit 過的 `CHANGELOG.md` 取出說明，不在 pipeline 中再執行一次 git-cliff，所以發布的文字就是檢查過的文字，手動的修改也會保留。`description` 是檔案的路徑時，GitLab 使用檔案的內容 ([`release:description`](https://docs.gitlab.com/ci/yaml/#releasedescription))。
+
+generic package 的網址由套件名稱，版本與檔名組成 ([Publish a single file](https://docs.gitlab.com/user/packages/generic_packages/#publish-a-single-file))。`CI_JOB_TOKEN` 能上傳到自己專案的 registry，也能建立 release，所以不必另外存放憑證 ([Job token access](https://docs.gitlab.com/ci/jobs/ci_job_token/#job-token-access))。專案或 group 已經有 `GITLAB_TOKEN`，`GITLAB_ACCESS_TOKEN` 或 `OAUTH_TOKEN` 變數時，`release` 改用它而不是 job token ([`release`](https://docs.gitlab.com/ci/yaml/#release))。
+
+`publish_package` 的 token 經由 stdin 交給 `curl`，不會出現在行程的參數中。`filepath` 讓檔案有一個由 release 決定的固定網址，套件搬到別處時網址不變 ([Permanent links to release assets](https://docs.gitlab.com/user/project/releases/release_fields/#permanent-links-to-release-assets))。
+
+## 3. 保護套件
+
+`CI_JOB_TOKEN` 的權限等於啟動 pipeline 的使用者。有 Developer 角色的人預設能建立與修改套件，所以不必建立 tag，在任何分支的 job 都能上傳同名的套件。protected tag 只保護 release，不保護 release 連到的套件 ([Protected packages](https://docs.gitlab.com/user/packages/package_registry/package_protection_rules/))。
+
+在 **Settings** > **Packages and registries** 展開 **Package registry**，在 **Protected packages** 選擇 **Add protection rule**。**Name pattern** 填 `greet`，**Package type** 選 `Generic`，**Minimum access level for push** 選 `Maintainer`，再選擇 **Protect**。
+
+{/* lab: hook=project-action do=protect-package package=greet */}
+
+代價是版本 tag 從此要由 Maintainer 或 Owner 推送，發布的 job 也要由他們重試，否則 `publish_package` 沒有權限上傳。
+
+規則不限制 Maintainer，所以要由有 Developer 角色的成員確認它有效。請對方以下列內容取代分支 `try-upload` 的 `.gitlab-ci.yml` 並推送:
+
+{/* lab: file=/home/lab/try-upload.gitlab-ci.yml */}
+
+```yaml title="try-upload.gitlab-ci.yml"
+upload_from_branch:
+  image: docker.io/library/buildpack-deps:bookworm-scm
+  timeout: 10 minutes
+  variables:
+    PACKAGE_URL: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/greet/1.0.0/greet-1.0.0.tar.gz
+  script:
+    - echo "not a release" >greet.tar.gz
+    - |
+      printf 'header = "JOB-TOKEN: %s"\n' "$CI_JOB_TOKEN" |
+        curl --config - --fail-with-body --silent --show-error \
+          --upload-file greet.tar.gz "$PACKAGE_URL"
+```
+
+job 失敗，log 中有 GitLab 的回應:
+
+{/* lab: hook=pipeline id=branch-upload branch=try-upload role=developer ci=/home/lab/try-upload.gitlab-ci.yml status=failed jobs="upload_from_branch:failed" trace="{\"message\":\"403 Forbidden - Package protected.\"}" */}
+
+```text
+{"message":"403 Forbidden - Package protected."}
+```
+
+上傳還有第二個問題: GitLab 預設允許重複，重試 `publish_package` 會在已發布的版本中再加入一個同名的檔案。專案在 group 中時，由 group 的 Owner 在 group 的 **Settings** > **Packages and registries**，把 **Duplicate packages** 表格中 **Generic** 的 **Allow duplicates** 關閉 ([Disable publishing duplicate package names](https://docs.gitlab.com/user/packages/generic_packages/#disable-publishing-duplicate-package-names))。這個設定影響 group 中的每個專案。
+
+{/* lab: hook=project-action do=refuse-duplicates */}
+
+## 4. 發布第一個版本
+
+把設定與變更紀錄放進發布的 commit，推送到 `main`:
+
+```sh
+git add .gitlab-ci.yml CHANGELOG.md
+git commit --quiet -m "chore(release): prepare 1.0.0"
+```
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=main */}
+
+{/* lab: hook=pipeline id=main-1-0-0 last=yes jobs="test_greet:success" absent="prepare_notes|publish_package|create_release" */}
+
+等 `main` 的 pipeline 通過，再建立 tag，以 `git push origin 1.0.0` 單獨推送:
+
+```sh
+git tag -a 1.0.0 -m "Release 1.0.0"
+```
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=1.0.0 */}
+
+{/* lab: hook=pipeline id=release-1-0-0 last=yes tag=1.0.0 jobs="prepare_notes:success|publish_package:success|create_release:success" absent="test_greet" trace="- Greet a person by name" */}
+
+專案的 **Deploy** > **Releases** 出現 `1.0.0`，說明是變更紀錄的這一節，資產中有 `greet.tar.gz`。
+
+關閉 **Allow duplicates** 之後，可以在這條 pipeline 重試 `publish_package`，確認已發布的檔案不會再被加入一份。job 失敗，release 與套件維持原狀:
+
+{/* lab: hook=pipeline id=publish-twice last=yes tag=1.0.0 retry=publish_package status=failed jobs="prepare_notes:success|publish_package:failed|create_release:success" trace="{\"message\":\"400 Bad request - Duplicate package is not allowed\"}" */}
+
+```text
+{"message":"400 Bad request - Duplicate package is not allowed"}
+```
+
+## 5. 發布下一個版本
+
+加入一個功能，修正一個問題，再改一次文件:
+
+{/* lab: file=/home/lab/release-guide/greet.sh */}
+
+```sh title="greet.sh"
+#!/bin/sh
+if [ "$1" = --version ]; then
+  echo "greet 1.1.0"
+  exit
+fi
+
+printf 'Hello, %s\n' "${1:-world}"
+```
+
+```sh
+git add greet.sh
+git commit --quiet -m "feat: print the version with --version"
+git commit --quiet --allow-empty -m "fix: print names that start with a dash"
+git commit --quiet --allow-empty -m "docs: describe the options"
+```
+
+`--allow-empty` 讓例子保持簡短，實際的 commit 各自包含修改。git-cliff 能從 commit 的類型算出下一個版本: `fix:` 增加 PATCH，`feat:` 增加 MINOR，不相容的修改增加 MAJOR ([Bump version](https://git-cliff.org/docs/usage/bump-version)):
+
+```sh
+cliff --bumped-version
+```
+
+```text
+1.1.0
+```
+
+`--unreleased` 只處理最新的 tag 之後的 commit，`--prepend` 把結果加在既有內容之前，所以舊版本的手動修改不會被覆蓋:
+
+```sh
+cliff --unreleased --tag 1.1.0 --prepend CHANGELOG.md
+cat CHANGELOG.md
+```
+
+```text
+# Changelog
+
+## [1.1.0] - …
+
+### Added
+
+- Print the version with --version
+
+### Fixed
+
+- Print names that start with a dash
+
+## [1.0.0] - …
+
+### Added
+
+- Greet a person by name
+```
+
+`docs:` 的 commit 不在其中。先不要 commit 這個檔案，看看忘記它時的結果: 推送 `main`，建立 tag `1.1.0` 並推送。
+
+```sh
+git tag -a 1.1.0 -m "Release 1.1.0"
+```
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=main */}
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=1.1.0 */}
+
+`prepare_notes` 失敗，後面的 job 被略過，沒有套件，也沒有 release:
+
+{/* lab: hook=pipeline id=no-changelog last=yes tag=1.1.0 status=failed jobs="prepare_notes:failed|publish_package:skipped|create_release:skipped" trace="CHANGELOG.md has no section for 1.1.0" */}
+
+```text
+CHANGELOG.md has no section for 1.1.0
+```
+
+這個版本還沒有發布任何東西，所以可以刪除 tag 重來。以 `git push origin --delete 1.1.0` 刪除遠端的 tag。tag 受保護時不能以 `git push` 刪除，改在 **Code** > **Tags** 刪除 ([Delete a protected tag](https://docs.gitlab.com/user/project/protected_tags/#delete-a-protected-tag))。再刪除本機的 tag，並 commit 變更紀錄:
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=:1.1.0 */}
+
+```sh
+git tag --delete 1.1.0
+git add CHANGELOG.md
+git commit --quiet -m "chore(release): prepare 1.1.0"
+```
+
+已經發布的版本不能這樣做: 刪除 tag 會一起刪除它的 release ([Delete a release](https://docs.gitlab.com/user/project/releases/#delete-a-release))，而已經下載的人手上仍是舊的內容。這時發布下一個版本號。
+
+推送 `main`，等 pipeline 通過，再建立 tag 並推送:
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=main */}
+
+{/* lab: hook=pipeline id=main-1-1-0 last=yes jobs="test_greet:success" */}
+
+```sh
+git tag -a 1.1.0 -m "Release 1.1.0"
+```
+
+{/* lab: hook=git do=push dir=/home/lab/release-guide ref=1.1.0 */}
+
+{/* lab: hook=pipeline id=release-1-1-0 last=yes tag=1.1.0 jobs="prepare_notes:success|publish_package:success|create_release:success" trace="- Print names that start with a dash" */}
+
+## 確認結果
+
+以 API 讀取最新的 release，再下載它的套件。把網址與專案路徑換成自己的值，專案路徑的 `/` 編碼成 `%2F`:
+
+{/* lab: replace="https://gitlab.example.com http://gitlab.example.com my-group%2Frelease-guide root%2Flab" */}
+
+```sh
+GITLAB_URL=https://gitlab.example.com
+PROJECT_ID=my-group%2Frelease-guide
+```
+
+執行下列指令，貼上 token 後按 Enter:
+
+{/* lab: stdin=@secret:api-token */}
+
+```sh
+read -rs GITLAB_TOKEN
+```
+
+`permalink/latest` 導向最新的 release ([Get the latest release](https://docs.gitlab.com/api/releases/#get-the-latest-release))。它的說明只有 `1.1.0` 的內容:
+
+```sh
+latest() {
+  printf 'header = "PRIVATE-TOKEN: %s"\n' "$GITLAB_TOKEN" |
+    curl --config - --silent --show-error --fail --location \
+      "$@"
+}
+RELEASE_URL=$GITLAB_URL/api/v4/projects/$PROJECT_ID/releases/permalink/latest
+latest "$RELEASE_URL" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["description"])'
+```
+
+```text
+### Added
+
+- Print the version with --version
+
+### Fixed
+
+- Print names that start with a dash
+```
+
+在這個網址之後加上 `downloads` 與 `filepath` 的值，得到套件。`--location` 會把 `PRIVATE-TOKEN` 送到每一個導向的網址，所以資產連到其他主機時，不要以 `latest` 下載它:
+
+```sh
+mkdir -p ~/release-guide-download && cd ~/release-guide-download
+latest --output greet.tar.gz "$RELEASE_URL/downloads/greet.tar.gz"
+tar --extract --gzip --file greet.tar.gz
+sh greet.sh --version
+```
+
+```text
+greet 1.1.0
+```
+
+**Releases** 頁面上的連結是給瀏覽器使用的 `-/releases/1.1.0/downloads/greet.tar.gz`。官方文件說私有專案的這個網址要以 personal access token 存取 ([Permanent links to release assets](https://docs.gitlab.com/user/project/releases/release_fields/#permanent-links-to-release-assets))。實機以 project access token 存取時，`curl --location` 不報錯，存下的檔案卻不是套件。依原始碼，這種 token 的 bot 使用者只在 API 與原始碼封存檔的請求中登入 ([request_authenticator.rb](https://gitlab.com/gitlab-org/gitlab/-/blob/04dbc712e7a99aa9849a6af7d165c9438dcb1a10/lib/gitlab/auth/request_authenticator.rb#L75-L80))。本指南沒有以 personal access token 測試這個網址，所以腳本使用 API 的網址。
+
+## 清理
+
+```sh
+unset GITLAB_TOKEN
+unset -f cliff latest
+cd ~
+rm -r ~/release-guide ~/release-guide-download
+```
+
+如果為了本指南關閉了 **Allow duplicates**，而 group 的其他專案需要它，把它開啟。撤銷 token，再於 GitLab 刪除專案 `release-guide`，其中的 tag，release，套件與保護規則一起刪除。git-cliff 的映像檔留在主機上，之後的發布可以再使用它。
+
+## 下一步
+
+- 限制誰能建立版本 tag: [分支與 tag 的 pipeline](/handbook/zh-tw/ci/pipeline-config/guides/branch-and-tag-pipelines/#限制誰能建立-tag)。
+- 發布的憑證該給哪些 job: [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/)。

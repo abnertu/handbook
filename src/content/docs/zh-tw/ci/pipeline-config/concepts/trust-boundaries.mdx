@@ -35,7 +35,7 @@ GitLab 的各列見 [Merge request pipelines](https://docs.gitlab.com/ci/pipelin
 
 在 GitHub，任何分支上的 workflow 都讀得到 repository 的 secret。要把 secret 限制在特定的 ref，就放在 environment。只有引用這個 environment 的 job 拿得到它的 secret，environment 再以 **Selected branches and tags** 限制哪些 ref 可以使用 ([Deployments and environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags))。GitHub Free 的私有 repository 不能使用 environment 的 secret，也不能限制 environment 的 ref。誰能建立發布用的 tag，由 tag ruleset 的 **Restrict creations** 決定 ([Available rules for rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations))，私有 repository 需要 GitHub Pro，Team 或 Enterprise Cloud 才能使用 ruleset ([About rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets))。
 
-代價是部署的步驟不能在功能分支上完整試跑: 分支上的 job 沒有憑證，錯誤要到合併或建立 tag 之後才出現。專案沒有任何 secret，或每個能推送的人本來就持有相同的憑證時，protected 變數與 environment 沒有保護到任何東西，不需要設定。tag 的規則仍然有用: 只用 job token 發布的專案沒有存放 secret，但能建立 tag 的人就能發布。
+代價是部署的步驟不能在功能分支上完整試跑: 分支上的 job 沒有憑證，錯誤要到合併或建立 tag 之後才出現。專案沒有任何 secret，或每個能推送的人本來就持有相同的憑證時，protected 變數與 environment 沒有保護到任何東西，不需要設定。tag 的規則仍然有用: 只用 job token 發布的專案沒有存放 secret，但能建立 tag 的人就能發布 release。套件不受 tag 的規則限制: 有 Developer 角色的人預設能在任何分支的 job 上傳套件，要限制時另外加上 package protection rule ([Protected packages](https://docs.gitlab.com/user/packages/package_registry/package_protection_rules/))，做法見 [發布版本](/handbook/zh-tw/ci/pipeline-config/guides/release-flow/#3-保護套件)。
 
 ## fork 的 pull request
 
