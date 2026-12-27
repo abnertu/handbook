@@ -31,7 +31,7 @@ dockerd 只讀取一個 `daemon.json`，沒有 drop-in 目錄。同一個鍵不�
 
 ## Podman
 
-Podman 與 Buildah，Skopeo 共用 containers 專案的設定檔。每個檔案有系統與使用者兩層:
+Podman 與 Buildah 共用 containers 專案的設定檔，Skopeo 也讀取其中的 `storage.conf`，`policy.json` 與 `auth.json` ([`skopeo(1)`](https://github.com/podman-container-tools/skopeo/blob/64361bde0687b2d8ae490fd9d7358a1e89d70e5b/docs/skopeo.1.md))。每個檔案有系統與使用者兩層:
 
 | 檔案 | 系統 (root 與 rootless 都讀) | 使用者 (rootless) | 多個檔案時 |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Podman 與 Buildah，Skopeo 共用 containers 專案的設定檔。每個檔案�
 | `registries.conf` | `/etc/containers/registries.conf`，`/etc/containers/registries.conf.d/*.conf` | `~/.config/containers/registries.conf`，`~/.config/containers/registries.conf.d/*.conf` | 見下方說明 |
 | `certs.d` | `/etc/containers/certs.d/<host:port>/`，`/etc/docker/certs.d/<host:port>/` | `~/.config/containers/certs.d/<host:port>/` | 每個 registry 一個目錄 |
 | `policy.json` | `/etc/containers/policy.json` | `~/.config/containers/policy.json` | 使用者的檔案存在時，只讀它 |
-| `auth.json` | 無 | `$XDG_RUNTIME_DIR/containers/auth.json` | `podman login` 寫入這裡 |
+| `auth.json` | 無 | `$XDG_RUNTIME_DIR/containers/auth.json` | `podman login` 寫入這裡 ([`podman-login(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-login.1.html))。`sudo podman login` 沒有 `XDG_RUNTIME_DIR`，寫入 `/run/containers/0/auth.json` ([`config.go`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/pkg/docker/config/config.go)) |
 
 `containers.conf` 與 `storage.conf` 的使用者路徑以 `$XDG_CONFIG_HOME` 為準，未設定時是 `~/.config`。`registries.conf`，`certs.d` 與 `policy.json` 的使用者路徑固定在 `$HOME/.config/containers/`。來源: [`containers.conf(5)`](https://github.com/containers/common/blob/2875bdaafdf916815f46e0c3966cdde1ffa6854b/docs/containers.conf.5.md)，[`containers-storage.conf(5)`](https://github.com/containers/storage/blob/0dda9c21d191998706f6e68238e6b02318a6b105/docs/containers-storage.conf.5.md)，[`containers-registries.conf.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.d.5.md)，[`containers-certs.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-certs.d.5.md)，[`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md) 與 [`containers-auth.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-auth.json.5.md)。
 
