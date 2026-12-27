@@ -56,7 +56,7 @@ drwxr-xr-x    2 0        0             4096 Dec 14 17:19 /data
 
 ## 網路
 
-建立 veth 與修改主機的防火牆規則需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有這個 capability。Podman 5 的 rootless 容器預設以 pasta 連上網路 ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。pasta 在使用者空間轉送封包，容器的網路介面複製主機介面的名稱與位址:
+建立 veth 與修改主機的防火牆規則需要 `CAP_NET_ADMIN` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html))，一般使用者沒有這個 capability。Podman 5 的 rootless 容器預設以 pasta 連上網路 ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。pasta 在使用者空間轉送封包，容器的網路介面複製主機介面的名稱與位址。容器中 `ip addr` 的輸出 (節錄):
 
 ```text
 2: enp0s3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 65520 qdisc fq_codel state UNKNOWN qlen 1000
