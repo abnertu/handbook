@@ -43,7 +43,7 @@ sidebar:
 | `-accel kvm -cpu EPYC-Genoa` | `AMD EPYC-Genoa Processor` | 109 | 有 | 沒有 |
 | `-accel tcg`，不寫 `-cpu` | `QEMU Virtual CPU version 2.5+` | 38 | 沒有 | 有 |
 
-`-cpu host` 把主機 CPU 的型號與功能交給 guest，KVM 會濾掉無法虛擬化的功能。QEMU 的文件推薦它，條件是不做 live migration: 換到另一台主機時，QEMU 無法保證 guest 看到同一顆 CPU ([Recommendations for KVM CPU model configuration on x86 hosts](https://www.qemu.org/docs/master/system/i386/cpu.html#two-ways-to-configure-cpu-models-with-qemu-kvm))。`svm` 是 AMD 的虛擬化擴充，Intel 的是 `vmx`。guest 要在 VM 內再以 KVM 執行 VM，需要這個旗標: `-cpu host` 把它交給 guest，具名模型要另外加上，例如 `-cpu Haswell-noTSX-IBRS,vmx=on` ([Running nested guests with KVM](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html#starting-a-nested-guest-x86))。
+`-cpu host` 把主機 CPU 的型號與功能交給 guest，KVM 會濾掉無法虛擬化的功能。QEMU 的文件推薦它，條件是不做 live migration: 換到另一台主機時，QEMU 無法保證 guest 看到同一顆 CPU ([Recommendations for KVM CPU model configuration on x86 hosts](https://www.qemu.org/docs/master/system/i386/cpu.html#two-ways-to-configure-cpu-models-with-qemu-kvm))。`svm` 是 AMD 的虛擬化擴充，Intel 的是 `vmx`。guest 要在 VM 內再以 KVM 執行 VM，需要這個旗標: `-cpu host` 把它交給 guest，具名模型要另外加上，例如 `-cpu Haswell-noTSX-IBRS,vmx=on`。主機的 `kvm_intel` 或 `kvm_amd` 模組也要啟用 `nested` 參數。從 Linux 4.20 起它預設啟用，但發行版可能改變這個預設值 ([Running nested guests with KVM](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html))。
 
 具名的模型，例如 `EPYC-Genoa`，對應 Intel 或 AMD 的某一代 CPU，讓 VM 可以在硬體不同的主機之間遷移。代價是主機必須有模型要求的功能。本手冊的主機沒有 `EPYC-Genoa` 要求的 `pcid` 與 `la57`，QEMU 印出警告，再以缺少這兩項功能的 CPU 開機:
 
@@ -76,4 +76,4 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1024 -smp 2 \
   -display none -serial file:uefi-serial.log -daemonize -pidfile vm.pid
 ```
 
-這台 guest 的 `bios_vendor` 是 `EDK II`，`/sys/firmware/efi` 存在。關機後，`vars.fd` 與原本的 `OVMF_VARS.4m.fd` 不同: 開機過程寫入了變數存放區。所以每台 VM 都要一份自己的變數檔，共用一份時，一台 VM 寫入的變數會出現在另一台 VM。Debian 的 cloud image 同時有 `BIOS boot` 與 `EFI System` 兩個分割區，所以兩種韌體都能開機。不需要 UEFI 的功能時，用預設的 SeaBIOS，少管理一個檔案。
+這台 guest 的 `bios_vendor` 是 `EDK II`，`/sys/firmware/efi` 存在。關機後，`vars.fd` 與原本的 `OVMF_VARS.4m.fd` 不同: 開機過程寫入了變數存放區。所以每台 VM 都要一份自己的變數檔。QEMU 不鎖定 pflash 的檔案，兩台 VM 可以同時開啟同一份 `vars.fd`，不會有錯誤訊息。每台 VM 啟動時讀入整個檔案，之後把自己的寫入寫回檔案，看不到另一台之後的寫入，也可能覆寫它。本手冊實測時，兩台 VM 各寫入一個變數，關機後從同一份檔案開機，只剩下其中一個 ([pflash_cfi01.c](https://gitlab.com/qemu-project/qemu/-/blob/v11.2.0/hw/block/pflash_cfi01.c))。Debian 的 cloud image 同時有 `BIOS boot` 與 `EFI System` 兩個分割區，所以兩種韌體都能開機。不需要 UEFI 的功能時，用預設的 SeaBIOS，少管理一個檔案。
