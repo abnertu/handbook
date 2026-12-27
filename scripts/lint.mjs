@@ -154,7 +154,7 @@ function secrets() {
 // because ESLint and the other tools skip a file that they do not know.
 const LINTERS = [
 	{ pattern: /^\.github\/workflows\/[^/]+\.yml$/, linter: 'actionlint' },
-	{ pattern: /\.(mjs|ts|json)$/, linter: 'eslint' },
+	{ pattern: /\.(astro|mjs|ts|json)$/, linter: 'eslint' },
 	{ pattern: /\.mdx?$/, linter: 'markdown, code-blocks, prose' },
 	{ pattern: /\.py$/, linter: 'python' },
 	{ pattern: /\.svg$/, linter: 'xml' },
@@ -200,8 +200,8 @@ const CHECKS = {
 	// ESLint's type-aware rules need the types that astro sync writes to .astro/.
 	sync: () => run(`${ROOT}node_modules/.bin/astro`, ['sync']),
 	format: () => run('node', ['scripts/format.mjs', '--check']),
-	// Type errors in JavaScript, such as a regular expression group that can be undefined.
-	typecheck: () => run(`${ROOT}node_modules/.bin/tsc`, ['--noEmit', '-p', 'tsconfig.json']),
+	// Type errors, such as a regular expression group that can be undefined. tsc skips .astro files.
+	typecheck: () => run(`${ROOT}node_modules/.bin/astro`, ['check']),
 	eslint,
 	markdown,
 	'code-blocks': codeBlocks,

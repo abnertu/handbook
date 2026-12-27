@@ -23,6 +23,7 @@ export default defineConfig({
 				'zh-tw': { label: '繁體中文', lang: 'zh-TW' },
 			},
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/abnertu/handbook' }],
+			components: { Footer: './src/components/Footer.astro' },
 			plugins: [starlightLinksValidator()],
 			sidebar: [
 				{

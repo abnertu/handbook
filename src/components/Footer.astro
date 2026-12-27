@@ -1,0 +1,27 @@
+---
+// Adds the content license to Starlight's footer. The GPL of the repository does not cover the content.
+import Footer from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Footer />
+<p>
+	本站內容以{' '}
+	<a href="https://github.com/abnertu/handbook/blob/main/LICENSE-CONTENT" rel="license">
+		CC BY-SA 4.0
+	</a>{' '}
+	授權。
+</p>
+
+<style>
+	p {
+		margin-top: 1.5rem;
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-gray-3);
+	}
+	a {
+		color: inherit;
+	}
+	a:hover {
+		color: var(--sl-color-white);
+	}
+</style>
