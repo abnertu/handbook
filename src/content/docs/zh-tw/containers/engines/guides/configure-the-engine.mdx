@@ -9,7 +9,7 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-15，取代 1 個讀者自訂值
+實機執行: Debian 13.8 VM，Podman 5.4.2，Docker Engine 26.1.5+dfsg1，2026-12-28，取代 1 個讀者自訂值
 :::
 
 Docker 的設定集中在 `/etc/docker/daemon.json`，由 dockerd 在啟動時讀取。Podman 沒有 daemon，每個 `podman` 指令讀取一組設定檔，每個檔案有系統與使用者兩層，路徑與優先順序見 [設定檔](/handbook/zh-tw/containers/engines/reference/config-files/)。修改設定有代價: `/etc/containers` 下的檔案影響主機上的每一個使用者，dockerd 的 `log-driver` 要重啟 dockerd 才生效，沒有 `live-restore` 時，重啟會停止所有執行中的容器 ([Live restore](https://docs.docker.com/engine/daemon/live-restore/))。
@@ -32,19 +32,21 @@ printf 'subjectAltName=DNS:registry.lab\n' >san.ext
 openssl x509 -req -in registry.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out registry.crt -days 30 -extfile san.ext 2>/dev/null
 ```
 
-實際環境的 mirror 有自己的 DNS 名稱。本頁以 `/etc/hosts` 把 `registry.lab` 指向主機的第一個 IP 位址。不使用 127.0.0.1，是因為 Docker 不驗證 127.0.0.0/8 上 registry 的憑證 ([dockerd](https://docs.docker.com/reference/cli/dockerd/#insecure-registries))，會看不到後面的錯誤:
+實際環境的 mirror 有自己的 DNS 名稱。本頁以 `/etc/hosts` 把 `registry.lab` 指向主機的第一個 IP 位址。不使用 `127.0.0.1`，是因為 Docker 不驗證 `127.0.0.0/8` 上 registry 的憑證 ([dockerd](https://docs.docker.com/reference/cli/dockerd/#insecure-registries))，會看不到後面的錯誤:
 
 ```sh
 IP=$(hostname -I | cut -d ' ' -f 1)
 echo "$IP registry.lab" | sudo tee -a /etc/hosts
 ```
 
-以 Docker 執行 `registry:3`。環境變數 `REGISTRY_PROXY_REMOTEURL` 設定 `proxy.remoteurl`，讓它成為 Docker Hub 的 pull-through cache ([Registry as a pull through cache](https://distribution.github.io/distribution/recipes/mirror/#run-a-registry-as-a-pull-through-cache))。`--restart always` 讓它在 dockerd 重啟後回來:
+以 Docker 執行 `registry:3`。環境變數 `REGISTRY_PROXY_REMOTEURL` 設定 `proxy.remoteurl` ([Override specific configuration options](https://distribution.github.io/distribution/about/configuration/#override-specific-configuration-options))，讓它成為 Docker Hub 的 pull-through cache ([Registry as a pull through cache](https://distribution.github.io/distribution/recipes/mirror/#run-a-registry-as-a-pull-through-cache))。容器只掛載憑證與它的私鑰，不掛載 CA 的私鑰 `ca.key`。檔案不存在時，`--mount` 讓 `docker run` 失敗，`-v` 則會建立同名的目錄 ([Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/#syntax))。`--restart always` 讓它在 dockerd 重啟後回來:
 
 {/* lab: replace="https://registry-1.docker.io http://10.0.2.2:22810" */}
 
 ```sh
-sudo docker run -d --name mirror --restart always -p "$IP:5000:5000" -v "$PWD:/certs:ro" \
+sudo docker run -d --name mirror --restart always -p "$IP:5000:5000" \
+  --mount "type=bind,source=$PWD/registry.crt,target=/certs/registry.crt,readonly" \
+  --mount "type=bind,source=$PWD/registry.key,target=/certs/registry.key,readonly" \
   -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/registry.crt -e REGISTRY_HTTP_TLS_KEY=/certs/registry.key \
   -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io docker.io/library/registry:3
 sleep 3
@@ -97,7 +99,7 @@ Podman 也讀取 `/etc/docker/certs.d`，所以 Docker 信任的 CA，Podman 也
 
 ## 設定 Podman
 
-Podman 從 `registries.conf` 決定每個 registry 的 mirror ([`containers-registries.conf(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.5.md))。使用者的 `~/.config/containers/registries.conf` 存在時，Podman 不讀取系統的 `registries.conf` 與 `/etc/containers/registries.conf.d`，只讀取使用者的 `registries.conf.d` ([`containers-registries.conf.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.d.5.md))。這台主機沒有使用者的檔案。系統層級的修改放在 `registries.conf.d` 的 drop-in，不必修改發行版提供的 `/etc/containers/registries.conf`:
+Podman 從 `registries.conf` 決定每個 registry 的 mirror ([`containers-registries.conf(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.5.md))。使用者的 `~/.config/containers/registries.conf` 存在時，Podman 不讀取系統的 `registries.conf` 與 `/etc/containers/registries.conf.d`，只讀取使用者的 `registries.conf.d` ([`containers-registries.conf.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.conf.d.5.md))。修改放在 `registries.conf.d` 的 drop-in，不必修改發行版提供的 `/etc/containers/registries.conf`:
 
 {/* lab: file=60-mirror.conf */}
 
@@ -110,10 +112,15 @@ Podman 從 `registries.conf` 決定每個 registry 的 mirror ([`containers-regi
     location = "registry.lab:5000"
 ```
 
-drop-in 依檔名順序讀取，後讀取的 `prefix` 相同的項目取代先前的項目。安裝它，再確認 Podman 讀到的設定:
+drop-in 依檔名順序讀取，後讀取的 `prefix` 相同的項目取代先前的項目。你有 `~/.config/containers/registries.conf` 時，把它安裝到使用者的 `registries.conf.d`，否則安裝到系統的目錄。再確認 Podman 讀到的設定:
 
 ```sh
-sudo cp 60-mirror.conf /etc/containers/registries.conf.d/
+if [ -f ~/.config/containers/registries.conf ]; then
+  mkdir -p ~/.config/containers/registries.conf.d
+  cp 60-mirror.conf ~/.config/containers/registries.conf.d/
+else
+  sudo cp 60-mirror.conf /etc/containers/registries.conf.d/
+fi
 podman info --format '{{json .Registries}}' | jq -c '."docker.io".Mirrors'
 ```
 
@@ -210,7 +217,7 @@ docker.io/library/memcached:1.6-alpine
 
 ## rootless 的 API socket 與 linger
 
-需要 Docker API 的工具，例如 Compose，可以改連 Podman 的 API socket，它提供與 Docker 相容的 API ([`podman-system-service(1)`](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html))。先記下 socket 原本的狀態，清理時才知道要不要停用。再啟用使用者的 `podman.socket`，讓 `docker` 指令以 `DOCKER_HOST` 連上它:
+需要 Docker API 的工具，例如 Compose，可以改連 Podman 的 API socket，它提供與 Docker 相容的 API ([`podman-system-service(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-system-service.1.html))。先記下 socket 原本的狀態，清理時才知道要不要停用。再啟用使用者的 `podman.socket`，讓 `docker` 指令以 `DOCKER_HOST` 連上它:
 
 ```sh
 systemctl --user is-enabled podman.socket >~/mirror/socket.before || true
@@ -245,10 +252,11 @@ sudo docker rm -f mirror
 sudo docker rmi registry.lab:5000/library/alpine:3.25 docker.io/library/memcached:1.6-alpine docker.io/library/registry:3
 if [ -f /etc/docker/daemon.json.bak ]; then sudo mv /etc/docker/daemon.json.bak /etc/docker/daemon.json; else sudo rm /etc/docker/daemon.json; fi
 sudo systemctl restart docker.service
-sudo rm -r /etc/docker/certs.d/registry.lab:5000 /etc/containers/registries.conf.d/60-mirror.conf
+sudo rm -r /etc/docker/certs.d/registry.lab:5000
+if [ -f ~/.config/containers/registries.conf.d/60-mirror.conf ]; then rm ~/.config/containers/registries.conf.d/60-mirror.conf; else sudo rm /etc/containers/registries.conf.d/60-mirror.conf; fi
 sudo sed -i '/ registry.lab$/d' /etc/hosts
-if [ "$(cat ~/mirror/linger.before)" = no ]; then sudo loginctl disable-linger "$(id -un)"; fi
-if [ "$(cat ~/mirror/socket.before)" != enabled ]; then systemctl --user disable --now podman.socket; fi
+if [ -f ~/mirror/linger.before ] && [ "$(cat ~/mirror/linger.before)" = no ]; then sudo loginctl disable-linger "$(id -un)"; fi
+if [ -f ~/mirror/socket.before ] && [ "$(cat ~/mirror/socket.before)" != enabled ]; then systemctl --user disable --now podman.socket; fi
 rm -r ~/.config/containers/certs.d/registry.lab:5000 ~/.config/containers/containers.conf.d/60-log.conf
 cd ~
 rm -rf ~/mirror
