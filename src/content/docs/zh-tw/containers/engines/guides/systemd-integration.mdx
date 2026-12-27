@@ -9,10 +9,10 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-15
+實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-28
 :::
 
-Podman 沒有 daemon 在開機時啟動容器。Quadlet 讓 systemd 管理容器: 你在設定目錄寫一個 `.container` 檔案，systemd 重新載入時，Podman 的 generator 把它轉成一個 service unit。之後啟動順序，重新啟動，log 與開機啟動都交給 systemd，和其他服務一樣管理。代價有三個: 每次啟動都建立新的容器，要保留的資料必須放在 volume。產生的 unit 不能以 `systemctl enable` 啟用。每次修改設定檔都要 `daemon-reload`。
+Podman 沒有 daemon 在開機時啟動容器。Quadlet 讓 systemd 管理容器: 你在設定目錄寫一個 `.container` 檔案，systemd 重新載入時，Podman 的 generator 把它轉成一個 service unit。之後啟動順序，重新啟動，log 與開機啟動都交給 systemd，和其他服務一樣管理。代價有三個: 每次啟動都建立新的容器，要保留的資料必須放在 volume。產生的 unit 不能以 `systemctl enable` 啟用。每次修改 Quadlet 檔案都要 `daemon-reload`。
 
 ## 先決條件
 
@@ -22,7 +22,7 @@ Podman 沒有 daemon 在開機時啟動容器。Quadlet 讓 systemd 管理容器
 
 ## 寫 Quadlet 檔案
 
-rootless 的 Quadlet 檔案放在 `~/.config/containers/systemd/`，root 的放在 `/etc/containers/systemd/` ([`podman-systemd.unit(5)`](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html))。建立目錄:
+rootless 的 Quadlet 檔案放在 `~/.config/containers/systemd/`，root 的放在 `/etc/containers/systemd/` ([`podman-systemd.unit(5)`](https://docs.podman.io/en/v5.4.2/markdown/podman-systemd.unit.5.html))。建立目錄:
 
 ```sh
 mkdir -p ~/.config/containers/systemd
@@ -136,11 +136,11 @@ NRestarts=1
 systemd-web Up …
 ```
 
-重新啟動由 systemd 執行，所以不要再加 `podman run` 的 `--restart` ([`podman-run(1)`](https://docs.podman.io/en/latest/markdown/podman-run.1.html))。
+重新啟動由 systemd 執行，所以不要再加 `podman run` 的 `--restart` ([`podman-run(1)`](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html))。
 
 ## 開機時啟動
 
-產生的 unit 不能以 `systemctl enable` 啟用:
+產生的 unit 不能以 `systemctl enable` 啟用。預期輸出中的 `…` 是你的 UID:
 
 {/* lab: exit=1 */}
 
@@ -149,7 +149,7 @@ systemctl --user enable web.service
 ```
 
 ```text
-Failed to enable unit: Unit /run/user/1000/systemd/generator/web.service is transient or generated
+Failed to enable unit: Unit /run/user/…/systemd/generator/web.service is transient or generated
 ```
 
 generator 依 `.container` 的 `[Install]` 建立連結，每次 `daemon-reload` 都重新建立:
@@ -194,6 +194,8 @@ Docker 的重啟策略見 [Start containers automatically](https://docs.docker.c
 
 ## 清理
 
+`docker.io/nginx/nginx-unprivileged:1.30-alpine` 留在本機，其他頁面也使用它。不再需要時，以 `podman rmi` 刪除。`rmdir` 只刪除空目錄，所以你原有的 Quadlet 檔案不受影響:
+
 ```sh
 systemctl --user stop web.service
 rm web.container web.network web.volume
@@ -201,4 +203,5 @@ systemctl --user daemon-reload
 podman network rm systemd-web
 podman volume rm systemd-web
 cd ~
+rmdir --ignore-fail-on-non-empty ~/.config/containers/systemd
 ```
