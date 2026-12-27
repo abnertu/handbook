@@ -12,7 +12,7 @@ Docker Autoscaler 與 Instance executor 依 job 的數量在雲端建立與刪�
 
 - job 的數量穩定，而且一台主機足夠。[Docker executor](/handbook/zh-tw/ci/gitlab-runner/executors/docker/) 不需要機器群組，IAM 權限與機器的映像檔。
 - 已經有 Kubernetes 叢集。[Kubernetes executor](/handbook/zh-tw/ci/gitlab-runner/executors/kubernetes/) 使用現有的容量。
-- 沒有雲端帳號。官方維護的 plugin 只支援 AWS，Google Cloud 與 Azure，其他平台的 plugin 由社群維護 ([Find a fleeting plugin](https://docs.gitlab.com/runner/fleet_scaling/fleeting/#find-a-fleeting-plugin))。
+- 沒有雲端帳號。官方維護的 plugin 只支援 AWS，Google Cloud 與 Azure，其他平台的 plugin 由社群維護 ([Find a fleeting plugin](https://docs.gitlab.com/runner/fleet_scaling/fleeting/#find-a-fleeting-plugin))。只想試用設定時，見 [以固定的主機試用](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/#以固定的主機試用)。
 
 ## 架構
 
@@ -112,6 +112,65 @@ gitlab-runner fleeting install
 ```
 
 `concurrent`，`limit` 與機器數量的關係見 [併發與擴展](/handbook/zh-tw/ci/gitlab-runner/guides/scaling/)。
+
+## 以固定的主機試用
+
+GitLab 的 [static plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-static) 不建立機器，而是從設定列出的主機中取用。兩台能以 SSH 連線的 Linux 主機就足以試用兩種 executor 的設定與擴展的過程，不需要雲端帳號。
+
+在 runner manager 的主機安裝它。`fleeting-plugin-` 開頭的執行檔放在 `PATH` 中，runner 就能找到它 ([Install binary manually](https://docs.gitlab.com/runner/fleet_scaling/fleeting/#install-binary-manually)):
+
+```sh
+curl --fail --location --silent --show-error --remote-name https://gitlab.com/api/v4/projects/46698207/packages/generic/releases/v0.2.0/fleeting-plugin-static-linux-amd64
+echo "c6950f1cf84535d2f2d0a14a5cf68c2aa7cb58a677397895675317e608f3a674  fleeting-plugin-static-linux-amd64" | sha256sum --check
+sudo install -m 755 fleeting-plugin-static-linux-amd64 /usr/local/bin/fleeting-plugin-static
+```
+
+```text
+fleeting-plugin-static-linux-amd64: OK
+```
+
+設定中列出主機的位址，以及連線使用的帳號與 SSH 私鑰:
+
+```toml title="config.toml (節錄)"
+[[runners]]
+  executor = "docker-autoscaler"
+
+  [runners.docker]
+    image = "alpine:3.22"
+
+  [runners.autoscaler]
+    plugin = "fleeting-plugin-static"
+    capacity_per_instance = 1
+    max_use_count = 1
+    max_instances = 2
+
+    [runners.autoscaler.plugin_config.instances.pool-1]
+      internal_addr = "192.0.2.11"
+
+    [runners.autoscaler.plugin_config.instances.pool-2]
+      internal_addr = "192.0.2.12"
+
+    [runners.autoscaler.connector_config]
+      username = "runner"
+      key_path = "/etc/gitlab-runner/instances.key"
+
+    [[runners.autoscaler.policy]]
+      idle_count = 0
+      idle_time = "1m0s"
+```
+
+改用 Instance executor 時，把 `executor` 換成 `instance`，並刪除 `[runners.docker]`。主機需要的軟體見 [兩者的差異](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/#兩者的差異)。
+
+以 GitLab Runner 19.5.3 與兩台 Debian 13 VM 執行，兩種 executor 都得到相同的過程。兩個 job 同時等待時，taskscaler 取用 `pool-1` 與 `pool-2`，每台執行一個 job。job 結束後，runner 的 log 依序出現 `instance marked for removal`，原因是 `instance reached max use count`，以及 `instance pruned`。第三個 job 再取用其中一台。
+
+:::caution[max_use_count 不會清空主機]
+static plugin 的刪除只是把主機標成可以再取用，不改變主機的內容。上述執行以 `max_use_count = 1` 設定 Instance executor，前一個 job 在家目錄建立的檔案，下一個 job 仍然讀得到。所以它不能代替 [容量設計](/handbook/zh-tw/ci/gitlab-runner/executors/docker-autoscaler/#容量設計) 中每個 job 一台新機器的隔離，只用於試用，或執行互相信任的 job。
+:::
+
+- runner 連線時不檢查主機的 host key ([ssh.go](https://gitlab.com/gitlab-org/fleeting/fleeting/-/blob/6ed75a33d303fb14a495af7e33bf519d3c588c18/connector/ssh.go#L82))。任何在這個位址回應的主機都會收到 job 與它的變數，所以只列出你自己的主機，並讓 runner 經由你信任的私有網路連線。
+- 為試用另外產生一把 SSH 金鑰，金鑰檔只讓執行 runner 的帳號讀取。這把金鑰能登入每一台列出的主機。Docker Autoscaler 的 `username` 屬於 `docker` 群組，所以取得金鑰就等於取得主機的 root 權限。Instance executor 的 job 則以 `username` 的帳號直接在主機上執行。因此不要列出還有其他用途或與他人共用的主機。
+- 所有主機使用同一個 SSH port。[plugin 的設定](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-static/-/blob/v0.2.0/README.md#config) 沒有每台主機的 port，不是 22 時，在 `connector_config` 設定 `protocol_port`。
+- plugin 只在記憶體中記錄哪些主機使用中 ([provider.go](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-static/-/blob/v0.2.0/provider.go))，所以不要把同一台主機列在兩個 `[[runners]]` 中。
 
 ## 常見問題
 
