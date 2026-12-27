@@ -284,7 +284,7 @@ Quadlet 的 `.container` 檔案有對應的鍵 ([`podman-systemd.unit(5)`](https
 - **逃出容器之後。** 系統的 dockerd 建立的容器逃出後是主機的 root。[rootless Podman](/handbook/zh-tw/containers/engines/concepts/rootless/) 或 [rootless Docker](/handbook/zh-tw/containers/engines/guides/rootless-docker/) 把後果限制在一個使用者。
 - **程式本來就有的權限。** 攻擊者能用程式的資料庫密碼讀取資料，也能經由允許的連線送出去。這要靠資料庫的權限與網路的規則限制。
 - **主機上的服務。** 在 Docker 上，`--internal` 的網路仍然連得到主機監聽所有位址的服務。
-- **映像檔本身。** 惡意的映像檔在這些限制內仍然會執行。
+- **映像檔本身。** 惡意的映像檔在這些限制內仍然會執行。映像檔的來源見 [映像檔的供應鏈](/handbook/zh-tw/containers/engines/concepts/image-supply-chain/)。
 
 ## 清理
 

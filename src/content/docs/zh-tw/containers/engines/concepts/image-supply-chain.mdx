@@ -1,0 +1,71 @@
+---
+title: 映像檔的供應鏈
+description: 說明 digest，簽章，SBOM 與政策各自回答映像檔的哪一個問題，簽章與 SBOM 如何以 digest 連到映像檔，以及它們擋不住哪些攻擊。
+sidebar:
+  label: 映像檔供應鏈
+  order: 6
+---
+
+`podman pull` 會驗證收到的每個物件都符合它的 digest，但這只說明內容在傳輸中沒有改變。有人取得 registry 的寫入權限，把 `app:1.0` 指向另一個映像檔時，拉取一樣成功: 新的映像檔有它自己的正確 digest。從原始碼到執行中的容器，每一段都可能被替換，這一整段過程稱為供應鏈。
+
+下面四種機制各回答一個問題，彼此不能代替:
+
+| 機制 | 回答的問題 | 沒有回答的問題 |
+| --- | --- | --- |
+| digest | 收到的是不是這些位元組 | 這些位元組是誰產生的 |
+| 簽章 | 誰認可了這個 digest | 內容有沒有漏洞或惡意程式 |
+| SBOM | 映像檔中有哪些套件與版本 | 清單是否完整，套件是否安全 |
+| 政策 | 這台主機接受哪些映像檔 | 映像檔執行後做什麼 |
+
+## 簽章: 誰認可了這個 digest
+
+簽署映像檔時，簽的不是 layer，而是一小份 JSON，其中有 manifest 的 digest。manifest 以 digest 指向 config 與每個 layer，所以簽了 manifest 的 digest，就涵蓋映像檔的全部內容。Cosign 的 JSON 稱為 simple signing payload ([Cosign Signature Specifications](https://github.com/sigstore/cosign/blob/v2.5.0/specs/SIGNATURE_SPEC.md#simple-signing)):
+
+```json
+{
+  "critical": {
+    "identity": { "docker-reference": "registry.example.com/app" },
+    "image": { "docker-manifest-digest": "sha256:…" },
+    "type": "cosign container image signature"
+  },
+  "optional": null
+}
+```
+
+簽章與映像檔分開存放，所以簽署不改變映像檔的 digest，同一個映像檔也可以有多個簽章。Cosign 2 把簽章推送到同一個 repository，tag 由 digest 算出: `sha256:97fc…` 的簽章在 `sha256-97fc….sig` ([Tag-based Discovery](https://github.com/sigstore/cosign/blob/v2.5.0/specs/SIGNATURE_SPEC.md#tag-based-discovery))。因此把映像檔複製到另一個 registry 時，要連同簽章一起複製，否則新的位置沒有簽章。
+
+驗證需要知道該相信誰。做法有兩種:
+
+- **金鑰**: 簽署的人保管私鑰，驗證的人事先取得公鑰。不需要外部服務，適合內部的 registry。代價是保管與更換金鑰: 私鑰外洩後，攻擊者能簽任何映像檔，而每個驗證的地方都要換掉公鑰。
+- **身分 (keyless)**: 簽署時產生只用一次的金鑰，Fulcio 依 OIDC 登入的身分簽發短期憑證，簽署的事件記錄在公開的 Rekor ([Sigstore](https://docs.sigstore.dev/about/overview/))。沒有長期的私鑰要保管，驗證時比對的是身分，例如某個 CI workflow。代價是依賴這些服務，而且身分與簽章會永久留在公開的紀錄中，所以不要用它簽署內部的映像檔。
+
+## SBOM: 裡面有什麼
+
+SBOM (software bill of materials) 是映像檔中套件與版本的清單，常見的格式是 [SPDX](https://spdx.dev/) 與 [CycloneDX](https://cyclonedx.org/)。它的用途在映像檔發布之後: 某個套件公布漏洞時，在 SBOM 中搜尋就知道哪些映像檔含有它，不必逐一拉取。
+
+掃描工具以各種套件系統的檔案辨認套件，例如套件資料庫與 lock 檔，認不出的檔案不在清單中 ([Syft 支援的套件](https://oss.anchore.com/docs/capabilities/all-packages/))。BuildKit 預設也只掃描最後一個 stage，所以只在 build stage 用過的工具不在其中 ([SBOM attestations](https://docs.docker.com/build/metadata/attestations/sbom/))。
+
+一個獨立的 SBOM 檔案沒有說明它屬於哪個映像檔，也可能被改過。in-toto attestation 解決這個問題: 一份 statement 寫明 `subject` 的 digest 與內容的類型，把 SBOM 放在 `predicate`，再整份簽署 ([Statement](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md))。同一個格式也用來記錄映像檔由哪個 builder 從哪個 commit 建置，稱為 provenance ([SLSA](https://slsa.dev/spec/v1.2/build-provenance))。
+
+## 政策: 由誰拒絕
+
+簽章放在 registry 中不會擋下任何映像檔，拉取的一端要驗證並拒絕。Podman 與 Skopeo 讀取 `policy.json`，依 registry 或 repository 決定要求: 接受任何映像檔，全部拒絕，或必須有指定公鑰的簽章 ([`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md))。Debian 套件的政策接受全部，所以沒有設定就沒有驗證。
+
+Docker Engine 不讀取 `policy.json`。它原有的簽章功能 Docker Content Trust 已經停用，`notary.docker.io` 在 2026-12-08 關閉 ([Docker Content Trust](https://docs.docker.com/retired/#docker-content-trust-dct))。使用 Docker 時，在部署的腳本中先以 `cosign verify` 驗證，再以驗證過的 digest 執行。這只約束經過這個腳本的部署，不約束直接執行 `docker run` 的人。
+
+## 擋不住的攻擊
+
+- **簽署之前的替換。** 原始碼，相依套件或建置主機被入侵時，產生的惡意映像檔會得到正確的簽章。簽章把信任移到簽署的地方，私鑰與 CI 的權限因此成為新的目標。
+- **已知的舊漏洞。** 簽章不評價內容。一年前簽署，現在有漏洞的映像檔仍然通過驗證。
+- **換成另一個簽署過的映像檔。** Cosign 2 的簽章只記錄 repository，不記錄 tag。能寫入 registry 的人可以把 `app:2.0` 指向簽署過的 `app:1.0`，驗證仍然通過 ([`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md#sigstoresigned))。部署時指定 digest 才能避免。
+- **執行時的攻擊。** 映像檔可信不代表程式沒有弱點。限制容器能做的事，見 [強化容器](/handbook/zh-tw/containers/engines/guides/harden-a-container/)。
+
+## 從哪裡開始
+
+每一步都有維護的成本，所以依序加上，前一步沒有做好時，後一步的價值有限:
+
+1. 以 digest 固定基底映像檔與部署的映像檔。這一步不需要金鑰，見 [撰寫 Containerfile](/handbook/zh-tw/containers/engines/guides/write-a-containerfile/#以-digest-固定基底)。
+2. 為每個發布的映像檔產生 SBOM，並確認有人在漏洞公布時查詢它。沒有人查詢的 SBOM 只是多一個檔案。
+3. 由 CI 簽署自己建置的映像檔，並在執行的主機設定政策。
+
+只在自己的電腦上建置並執行的映像檔沒有經過別人的手，簽署它沒有好處。實際操作見 [簽署與驗證映像檔](/handbook/zh-tw/containers/engines/guides/sign-and-verify-images/)。

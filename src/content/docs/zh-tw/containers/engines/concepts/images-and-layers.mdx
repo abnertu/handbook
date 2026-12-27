@@ -65,6 +65,8 @@ tag 是 registry 中一個可以改寫的名稱。發布者推送新的映像檔
 
 layer 有兩個雜湊。manifest 中的 digest 是壓縮後 blob 的 sha256，用來下載與驗證。config 中的 diff_id 是解壓縮後 tar 的 sha256，代表這一層的內容 ([Layer DiffID](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/config.md#layer-diffid))。上面的 manifest 中，layer 的 digest 是 `916b0eb9…`，diff_id 是 `f06a042a…`。同樣的內容以不同的方式壓縮，digest 就不同而 diff_id 相同，[練習 2](/handbook/zh-tw/containers/engines/labs/02-build-and-inspect-image/) 在 Podman 匯出的映像檔中看到這件事。
 
+digest 不說明內容由誰產生。簽章與 SBOM 見 [映像檔的供應鏈](/handbook/zh-tw/containers/engines/concepts/image-supply-chain/)。
+
 ## overlayfs: 把 layer 疊成根檔案系統
 
 引擎把每個 layer 解開成一個目錄，再以 overlayfs 疊起來: 下面幾層是唯讀的 `lowerdir`，最上面是容器專屬，可寫的 `upperdir`，兩者合併成容器看到的 `merged` 目錄 ([Overlay Filesystem](https://docs.kernel.org/filesystems/overlayfs.html))。Docker 的 `overlay2` 驅動程式在 `docker inspect` 的 `GraphDriver` 中列出這些目錄:

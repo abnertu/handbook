@@ -1,0 +1,237 @@
+---
+title: 簽署映像檔並拒絕未簽署的映像檔
+description: 以 Cosign 的金鑰簽署映像檔，以 policy.json 只接受有簽章的映像檔，再產生 SBOM 並以簽署過的 attestation 附加到映像檔。
+sidebar:
+  label: 簽署與驗證映像檔
+  order: 11
+lab:
+  env: containers
+  versions: [podman]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-28
+:::
+
+registry 的寫入權限外洩時，攻擊者可以把 tag 指向自己的映像檔，拉取的主機不會發現。簽署映像檔並在主機上設定政策之後，Podman 與 Skopeo 拒絕沒有正確簽章的映像檔。
+
+代價是要保管一把私鑰，並把公鑰與政策放到每一台主機。私鑰外洩時，每台主機都要更換公鑰。簽章證明誰認可了映像檔，不證明內容安全，見 [映像檔的供應鏈](/handbook/zh-tw/containers/engines/concepts/image-supply-chain/)。
+
+## 先決條件
+
+- 一台裝有 Podman 5 的 Debian 13 主機，以一般使用者執行。
+- 讀過 [映像檔的供應鏈](/handbook/zh-tw/containers/engines/concepts/image-supply-chain/)。
+- Cosign，Skopeo 與 `jq`:
+
+```sh
+sudo apt-get install -y cosign skopeo jq
+```
+
+## 準備 registry 與映像檔
+
+本頁在本機啟動一個沒有 TLS 的 registry，所以指令加上關閉 TLS 驗證的旗標。使用自己的 registry 時，把 `localhost:5077/handbook-app` 換成你的 repository，並拿掉這些旗標:
+
+```sh
+mkdir -p ~/handbook-chain/build ~/handbook-chain/registries.d
+cd ~/handbook-chain
+podman run -d --name handbook-registry -p 127.0.0.1:5077:5000 docker.io/library/registry:3
+sleep 2
+```
+
+{/* lab: file=build/Containerfile */}
+
+```dockerfile title="build/Containerfile"
+FROM docker.io/library/alpine:3.25
+RUN echo 1.0 >/version
+```
+
+推送時把 digest 寫進檔案。之後簽署的是這個 digest，不是 tag，因為 tag 可能在推送與簽署之間被改寫:
+
+```sh
+podman build -q -t localhost:5077/handbook-app:1.0 build
+podman push -q --tls-verify=false --digestfile digest localhost:5077/handbook-app:1.0
+cat digest
+```
+
+```text
+…
+sha256:…
+```
+
+第一行是映像檔的 ID，第二行是 digest。
+
+## 產生金鑰並簽署
+
+Cosign 以密碼加密私鑰。在終端機中執行時，它會詢問密碼。腳本以環境變數 `COSIGN_PASSWORD` 提供，下面從只有自己能讀的檔案讀取，所以密碼不出現在指令中。金鑰與密碼放在 `keys` 目錄，在建置內容 `build` 之外，所以 Containerfile 中的 `COPY` 不會把它們放進映像檔:
+
+```sh
+(umask 077 && mkdir keys && head -c 24 /dev/urandom | base64 >keys/pass)
+(cd keys && COSIGN_PASSWORD=$(cat pass) cosign generate-key-pair)
+stat -c '%a %n' keys keys/cosign.key keys/cosign.pub
+```
+
+```text
+700 keys
+600 keys/cosign.key
+644 keys/cosign.pub
+```
+
+`cosign.key` 與密碼只留在簽署的地方，例如 CI 的 secret。`cosign.pub` 可以公開，並放到每台驗證的主機。
+
+Cosign 預設把簽署的紀錄上傳到公開的 Rekor，其中有簽章，公鑰與簽署內容的雜湊 ([`tlog.go`](https://github.com/sigstore/cosign/blob/v2.5.0/pkg/cosign/tlog.go#L232-L252))，而且不能刪除。知道 repository 與 digest 的人可以算出這個雜湊，由此確認映像檔被簽署過。內部的映像檔以 `--tlog-upload=false` 關閉上傳:
+
+```sh
+COSIGN_PASSWORD=$(cat keys/pass) cosign sign --key keys/cosign.key --tlog-upload=false --yes "localhost:5077/handbook-app@$(cat digest)"
+```
+
+沒有上傳紀錄時，驗證要加上 `--insecure-ignore-tlog=true`，否則 Cosign 找不到紀錄而失敗。代價是少了公開的時間證明: 私鑰外洩後，無法從紀錄分辨哪些簽章是外洩之前產生的:
+
+```sh
+cosign verify --key keys/cosign.pub --insecure-ignore-tlog=true "localhost:5077/handbook-app@$(cat digest)" 2>/dev/null | jq -c '.[0].critical.identity'
+```
+
+```text
+{"docker-reference":"localhost:5077/handbook-app"}
+```
+
+簽章只記錄 repository，沒有 tag。
+
+## 只接受簽署過的映像檔
+
+政策是一個 JSON 檔案，依映像檔的來源決定要求。下面的政策要求 `localhost:5077/handbook-app` 必須有這把公鑰的簽章，並拒絕其他來源。`matchRepository` 是必要的，因為 Cosign 的簽章沒有 tag，預設的比對方式會拒絕它。讀取簽章還要在 `registries.d` 開啟 `use-sigstore-attachments`，否則簽署過的映像檔也會被拒絕:
+
+```sh
+jq -n --arg key "$PWD/keys/cosign.pub" '{
+  default: [{type: "reject"}],
+  transports: {docker: {"localhost:5077/handbook-app": [{
+    type: "sigstoreSigned", keyPath: $key,
+    signedIdentity: {type: "matchRepository"}
+  }]}}
+}' >policy.json
+printf 'docker:\n  localhost:5077/handbook-app:\n    use-sigstore-attachments: true\n' >registries.d/handbook-app.yaml
+```
+
+先用 Skopeo 測試這兩個檔案。它以 `--policy` 與 `--registries.d` 讀取指定的檔案 ([`skopeo(1)`](https://github.com/podman-container-tools/skopeo/blob/v1.18.0/docs/skopeo.1.md))，所以主機原有的政策不受影響。目的地 `containers-storage:` 是 Podman 的映像檔儲存位置，複製完成後 Podman 就能執行它:
+
+```sh
+podman rmi localhost:5077/handbook-app:1.0
+skopeo --policy policy.json --registries.d registries.d copy -q --src-tls-verify=false \
+  docker://localhost:5077/handbook-app:1.0 containers-storage:localhost:5077/handbook-app:1.0
+podman run --rm localhost:5077/handbook-app:1.0 cat /version
+```
+
+```text
+1.0
+```
+
+再推送一個沒有簽署的映像檔。推送成功，複製失敗:
+
+```sh
+podman tag docker.io/library/alpine:3.25 localhost:5077/handbook-app:1.1
+podman push -q --tls-verify=false localhost:5077/handbook-app:1.1
+podman rmi localhost:5077/handbook-app:1.1
+```
+
+{/* lab: exit=nonzero */}
+
+```sh
+skopeo --policy policy.json --registries.d registries.d copy -q --src-tls-verify=false \
+  docker://localhost:5077/handbook-app:1.1 containers-storage:localhost:5077/handbook-app:1.1
+```
+
+```text
+… level=fatal msg="Source image rejected: A signature was required, but no signature exists"
+```
+
+## 套用到主機的 Podman
+
+到這裡為止，只有帶著 `--policy` 與 `--registries.d` 的 Skopeo 指令受這份政策約束。主機的 `podman pull` 與 `podman run` 仍然只依原有的政策，預設會接受未簽署的映像檔: 它們沒有指定這兩個檔案的公開旗標，而是讀取固定的位置。測試通過後，把規則加入下列檔案，Podman 就會以同一個錯誤拒絕未簽署的映像檔:
+
+| 要加入的內容 | 所有使用者 | 單一使用者 |
+| --- | --- | --- |
+| `transports.docker` 下的規則 | `/etc/containers/policy.json` | `~/.config/containers/policy.json` |
+| `registries.d/handbook-app.yaml` | `/etc/containers/registries.d/` | `~/.config/containers/registries.d/` |
+
+公鑰也要放到固定的位置，例如 `/etc/containers/keys/`，並修改規則的 `keyPath`。
+
+:::caution
+把規則合併到現有的 `policy.json`，不要以本頁的檔案取代它: 本頁的 `default` 是 `reject`，會拒絕其他所有來源，而取代也會刪除原有的規則。使用者的 `policy.json` 或 `registries.d` 存在時，Podman 完全不讀 `/etc` 中對應的檔案或目錄 ([`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md)，[`containers-registries.d(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-registries.d.5.md))。建立使用者的檔案之前，先把 `/etc` 中的規則複製進去。
+:::
+
+使用者能以自己的檔案取代 `/etc` 的政策，所以政策防的是錯誤的映像檔，不是主機上的使用者。它在取得映像檔時檢查，不在啟動時檢查，已經在本機的映像檔不受影響。`transports.docker` 的規則只管 registry。以 `podman load` 讀入的檔案屬於其他 transport，適用 `default`。
+
+Docker Engine 不讀取這些檔案。使用 Docker 時，在執行之前以同一個 `cosign verify` 驗證，再以 `localhost:5077/handbook-app@sha256:…` 執行。
+
+## 簽章擋不住換 tag
+
+把簽署過的 `1.0` 以新的 tag 複製一次，代表有人把舊版本當成新版本發布:
+
+```sh
+skopeo --policy policy.json --registries.d registries.d copy -q --remove-signatures \
+  --src-tls-verify=false --dest-tls-verify=false \
+  docker://localhost:5077/handbook-app:1.0 docker://localhost:5077/handbook-app:2.0
+skopeo --policy policy.json --registries.d registries.d copy -q --src-tls-verify=false \
+  docker://localhost:5077/handbook-app:2.0 containers-storage:localhost:5077/handbook-app:2.0
+podman run --rm localhost:5077/handbook-app:2.0 cat /version
+```
+
+```text
+1.0
+```
+
+`2.0` 通過政策，執行的卻是 `1.0`，因為 digest 相同，簽章也就有效。以 `podman push --sign-by-sigstore-private-key` 簽署時，簽章含有 tag，政策可以拿掉 `matchRepository` 而拒絕換過的 tag ([`containers-policy.json(5)`](https://github.com/containers/image/blob/0851c2a5b580edd3409d331e89489f88d3b1962a/docs/containers-policy.json.5.md#signedby))，但 Cosign 的簽章也會被拒絕。部署時指定 digest，tag 就不再影響結果。
+
+## 附加 SBOM
+
+[Syft](https://github.com/anchore/syft) 讀取映像檔中的套件資料庫並產生 SBOM。Debian 13 沒有它的套件，所以以容器執行。它只需要匯出的映像檔，所以只掛載這一個檔案，而且是唯讀，也不給它網路。它看不到 `keys` 目錄，結果由標準輸出寫進檔案:
+
+```sh
+podman save -q --format oci-archive -o app.tar localhost:5077/handbook-app:1.0
+podman run --rm --network none -v "$PWD/app.tar:/app.tar:ro" docker.io/anchore/syft:v1.58.0 \
+  scan -q oci-archive:/app.tar -o spdx-json >sbom.spdx.json
+jq -r '.packages[] | select(.name == "musl") | .name + " " + .versionInfo' sbom.spdx.json
+```
+
+```text
+musl …
+```
+
+`…` 是基底映像檔中 musl 的版本。這個檔案沒有說明它屬於哪個映像檔，也可以被修改。`cosign attest` 把它放進 attestation，寫入映像檔的 digest 後簽署並推送:
+
+```sh
+COSIGN_PASSWORD=$(cat keys/pass) cosign attest --key keys/cosign.key --tlog-upload=false --yes \
+  --type spdxjson --predicate sbom.spdx.json "localhost:5077/handbook-app@$(cat digest)"
+```
+
+需要 SBOM 的人先驗證，再取出內容。`payload` 是 base64 編碼的 statement:
+
+```sh
+cosign verify-attestation --key keys/cosign.pub --insecure-ignore-tlog=true --type spdxjson \
+  "localhost:5077/handbook-app@$(cat digest)" 2>/dev/null |
+  jq -r .payload | base64 -d | jq -r '.predicateType, (.predicate.packages[] | select(.name == "musl") | .name + " " + .versionInfo)'
+```
+
+```text
+https://spdx.dev/Document
+musl …
+```
+
+政策只檢查映像檔的簽章，不檢查有沒有 SBOM。漏洞公布時，以上面的 `jq` 在保存的 SBOM 中搜尋套件名稱。
+
+## 清理
+
+刪除 registry，本頁建置的映像檔與目錄。目錄中有私鑰，刪除後不能再以它簽署:
+
+```sh
+podman rm -f -v handbook-registry
+podman rmi localhost:5077/handbook-app:1.0 localhost:5077/handbook-app:2.0
+podman images -q localhost:5077/handbook-app | wc -l
+cd ~
+rm -r ~/handbook-chain
+```
+
+```text
+0
+```
+
+拉取的 `alpine:3.25`，`registry:3` 與 `anchore/syft:v1.58.0` 留在本機，因為你可能也在其他地方使用它們。不再需要時，以 `podman rmi` 刪除。Cosign，Skopeo 與 `jq` 也留在主機上。
