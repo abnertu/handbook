@@ -845,7 +845,7 @@ class Runner:
                         f"probe {name} needs a {PROBE_VM[name]} VM in profile {self.profile}"
                     )
 
-            request = {"op": "probe", "command": command}
+            request: dict[str, object] = {"op": "probe", "command": command}
             if in_work_dir:
                 request.update(command=f"./{command}", in_work_dir=True)
 

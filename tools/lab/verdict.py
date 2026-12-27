@@ -290,6 +290,7 @@ def cmd_pages(arg: str) -> int:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("run_page", lp.TOOL / "run-page.py")
+    assert spec and spec.loader
     run_page = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(run_page)
     failures = []

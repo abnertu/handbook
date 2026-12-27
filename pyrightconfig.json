@@ -1,0 +1,7 @@
+{
+  "include": ["tools/lab"],
+  "exclude": ["node_modules"],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "standard",
+  "reportMissingModuleSource": "none"
+}

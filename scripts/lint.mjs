@@ -109,10 +109,12 @@ async function python() {
 	const files = pythonFiles();
 	const linted = run(await toolPath('ruff'), ['check', '--no-cache', ...files]);
 	const spaced = run('python3', [BLANK_LINES, ...files]);
+	// The names of the files, because pyright passes when its configuration matches no file.
+	const typed = run(`${ROOT}node_modules/.bin/pyright`, files);
 
 	console.log(`python: ${String(files.length)} files`);
 
-	return linted && spaced;
+	return linted && spaced && typed;
 }
 
 /** @returns {Promise<boolean>} */

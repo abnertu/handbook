@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 STATE = Path("/var/lib/lab/gitlab")
 SECRETS = Path("/var/lib/lab/secrets")
@@ -63,7 +64,7 @@ class Api:
         self.context = ssl.create_default_context() if scheme == "https" else None
         self.project = (STATE / "project.id").read_text().strip()
 
-    def call(self, method: str, path: str, body: dict | None = None, raw: bool = False):
+    def call(self, method: str, path: str, body: dict | None = None, raw: bool = False) -> Any:
         return self.send(method, "/v4" + path, body, raw)
 
     def graphql(self, query: str) -> dict:
@@ -73,7 +74,7 @@ class Api:
 
         return answer["data"]
 
-    def send(self, method: str, path: str, body: dict | None = None, raw: bool = False):
+    def send(self, method: str, path: str, body: dict | None = None, raw: bool = False) -> Any:
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             self.base + path,
