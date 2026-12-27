@@ -9,10 +9,10 @@ lab:
 ---
 
 :::note[驗證]
-實機執行: Arch Linux 主機，QEMU 11.1.4，2026-12-15
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
 :::
 
-cloud-init 在第一次開機時讀取資料來源，依其中的 user-data 設定 guest。[開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) 的 user-data 只放了一把 SSH 公鑰。本頁加上帳號，套件，檔案與指令。代價是多數設定只在一個 instance 的第一次開機套用，之後改了 user-data 要換 instance-id 或換一個新的 overlay。user-data 有錯時 VM 照樣開機，登不進去時，錯誤只看得到 serial console 上的訊息。
+cloud-init 在第一次開機時讀取資料來源，依其中的 user-data 設定 guest。[開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/) 的 user-data 只放了一把 SSH 公鑰。本頁加上帳號，套件，檔案與指令。代價是多數設定只在一個 instance 的第一次開機套用，之後改了 user-data 要換 instance-id 或換一個新的 overlay。user-data 有錯時 VM 照樣開機，登不進去時，要從 serial console 的訊息找出錯誤。
 
 ## 先決條件
 
@@ -94,10 +94,10 @@ vm_start() {
     -drive if=virtio,file=seed.iso,format=raw,readonly=on \
     -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
     -display none -serial file:serial.log -daemonize -pidfile vm.pid
-  timeout 120 sh -c 'until ssh -n -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
+  timeout 120 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done'
 }
 vm_ssh() {
-  ssh -i vm_key -p 2222 -o UserKnownHostsFile=known_hosts "$@"
+  ssh -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts "$@"
 }
 vm_stop() {
   vm_ssh debian@127.0.0.1 'sudo poweroff'
@@ -197,7 +197,7 @@ ci-2
 
 ## 找出 user-data 的錯誤
 
-開機前先檢查 user-data，可以省下一次失敗的開機。下面把 `packages` 誤寫成 `package`，交給已經開機的 VM 中的 `cloud-init schema` 檢查:
+user-data 可以先在一台已經開機的 VM 中檢查，再用來開下一台 VM，省下一次失敗的開機。下面把 `packages` 誤寫成 `package`，交給目前這台 VM 中的 `cloud-init schema` 檢查:
 
 {/* lab: exit=nonzero */}
 
@@ -209,11 +209,11 @@ sed 's/^packages:/package:/' seed/user-data | vm_ssh debian@127.0.0.1 'cat >typo
 Error: Cloud config schema errors: package: Additional properties are not allowed ('package' was unexpected)
 ```
 
-user-data 有錯誤時，VM 照樣開機，結果視錯誤而定。登不進去時，`serial.log` 是唯一的線索，因為 cloud-init 把警告印在 serial console。以 `grep -a 'cloud-init.*WARNING' serial.log` 找出它們:
+user-data 有錯誤時，VM 照樣開機，結果視錯誤而定。登不進去時，先看 `serial.log`，因為 cloud-init 把警告印在 serial console。以 `grep -a 'cloud-init.*WARNING' serial.log` 找出它們:
 
 | user-data 的問題 | 結果 | `serial.log` 中的訊息 |
 | --- | --- | --- |
-| 沒有 seed | cloud-init 停用，sshd 沒有主機金鑰，SSH 逾時 | 沒有 `cloud-init` 的訊息。見 [練習 1](/handbook/zh-tw/virtualization/qemu-kvm/labs/01-first-vm/) |
+| 沒有 seed | cloud-init 停用，sshd 沒有啟動，SSH 逾時 | `Failed to start ssh.service`，沒有 `cloud-init` 的訊息。見 [練習 1](/handbook/zh-tw/virtualization/qemu-kvm/labs/01-first-vm/) |
 | 第一行不是 `#cloud-config` | user-data 被略過，沒有公鑰，`Permission denied (publickey)` | `Unhandled non-multipart (text/x-not-multipart) userdata` |
 | YAML 語法錯誤，例如縮排錯誤 | 整份 user-data 無效，沒有公鑰，`Permission denied (publickey)` | `Failed loading yaml blob` |
 | 不認得的鍵，例如 `package` | 可以登入，只有那個鍵沒有作用。`cloud-init status` 結束碼 2 | `cloud-config failed schema validation!` |
