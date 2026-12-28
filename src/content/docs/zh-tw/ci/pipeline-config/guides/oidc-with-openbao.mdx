@@ -1,0 +1,220 @@
+---
+title: 以 OIDC 取得短期憑證
+description: 讓 GitLab 的部署 job 以 id_tokens 登入 OpenBao，只在 main 取得五分鐘有效的憑證，並確認其他分支與錯誤的 aud 都被拒絕。
+sidebar:
+  label: 以 OIDC 取得憑證
+  order: 10
+lab:
+  env: gitlab
+  versions: [gitlab, podman]
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitLab 19.5.3，Podman 5.4.2，2026-12-28，網頁介面步驟以 API 執行，取代 6 個讀者自訂值
+:::
+
+把部署用的密碼存成 CI/CD 變數時，密碼長期有效，每個拿得到變數的 job 都能留下一份。本指南改用 ID token: GitLab 為 job 簽發一個說明自己身分的 token，[OpenBao](https://openbao.org/) 核對它的簽章與內容，再發給 job 一個五分鐘有效，只能讀取一個 secret 的 token。原理見 [job 的身分與 OIDC](/handbook/zh-tw/ci/pipeline-config/concepts/job-identity/)。
+
+代價是多維護一個服務，而且它的條件決定誰能部署。專案只有一個 secret，也沒有其他系統使用它時，protected 變數就夠了。
+
+## 先決條件
+
+- 一個測試用的 GitLab 專案，預設分支是 `main`，而且你能推送到它。
+- 一個使用 Docker executor，執行沒有 tags 的 job 的 runner，見 [安裝與註冊 runner](/handbook/zh-tw/ci/gitlab-runner/guides/install-register/)。
+- 一台裝有 Podman 的 Linux 主機。它能連到 GitLab，job 的容器也能連到它的 8200 port。使用 Docker 時把指令中的 `podman` 換成 `docker`。
+
+{/* lab: hook=ready-runner */}
+
+## 1. 啟動測試用的 OpenBao
+
+:::caution
+這是 [dev server](https://openbao.org/docs/concepts/dev-server/)，只用於測試: 資料放在記憶體，停止後就消失，連線不加密，root token 印在容器的 log 中。ID token，OpenBao 的 token 與 secret 都經過這條連線。8200 port 對主機的所有網路介面開放，所以在隔離的網路中執行，也不要放入真正的 secret。正式環境使用 TLS 與持久的儲存。
+:::
+
+```sh
+podman run --detach --name oidc-openbao --publish 8200:8200 \
+  docker.io/openbao/openbao:2.7.4 server -dev -dev-listen-address=0.0.0.0:8200
+bao() {
+  podman exec --interactive --env BAO_ADDR=http://127.0.0.1:8200 oidc-openbao bao "$@"
+}
+until bao status >/dev/null 2>&1; do sleep 1; done
+```
+
+函式 `bao` 在容器中執行 OpenBao 的指令。dev server 已經在容器中以 root token 登入，所以這些指令不需要 token。
+
+存入一個隨機的密碼，代表部署用的憑證。值從 stdin 讀取，不出現在指令的參數中:
+
+```sh
+head -c 18 /dev/urandom | base64 | bao kv put -mount=secret deploy password=- >/dev/null
+```
+
+policy `deploy-read` 只能讀取這個 secret。KV 第 2 版的 API 路徑在 mount 之後多一層 `data` ([KV version 2](https://openbao.org/docs/secrets/kv/kv-v2/)):
+
+```sh
+bao policy write deploy-read - <<'POLICY'
+path "secret/data/deploy" {
+  capabilities = ["read"]
+}
+POLICY
+```
+
+## 2. 信任 GitLab
+
+`oidc_discovery_url` 是 GitLab 的網址。OpenBao 從它的 `/.well-known/openid-configuration` 取得公鑰，不需要在 GitLab 存放任何 secret:
+
+{/* lab: replace="https://gitlab.example.com http://gitlab.example.com" */}
+
+```sh
+bao auth enable jwt
+bao write auth/jwt/config oidc_discovery_url=https://gitlab.example.com
+```
+
+role 決定哪些 token 可以登入，以及登入後得到什麼。把下列內容存成 `~/deploy-role.json`，並把 `my-group/my-project` 換成專案的路徑，`1234` 換成專案首頁顯示的 project ID，`openbao.example.com` 換成主機的名稱或位址:
+
+{/* lab: file=/home/lab/deploy-role.json replace="my-group/my-project root/lab 1234 1 openbao.example.com 192.168.77.20" */}
+
+```json title="~/deploy-role.json"
+{
+  "role_type": "jwt",
+  "user_claim": "project_id",
+  "bound_audiences": ["http://openbao.example.com:8200"],
+  "bound_claims": {
+    "project_path": "my-group/my-project",
+    "project_id": "1234",
+    "ref_type": "branch",
+    "ref": "main",
+    "ref_protected": "true"
+  },
+  "token_policies": ["deploy-read"],
+  "token_ttl": "5m",
+  "token_max_ttl": "5m"
+}
+```
+
+以這個檔案建立 role:
+
+```sh
+bao write auth/jwt/role/deploy - <~/deploy-role.json
+```
+
+- `bound_claims` 的每一項都要符合 ([Bound claims](https://openbao.org/docs/auth/jwt/#bound-claims))。只檢查專案時，它的任何分支都能登入。只檢查 `ref` 時，GitLab 上任何專案的 `main` 都能登入。`ref_type` 排除名稱是 `main` 的 tag。
+- 專案改名後，別人可以使用原來的路徑，但 `project_id` 不會換人，所以同時檢查兩者 ([Use ID token claims in cloud trust policies](https://docs.gitlab.com/ci/secrets/id_token_authentication/#use-id-token-claims-in-cloud-trust-policies))。
+- `ref_protected` 是 `true` 時，`main` 受到 protected 分支的規則保護 ([Token payload](https://docs.gitlab.com/ci/secrets/id_token_authentication/#token-payload))。有人取消保護時，登入隨之失敗。
+- `bound_audiences` 是 token 的收件者。簽發給另一個服務的 token 因此不能拿來登入 OpenBao。
+- `token_ttl` 與 `token_max_ttl` 讓登入得到的 token 在五分鐘後失效。
+
+## 3. 在 job 中登入
+
+在工作站以 `git clone <專案的網址> ~/oidc-guide` 取得專案，再於這個目錄加入設定:
+
+```sh
+mkdir -p ~/oidc-guide
+```
+
+{/* lab: file=/home/lab/oidc-guide/.gitlab-ci.yml replace="openbao.example.com 192.168.77.20" */}
+
+```yaml title=".gitlab-ci.yml"
+deploy:
+  image:
+    name: docker.io/openbao/openbao:2.7.4
+    entrypoint: [""]
+  timeout: 5 minutes
+  id_tokens:
+    BAO_ID_TOKEN:
+      aud: http://openbao.example.com:8200
+  variables:
+    BAO_ADDR: http://openbao.example.com:8200
+  script:
+    - |
+      BAO_TOKEN=$(printf '%s' "$BAO_ID_TOKEN" |
+        bao write -field=token auth/jwt/login role=deploy jwt=-)
+      export BAO_TOKEN
+    - password=$(bao kv get -mount=secret -field=password deploy)
+    - echo "password has ${#password} characters"
+    - bao token revoke -self
+```
+
+- [`id_tokens`](https://docs.gitlab.com/ci/yaml/#id_tokens) 建立變數 `BAO_ID_TOKEN`，只有這個 job 拿得到它。`aud` 必須與 role 的 `bound_audiences` 相同。
+- `jwt=-` 從 stdin 讀取 token，所以它不出現在行程的參數中。
+- 實際的 job 在這裡使用 `$password` 部署。不要印出它: GitLab 遮蔽的是設定為 masked 的 CI/CD 變數，不包括 job 自己取得的值。
+- `revoke -self` 在 job 結束前撤銷 token，不等它過期。
+
+GitLab 的 [`secrets`](https://docs.gitlab.com/ci/yaml/#secrets) 關鍵字能代替這些登入的指令，但需要 Premium 或 Ultimate ([Use HashiCorp Vault secrets](https://docs.gitlab.com/ci/secrets/hashicorp_vault/))。
+
+把檔案 commit 到 `main` 並推送。job 取得密碼，印出它的長度:
+
+{/* lab: hook=pipeline ci=/home/lab/oidc-guide/.gitlab-ci.yml jobs="deploy:success" trace="password has 24 characters|Success! Revoked token (if it existed)" id=main */}
+
+```text
+password has 24 characters
+Success! Revoked token (if it existed)
+```
+
+## 確認結果
+
+能登入不代表條件有效，所以再確認不該登入的 job 被拒絕。
+
+以同一份設定建立分支 `feature` 並推送。token 的簽章與 `aud` 都正確，但 `ref` 不是 `main`，這個分支也沒有受到保護。OpenBao 拒絕登入，log 中的下一行指出 `ref` 或 `ref_protected` 不符合:
+
+{/* lab: hook=pipeline ci=/home/lab/oidc-guide/.gitlab-ci.yml branch=feature status=failed jobs="deploy:failed" trace="Code: 400. Errors:" id=feature */}
+
+```text
+Code: 400. Errors:
+```
+
+接著模擬路徑換人: 把 role 的 `project_id` 改成 `0`，其他條件不變，再從 `main` 執行一次 pipeline:
+
+```sh
+sed 's/"project_id": "[0-9]*"/"project_id": "0"/' ~/deploy-role.json |
+  bao write auth/jwt/role/deploy -
+```
+
+{/* lab: hook=pipeline last=yes again=yes status=failed jobs="deploy:failed" trace="* error validating claims: claim \"project_id\" does not match any associated bound claim values" id=other-project */}
+
+路徑，分支與保護都符合，OpenBao 仍然拒絕登入:
+
+```text
+* error validating claims: claim "project_id" does not match any associated bound claim values
+```
+
+恢復原來的 role:
+
+```sh
+bao write auth/jwt/role/deploy - <~/deploy-role.json
+```
+
+最後把 `aud` 改成另一個服務:
+
+{/* lab: replace="openbao.example.com 192.168.77.20" */}
+
+```sh
+sed 's|aud: http://openbao.example.com:8200|aud: https://registry.example.com|' \
+  ~/oidc-guide/.gitlab-ci.yml >~/oidc-guide/wrong-aud.yml
+```
+
+把 `wrong-aud.yml` 的內容存成 `.gitlab-ci.yml`，commit 並推送到 `main`。確認結果之後還原這個 commit:
+
+{/* lab: hook=pipeline ci=/home/lab/oidc-guide/wrong-aud.yml status=failed jobs="deploy:failed" trace="* error validating token: invalid audience (aud) claim: audience claim does not match any expected audience" id=wrong-aud */}
+
+```text
+* error validating token: invalid audience (aud) claim: audience claim does not match any expected audience
+```
+
+## 這個作法不涵蓋的部分
+
+- 能推送到 `main` 的人能改寫 `deploy`，把密碼送到別處。role 的條件只檢查 job 的身分，不檢查它執行的內容。以 [protected 分支](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/#protected-分支與-tag) 與程式碼審查限制誰能推送。
+- ID token 在 job 的時間上限內有效 ([Token payload](https://docs.gitlab.com/ci/secrets/id_token_authentication/#token-payload))。`deploy` 中的每一個程式，包括映像檔與相依套件，都能讀取它並登入，所以部署的 job 只放部署需要的步驟。
+- 密碼本身仍然長期有效。job 取得它之後，撤銷 OpenBao 的 token 不會讓密碼失效。目標系統支援時，改用 OpenBao 為每次登入產生的 [動態憑證](https://openbao.org/docs/secrets/databases/)。
+- 專案改名或移動後，`project_path` 會改變，登入隨之失敗，要先更新 role 才能再部署。
+
+## 清理
+
+停止並移除 OpenBao，其中的 secret 與 role 一起消失:
+
+```sh
+podman rm --force oidc-openbao
+unset -f bao
+rm -r ~/oidc-guide ~/deploy-role.json
+```
+
+刪除測試用的 GitLab 專案或其中的 `.gitlab-ci.yml` 與分支 `feature`。映像檔 `openbao` 留在主機上，不再需要時以 `podman image rm docker.io/openbao/openbao:2.7.4` 移除。

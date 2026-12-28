@@ -1,0 +1,59 @@
+---
+title: job 的身分與 OIDC
+description: 說明 job 如何以平台簽發的 ID token 換取短期憑證，接收的一方該檢查哪些 claim，以及這個作法擋不住哪些情況。
+sidebar:
+  order: 5
+---
+
+部署的 job 需要向外部系統證明自己可以部署。最直接的作法是把密碼或金鑰存成 secret，持有它就能部署。這種憑證長期有效，外部系統也分不出是哪個 job 在使用它，所以外洩之後，在有人發現並更換之前都能使用。
+
+OIDC 把 "持有什麼" 換成 "是誰"。平台為每個 job 簽發一個 ID token，內容說明它屬於哪個專案，哪個 ref。外部系統核對簽章與內容，符合條件時發給短期的憑證。平台與外部系統之間不共用任何 secret，外部系統只需要平台公開的金鑰。
+
+## 四個步驟
+
+1. job 取得 ID token。它是一個 [JWT](https://www.rfc-editor.org/rfc/rfc7519)，內容是一組 claim，由平台的私鑰簽章。
+2. job 把 token 交給外部系統，例如雲端服務或 [OpenBao](https://openbao.org/docs/auth/jwt/)。
+3. 外部系統從平台的 `/.well-known/openid-configuration` 找到公鑰，核對簽章與期限，再比對事先設定的條件。
+4. 條件符合時，外部系統發給 job 一個短期的憑證，權限由外部系統決定。
+
+兩個平台的差別在第一步:
+
+| 項目 | GitLab | GitHub |
+| --- | --- | --- |
+| 取得 token | job 以 [`id_tokens`](https://docs.gitlab.com/ci/yaml/#id_tokens) 宣告，GitLab 把 token 放進變數 | job 有 [`id-token: write`](https://docs.github.com/en/actions/reference/security/oidc) 權限，步驟再向 `ACTIONS_ID_TOKEN_REQUEST_URL` 要求 |
+| 簽發者 (`iss`) | GitLab 的網址 | `https://token.actions.githubusercontent.com` |
+| 專案 | `project_path`，`project_id` | `repository`，`repository_id` |
+| ref | `ref` 是 `main`，`ref_type` 是 `branch` 或 `tag`，`ref_protected` 是 `true` 或 `false` | `ref` 是 `refs/heads/main` |
+| 主體 (`sub`) | 預設是 `project_path:<專案>:ref_type:<類型>:ref:<ref>` | 分支的 job 是 `repo:<repository>:ref:refs/heads/<分支>`，由 `pull_request` 觸發的 job 是 `repo:<repository>:pull_request` |
+| environment | `environment`，job 指定 environment 時才有 | `environment`，job 指定 environment 時才有，這時 `sub` 改為 `repo:<repository>:environment:<名稱>` |
+
+其他的 claim 見 [GitLab 的 token payload](https://docs.gitlab.com/ci/secrets/id_token_authentication/#token-payload) 與 [GitHub 的 OIDC reference](https://docs.github.com/en/actions/reference/security/oidc)。
+
+## 條件決定誰能部署
+
+簽章只證明 token 來自這個平台。GitHub 上每個 repository 的 token 都由同一個簽發者簽章，所以條件只檢查簽發者時，任何人的 repository 都能登入。條件至少包括三項:
+
+- **收件者**。`aud` 是 token 要交給誰。每個外部系統使用不同的 `aud`，一個系統收到的 token 才不能拿去登入另一個。
+- **專案**。路徑可能換人: 專案改名或刪除後，別人可以使用原來的路徑。`project_id` 與 `repository_id` 不會換人，所以條件同時檢查它們。GitHub 在 2026-07-15 之後建立的 repository，`sub` 也包含擁有者與 repository 的 ID ([Immutable subject claims](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims))。GitLab 遇到路徑曾屬於另一個專案時，拒絕簽發 token ([ID token issuance is disabled](https://docs.gitlab.com/ci/secrets/id_token_authentication/#error-id-token-issuance-is-disabled))。
+- **ref**。少了它，能推送任何分支的人都能部署。
+
+這三項沒有限制 job 來自哪一份 workflow。在 GitHub 上，條件是 `repository` 與 `ref: refs/heads/main` 時，`main` 上的每一份 workflow 都符合，由 `schedule`，`workflow_dispatch` 或 `pull_request_target` 觸發的也一樣。只有一份 workflow 該部署時，再檢查 `workflow_ref`，它包含 workflow 檔的路徑與 ref。只有某種事件該部署時，檢查 `event_name`。
+
+有些雲端服務只能比對 `sub`。job 加上 environment 之後，它的 `sub` 不再包含分支，所以原本比對分支的條件會拒絕它。改為比對 environment 時，分支的限制要設定在 GitHub 的 environment 上。
+
+以萬用字元比對的條件容易比預期寬。例如 `my-group/*` 也包括之後才加入 group 的專案。列出確切的值，數量太多時再考慮萬用字元。
+
+## 擋不住的情況
+
+- job 執行的內容。能修改 `main` 上設定的人，可以寫一個符合所有條件的 job 並送出憑證。限制誰能推送的方法見 [信任邊界](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/#protected-分支與-tag)。
+- job 中的其他程式。同一個 job 的每個步驟都能取得 ID token 或換來的憑證，所以建置與部署分成不同的 job，只有部署的 job 能取得 token。
+- 有效期間內的外洩。短期憑證縮短了可以使用的時間，沒有把它變成零。
+
+## 什麼時候不需要
+
+外部系統不支援 OIDC，或只有一個 secret 而且能輕易更換時，使用 protected 變數或 environment 的 secret。為此多維護一個 OpenBao，換來的保護不一定值得。使用平台本身的功能，例如建立 release 或上傳套件時，[job token](/handbook/zh-tw/ci/pipeline-config/concepts/trust-boundaries/#job-token) 已經是短期的憑證。
+
+## 下一步
+
+- 在 GitLab 實作: [以 OIDC 取得短期憑證](/handbook/zh-tw/ci/pipeline-config/guides/oidc-with-openbao/)。
+- 在 GitHub 實作: [從 GitHub Actions 以 OIDC 登入 OpenBao](/handbook/zh-tw/ci/pipeline-config/guides/oidc-from-github-actions/)。

@@ -1,0 +1,258 @@
+---
+title: 從 GitHub Actions 以 OIDC 登入 OpenBao
+description: 讓 GitHub Actions 的 job 要求 OIDC token 並登入 OpenBao，只在 main 取得 secret，再確認其他分支的 job 被拒絕。
+sidebar:
+  label: GitHub 的 OIDC
+  order: 11
+lab:
+  env: plain
+  versions: [podman]
+  requires:
+    - ci/pipeline-config/guides/self-hosted-github-runner
+---
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，Podman 5.4.2，2026-12-28，gh 與推送到 GitHub 的步驟在 lab 主機執行
+:::
+
+GitHub Actions 的 job 有 `id-token: write` 權限時，可以向 GitHub 要求一個說明自己身分的 OIDC token。本指南以它登入 [OpenBao](https://openbao.org/)，取得五分鐘有效的 token 並讀取一個 secret。原理與條件的選擇見 [job 的身分與 OIDC](/handbook/zh-tw/ci/pipeline-config/concepts/job-identity/)，GitLab 的作法見 [以 OIDC 取得短期憑證](/handbook/zh-tw/ci/pipeline-config/guides/oidc-with-openbao/)。
+
+OpenBao 執行在 runner 的 VM 中，只接受本機的連線。使用 GitHub 的 runner 時，OpenBao 必須能從網際網路連到，這時一定要使用 TLS。
+
+## 先決條件
+
+- 完成 [在 VM 執行 self-hosted runner](/handbook/zh-tw/ci/pipeline-config/guides/self-hosted-github-runner/)，還沒有清理。本指南使用它的 VM，帳號 `gh-runner` 與工作站上的 `~/runner-guide`。這兩個 job 都由你自己撰寫，所以在同一台 VM 執行。其他情況下，每個 job 都使用新的 VM。
+
+runner 的 VM 需要 Podman 與 `jq`:
+
+```sh
+sudo apt-get install -y -q podman uidmap passt jq >/dev/null
+```
+
+## 1. 在 VM 啟動測試用的 OpenBao
+
+:::caution
+這是 [dev server](https://openbao.org/docs/concepts/dev-server/)，只用於測試: 資料放在記憶體，停止後就消失，連線不加密，root token 印在容器的 log 中。ID token，OpenBao 的 token 與 secret 都經過這條連線，所以 port 只對本機開放，也不要放入真正的 secret。
+:::
+
+以能使用 `sudo` 的帳號執行，不使用 `gh-runner`，job 才不能直接操作這個容器:
+
+```sh
+podman run --quiet --detach --name github-oidc-openbao --publish 127.0.0.1:8200:8200 \
+  docker.io/openbao/openbao:2.7.4 server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null
+bao() {
+  podman exec --interactive --env BAO_ADDR=http://127.0.0.1:8200 github-oidc-openbao bao "$@"
+}
+until bao status >/dev/null 2>&1; do sleep 1; done
+```
+
+存入一個隨機的密碼，並建立只能讀取它的 policy:
+
+```sh
+head -c 18 /dev/urandom | base64 | bao kv put -mount=secret deploy password=- >/dev/null
+bao policy write deploy-read - <<'POLICY'
+path "secret/data/deploy" {
+  capabilities = ["read"]
+}
+POLICY
+```
+
+## 2. 信任 GitHub
+
+輸入 repository 的擁有者與名稱，例如 `my-account/runner-guide`:
+
+{/* lab: stdin=@secret:repo-name */}
+
+```sh
+read -r REPOSITORY
+```
+
+`bound_claims` 只接受這個 repository 的 `main`。所有 repository 的 token 都由同一個簽發者簽章，所以少了 `repository` 時，GitHub 上任何人的 workflow 都符合條件:
+
+```sh
+bao auth enable jwt
+bao write auth/jwt/config oidc_discovery_url=https://token.actions.githubusercontent.com
+bao write auth/jwt/role/deploy - <<ROLE
+{
+  "role_type": "jwt",
+  "user_claim": "repository_id",
+  "bound_audiences": ["http://127.0.0.1:8200"],
+  "bound_claims": {
+    "repository": "$REPOSITORY",
+    "ref": "refs/heads/main"
+  },
+  "token_policies": ["deploy-read"],
+  "token_ttl": "5m",
+  "token_max_ttl": "5m"
+}
+ROLE
+```
+
+正式環境再加上 `repository_id`。帳號或 repository 改名後，別人可能取得原來的名稱，但 ID 不會換人。在工作站以 `gh api 'repos/{owner}/{repo}' --jq .id` 取得它。
+
+## 3. 在 workflow 中登入
+
+在工作站的 `~/runner-guide` 加入 workflow:
+
+{/* lab: file=/home/lab/runner-guide/.github/workflows/deploy.yml id=workflow */}
+
+```yaml title=".github/workflows/deploy.yml"
+name: Deploy
+
+on:
+  push:
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: one-job-vm
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      BAO_ADDR: http://127.0.0.1:8200
+    steps:
+      - name: Read Password
+        run: |
+          jwt=$(
+            printf 'oauth2-bearer = "%s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+              curl --config - --fail --silent --show-error \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$BAO_ADDR" |
+              jq --raw-output .value
+          )
+          login=$(
+            printf '{"role": "deploy", "jwt": "%s"}' "$jwt" |
+              curl --json @- --fail-with-body --silent "$BAO_ADDR/v1/auth/jwt/login"
+          ) || {
+            jq --raw-output '.errors[]' <<<"$login"
+            exit 1
+          }
+          password=$(
+            jq --raw-output '"oauth2-bearer = \"\(.auth.client_token)\""' <<<"$login" |
+              curl --config - --fail --silent --show-error "$BAO_ADDR/v1/secret/data/deploy" |
+              jq --raw-output .data.data.password
+          )
+          echo "::add-mask::$password"
+          echo "password has ${#password} characters"
+```
+
+- `id-token: write` 只讓 job 能要求 token，不給任何寫入 repository 的權限 ([OIDC reference](https://docs.github.com/en/actions/reference/security/oidc))。
+- `audience` 決定 token 的 `aud`，必須與 role 的 `bound_audiences` 相同。
+- token 從 stdin 交給 `curl`，所以不出現在行程的參數中。
+- `::add-mask::` 讓之後的 log 以 `***` 取代這個值 ([Masking a value](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#masking-a-value-in-a-log))。實際的 job 在取得密碼之後部署。
+
+{/* lab: id=push-main */}
+
+```sh
+cd ~/runner-guide
+git add .github
+git commit -qm "Deploy with a short-lived token"
+git push -q origin main
+```
+
+{/* lab: hook=github do=push ref=main */}
+
+## 4. 執行部署
+
+ephemeral runner 只接受一個 job，所以每次都重新註冊。以 [前一篇指南第 3 節](/handbook/zh-tw/ci/pipeline-config/guides/self-hosted-github-runner/#3-註冊-runner) 的方法在工作站取得新的 registration token，在 VM 以 `gh-runner` 貼上:
+
+{/* lab: hook=github do=runner-token */}
+
+{/* lab: as=gh-runner stdin=@secret:registration-token */}
+
+```sh
+read -rs RUNNER_TOKEN
+```
+
+`REPO_URL` 是前一篇指南設定的 repository 網址，在新的 shell 中先再執行一次 `read -r REPO_URL`。註冊並執行一個 job:
+
+{/* lab: as=gh-runner id=run-main */}
+
+```sh
+run_one_job() {
+  ACTIONS_RUNNER_INPUT_TOKEN=$RUNNER_TOKEN ./config.sh --unattended --ephemeral \
+    --url "$REPO_URL" --name one-job-vm --no-default-labels --labels one-job-vm >/dev/null &&
+    timeout 600 ./run.sh
+}
+cd ~/actions-runner
+run_one_job
+```
+
+```text
+…
+… Job Deploy completed with result: Succeeded
+…
+```
+
+{/* lab: hook=github do=run ref=main workflow=deploy.yml jobs="Deploy:success" trace="password has 24 characters" */}
+
+job 的 log 中有密碼的長度，沒有密碼:
+
+```text
+password has 24 characters
+```
+
+## 確認結果
+
+從分支 `feature` 執行同一份 workflow。它的 token 來自同一個 repository，但 `ref` 是 `refs/heads/feature`:
+
+{/* lab: id=push-feature */}
+
+```sh
+git switch -qc feature
+git commit -q --allow-empty -m "Try to deploy from a branch"
+git push -q origin feature
+```
+
+{/* lab: hook=github do=push ref=feature */}
+
+{/* lab: hook=github do=runner-token */}
+
+再取得一個 registration token，在 VM 貼上並執行:
+
+{/* lab: as=gh-runner stdin=@secret:registration-token */}
+
+```sh
+read -rs RUNNER_TOKEN
+```
+
+{/* lab: as=gh-runner id=run-feature */}
+
+```sh
+run_one_job
+unset RUNNER_TOKEN
+```
+
+```text
+…
+… Job Deploy completed with result: Failed
+…
+```
+
+{/* lab: hook=github do=run ref=feature workflow=deploy.yml status=failure jobs="Deploy:failure" trace="error validating claims: claim \"ref\" does not match any associated bound claim values" */}
+
+OpenBao 拒絕登入，log 說明不符合的 claim:
+
+```text
+error validating claims: claim "ref" does not match any associated bound claim values
+```
+
+role 的條件不檢查 job 執行的內容。能推送到 `main` 的人仍然可以改寫 `deploy.yml` 並送出密碼，所以 `main` 要以 branch protection 或 ruleset 保護。
+
+## 清理
+
+在 VM 移除 OpenBao，其中的 secret 與 role 一起消失:
+
+```sh
+podman rm --force github-oidc-openbao
+unset -f bao
+```
+
+{/* lab: hook=github do=reset */}
+
+再依前一篇指南的 [清理](/handbook/zh-tw/ci/pipeline-config/guides/self-hosted-github-runner/#清理) 刪除 VM，`~/runner-guide` 與 GitHub 上的 repository。

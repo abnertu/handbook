@@ -79,6 +79,8 @@ gitlab-runnerctl 的 [`publish-release.yml`](https://github.com/abnertu/gitlab-r
 
 它的 [v0.4.6 版](https://github.com/abnertu/gitlab-runnerctl/blob/35589371d6dd789cc6b774e20d9f0d53911a47ff/.github/workflows/publish-release.yml#L12-L15) 把 `contents: write` 寫在最上層。當時只有一個 job，效果相同，但之後加入的每個 job 都會得到寫入權限。
 
+job 需要外部系統的憑證時，可以用平台簽發的 ID token 換取短期的憑證，見 [job 的身分與 OIDC](/handbook/zh-tw/ci/pipeline-config/concepts/job-identity/)。
+
 ## 第三方的程式碼
 
 `uses: some/action@v3` 在執行時才解析 `v3` 指向哪個 commit。能移動這個 tag 的人，就能換掉在你的 job 中執行的程式碼，而它拿得到這個 job 的 token 與 secret。固定到 40 位的 commit SHA 之後，上游移動 tag 不影響 workflow ([Using third-party actions](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions))。選擇 SHA 時，在 action 自己的 repository 確認版本 tag 指向它。GitHub 也接受只存在於 fork 的 commit，所以一個 "更新 SHA" 的 pull request 可以用原本的名稱換進別人的程式碼。SHA 後面的註解記錄版本，供人與更新工具閱讀，它不會被驗證:
