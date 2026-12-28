@@ -1,0 +1,460 @@
+---
+title: 以 Secure Boot 與 TPM 開機
+description: 以 OVMF 與 swtpm 開機一台有 UEFI 與 TPM 2.0 的 VM，登記自己的 Secure Boot 金鑰，確認韌體拒絕沒有簽章的程式，把一個 secret 綁定到 TPM，並說明兩者不保護什麼。
+sidebar:
+  order: 8
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
+:::
+
+OVMF 的變數存放區預設沒有 Secure Boot 的金鑰 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/edk2-stable202611/OvmfPkg/README))，所以只把韌體換成 UEFI，不會檢查任何簽章。要測試 Secure Boot，必須先登記金鑰，再以對應的私鑰簽署開機程式。TPM 則由另一個行程 `swtpm` 模擬。
+
+代價是每台 VM 多了兩份要保存的狀態: `vars.fd` 存放 Secure Boot 的金鑰與開機順序，`tpm` 目錄存放 TPM 的狀態。遺失其中一份，綁定到 TPM 的 secret 就無法解開。GRUB 更新後也要重新簽署開機程式，否則 VM 不再開機。`swtpm` 也必須在每次開機之前啟動。
+
+本頁使用自己產生的金鑰，不使用 Microsoft 的金鑰。整個流程不需要主機的 root，也不使用主機的 TPM。
+
+## 先決條件
+
+- 完成 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)。overlay，seed 與 `ssh` 選項的作用見該頁。
+- Arch Linux 的 `edk2-ovmf` 套件。韌體的兩個檔案與 `pflash` 的作用見 [韌體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/#韌體)。
+- `swtpm`。發行版的套件，或以下列指令從 Nixpkgs 取得，不安裝到主機。
+- 約 1 GiB 可用記憶體，以及 guest 下載套件的網路。
+
+```sh
+command -v swtpm || PATH="$(nix build --no-link --print-out-paths 'nixpkgs#swtpm^out')/bin:$PATH"
+swtpm --version
+```
+
+```text
+TPM emulator version …
+```
+
+`…` 是版本與著作權聲明。本頁以 Nixpkgs 的 swtpm 0.11.0 執行。
+
+## 準備磁碟，變數存放區與 TPM 狀態
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+mkdir -m 700 ~/vm/secureboot && cd ~/vm/secureboot && mkdir seed tpm
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+`~/vm/secureboot` 只屬於本頁。磁碟，變數存放區與 TPM 狀態都會含有要保密的資料，所以只有你的帳號能進入這個目錄。目錄已經存在時，最後一行的 `mkdir` 失敗。它是本頁先前建立的，就先執行 [清理](#清理)，再重新開始。不是本頁建立的，就不要執行清理，把本頁的 `~/vm/secureboot` 與 `$HOME/vm/secureboot` 都換成另一個名稱。
+
+```sh
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd vars.fd
+qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+ssh-keygen -q -t ed25519 -N '' -C secureboot -f vm_key
+printf 'instance-id: secureboot-1\nlocal-hostname: secureboot\n' >seed/meta-data
+printf '#cloud-config\nssh_authorized_keys:\n  - %s\npackages:\n  - efibootmgr\n  - efitools\n  - mokutil\n  - sbsigntool\n  - tpm2-tools\n' "$(cat vm_key.pub)" >seed/user-data
+```
+
+{/* lab: hook=guest-apt-cache dir=vm/secureboot/seed */}
+
+```sh
+xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+```
+
+## 開機
+
+本頁會以不同的狀態多次開機，所以把兩個指令寫成 `start.sh`。三個參數是磁碟，變數存放區與 TPM 狀態的目錄:
+
+{/* lab: file=start.sh */}
+
+```sh title="start.sh"
+#!/bin/sh
+set -eu
+disk=$1 vars=$2 tpm=$3
+dir=$HOME/vm/secureboot
+
+if [ -e "$dir/vm.pid" ]; then
+  echo "$dir/vm.pid exists, the VM is still running" >&2
+  exit 1
+fi
+
+swtpm socket --tpm2 --tpmstate "dir=$tpm" --ctrl type=unixio,path=tpm.sock --terminate --daemon --pid "file=$dir/swtpm.pid"
+qemu-system-x86_64 -machine q35,smm=on -accel kvm -cpu host -m 1G -smp 2 \
+  -global driver=cfi.pflash01,property=secure,value=on \
+  -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd \
+  -drive "if=pflash,format=raw,unit=1,file=$vars" \
+  -chardev socket,id=tpm0-ctrl,path=tpm.sock \
+  -tpmdev emulator,id=tpm0,chardev=tpm0-ctrl \
+  -device tpm-crb,tpmdev=tpm0 \
+  -drive "if=virtio,file=$disk,format=qcow2" \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:serial.log -daemonize -pidfile "$dir/vm.pid" || {
+  kill "$(cat "$dir/swtpm.pid")"
+  exit 1
+}
+```
+
+QEMU 無法啟動時，例如 port 2222 已被占用，`start.sh` 也結束剛啟動的 `swtpm`。
+
+| 旗標 | 作用 |
+| --- | --- |
+| `OVMF_CODE.secboot.4m.fd` | 支援 Secure Boot 的韌體 |
+| `-machine q35,smm=on` | 韌體在 SMM 中寫入變數存放區。這個韌體必須有 SMM 才能開機，見 [serial.log 沒有任何輸出](#seriallog-沒有任何輸出) |
+| `-global driver=cfi.pflash01,property=secure,value=on` | 只有 SMM 中的程式能寫入 pflash，所以 guest 的作業系統不能繞過韌體修改金鑰 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/edk2-stable202611/OvmfPkg/README)) |
+| `-chardev socket,...` 與 `-tpmdev emulator,...` | 連到 `swtpm` 的 socket |
+| `-device tpm-crb,tpmdev=tpm0` | guest 看到的 TPM 2.0 裝置 ([QEMU TPM Device](https://www.qemu.org/docs/master/specs/tpm.html)) |
+
+`swtpm` 以 `--terminate` 啟動，QEMU 中斷連線後它就結束 ([`swtpm(8)`](https://github.com/stefanberger/swtpm/blob/v0.10.1/man/man8/swtpm.pod))。所以下列的 `vm_down` 除了等 QEMU 結束，也等 `tpm.sock` 消失:
+
+```sh
+vm_up() {
+  sh start.sh "$@" || return 1
+  timeout 180 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 1; done' || {
+    echo 'no SSH after 180 s, see serial.log' >&2
+    return 1
+  }
+}
+vm_ssh() {
+  ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 "$@"
+}
+vm_down() {
+  vm_ssh 'sudo poweroff' || true
+  timeout 60 sh -c 'while [ -e vm.pid ] || [ -e tpm.sock ]; do sleep 0.5; done'
+}
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'cloud-init status --wait; sudo mokutil --sb-state; cat /sys/class/tpm/tpm0/tpm_version_major'
+```
+
+```text
+…status: done
+SecureBoot disabled
+Platform is in Setup Mode
+2
+```
+
+第一行的 `…` 是 `cloud-init status --wait` 等待時印出的點。guest 已經有 TPM 2.0。`Setup Mode` 表示沒有登記平台金鑰，這時任何人都能寫入 Secure Boot 的金鑰，韌體也不檢查簽章。
+
+## 產生並登記金鑰
+
+Secure Boot 有三層金鑰: 平台金鑰 `PK` 簽署 `KEK` 的變更，`KEK` 簽署 `db` 的變更，`db` 列出韌體信任的憑證 ([`efi-updatevar(1)`](https://manpages.debian.org/trixie/efitools/efi-updatevar.1.en.html))。把下列內容存成 `enroll.sh`，它在 guest 中執行:
+
+{/* lab: file=enroll.sh */}
+
+```sh title="enroll.sh"
+#!/bin/sh
+set -eu
+umask 077
+mkdir "$HOME/sb-keys" && cd "$HOME/sb-keys"
+guid=$(cat /proc/sys/kernel/random/uuid)
+
+for name in PK KEK db; do
+  openssl req -new -x509 -newkey rsa:2048 -noenc -days 3650 -subj "/CN=handbook $name/" -keyout "$name.key" -out "$name.crt" 2>/dev/null
+  cert-to-efi-sig-list -g "$guid" "$name.crt" "$name.esl"
+done
+
+sign-efi-sig-list -k PK.key -c PK.crt PK PK.esl PK.auth >/dev/null
+sign-efi-sig-list -k PK.key -c PK.crt KEK KEK.esl KEK.auth >/dev/null
+sign-efi-sig-list -k KEK.key -c KEK.crt db db.esl db.auth >/dev/null
+
+for name in db KEK PK; do
+  sudo efi-updatevar -f "$name.auth" "$name"
+done
+```
+
+`PK` 最後登記，因為登記它之後，韌體離開 Setup Mode，開始要求每個變更都有簽章。
+
+:::caution[私鑰留在 guest 中]
+`enroll.sh` 把三把私鑰留在 guest 的 `~/sb-keys`，本頁只為了測試而這樣做。guest 的 root 能以 `KEK.key` 變更 `db`，也能以 `db.key` 簽署自己的開機程式。實際使用時，在 guest 與它的主機以外的一台機器產生金鑰與簽署檔案，並把私鑰留在那裡，只把 `.auth` 與已簽署的檔案交給 guest。
+:::
+
+接著簽署開機程式。韌體直接載入的只有 shim，它在 EFI 分割區中有兩份。shim 內建 Debian 的 CA 憑證，再以它檢查 GRUB 與 kernel ([SecureBoot](https://wiki.debian.org/SecureBoot))，所以那些檔案不需要你的簽章。把下列內容存成 `sign.sh`。它略過已有你的簽章的檔案，所以可以重複執行:
+
+{/* lab: file=sign.sh */}
+
+```sh title="sign.sh"
+#!/bin/sh
+set -eu
+umask 077
+cd "$HOME/sb-keys"
+
+for file in EFI/BOOT/BOOTX64.EFI EFI/debian/shimx64.efi; do
+  if ! sudo sbverify --cert db.crt "/boot/efi/$file" >/dev/null 2>&1; then
+    sudo install -m 600 -o "$(id -un)" "/boot/efi/$file" shim.efi
+    sbsign --key db.key --cert db.crt --output signed.efi shim.efi 2>/dev/null
+    sudo cp signed.efi "/boot/efi/$file"
+  fi
+  sudo sbverify --cert db.crt "/boot/efi/$file" 2>/dev/null
+done
+```
+
+在 guest 中執行兩個腳本，再重新開機:
+
+```sh
+scp -q -i vm_key -o IdentitiesOnly=yes -P 2222 -o UserKnownHostsFile=known_hosts enroll.sh sign.sh debian@127.0.0.1:
+vm_ssh 'sh enroll.sh && sh sign.sh'
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'sudo mokutil --sb-state; sudo mokutil --db | grep Subject:; cat /sys/kernel/security/lockdown'
+```
+
+```text
+Signature verification OK
+Signature verification OK
+SecureBoot enabled
+Subject: CN=handbook db
+none [integrity] confidentiality
+```
+
+韌體現在只信任 `db` 中的憑證。kernel 偵測到 Secure Boot 後啟用 lockdown，例如拒絕載入沒有簽章的模組 ([`kernel_lockdown(7)`](https://manpages.debian.org/trixie/manpages/kernel_lockdown.7.en.html))。
+
+## 確認韌體拒絕沒有簽章的程式
+
+Debian 的 `grub-efi-amd64-unsigned` 套件含有沒有簽章的 GRUB，cloud image 已經安裝它。把這個檔案放進 EFI 分割區，加入一個只用於下次開機的開機項目，再重新開機:
+
+```sh
+vm_ssh 'sudo mkdir -p /boot/efi/EFI/handbook && sudo cp /usr/lib/grub/x86_64-efi/monolithic/grubx64.efi /boot/efi/EFI/handbook/unsigned.efi && sudo sbverify --list /boot/efi/EFI/handbook/unsigned.efi'
+vm_ssh "sudo efibootmgr --quiet --create-only --bootnum 0099 --disk /dev/vda --part 15 --label unsigned --loader '\\EFI\\handbook\\unsigned.efi' && sudo efibootmgr --quiet --bootnext 0099"
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+grep -a -o 'failed to load Boot0099.*' serial.log
+```
+
+```text
+No signature table present
+failed to load Boot0099 "unsigned" from …: Access Denied -- rejected probably by Secure Boot
+```
+
+`…` 是程式在 EFI 分割區中的路徑。韌體拒絕這個程式後，改用下一個開機項目，所以 VM 仍然開機。
+
+沒有 `KEK` 私鑰的人也不能再變更 `db`。下列更新以 `db` 的私鑰簽署，不是以 `KEK` 簽署，所以韌體拒絕它:
+
+{/* lab: exit=nonzero */}
+
+```sh
+vm_ssh 'cd sb-keys && sign-efi-sig-list -k db.key -c db.crt db db.esl wrong.auth >/dev/null && sudo efi-updatevar -f wrong.auth db'
+```
+
+```text
+Failed to update db: Operation not permitted
+```
+
+## 把 secret 綁定到 TPM
+
+TPM 的 PCR 記錄開機過程的測量值。PCR 7 記錄 Secure Boot 是否啟用，以及 `PK`，`KEK` 與 `db` 的內容 ([`systemd-cryptenroll(1)`](https://manpages.debian.org/trixie/systemd-cryptsetup/systemd-cryptenroll.1.en.html))。`systemd-creds` 可以加密一個 secret，讓它只有在同一個 TPM 與同樣的 PCR 7 下才能解開 ([`systemd-creds(1)`](https://manpages.debian.org/trixie/systemd/systemd-creds.1.en.html)):
+
+```sh
+vm_ssh 'echo "demo secret" | sudo systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 --name=demo - demo.cred'
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'sudo systemd-creds decrypt --name=demo demo.cred -'
+vm_down
+```
+
+```text
+demo secret
+```
+
+重新開機後仍解得開。換成一份沒有金鑰的變數存放區時，Secure Boot 停用，PCR 7 改變，同一個 TPM 就拒絕解開:
+
+```sh
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd empty-vars.fd
+vm_up disk.qcow2 empty-vars.fd tpm
+vm_ssh 'sudo mokutil --sb-state; sudo systemd-creds decrypt --name=demo demo.cred - || true'
+vm_down
+```
+
+```text
+SecureBoot disabled
+Platform is in Setup Mode
+Failed to unseal secret using TPM2: Operation not permitted
+```
+
+Secure Boot 啟用，但 TPM 的狀態是新的，也解不開:
+
+```sh
+mkdir -m 700 other-tpm
+vm_up disk.qcow2 vars.fd other-tpm
+vm_ssh 'sudo mokutil --sb-state; sudo systemd-creds decrypt --name=demo demo.cred - 2>&1 | tail -n 1'
+vm_down
+```
+
+```text
+SecureBoot enabled
+Failed to unseal secret using TPM2: State not recoverable
+```
+
+## 更新 guest
+
+### kernel
+
+只要新的 kernel 仍以同一張 Debian 憑證簽署，更新 kernel 就不需要重新簽署，也不影響 secret。PCR 7 記錄的是憑證，不是 kernel 的內容。下列指令安裝 backports 中較新的 kernel:
+
+```sh
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'uname -r; sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y -t trixie-backports linux-image-cloud-amd64 >/dev/null 2>&1'
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'uname -r; sudo mokutil --sb-state; sudo systemd-creds decrypt --name=demo demo.cred -'
+```
+
+```text
+6.12.…-cloud-amd64
+7.…-cloud-amd64
+SecureBoot enabled
+demo secret
+```
+
+`…` 是 kernel 的其他版本號碼。
+
+### GRUB 與 shim
+
+安裝或更新 GRUB 的套件時，`grub-install` 把沒有你的簽章的 shim 再複製到 EFI 分割區。這時在關機之前再執行一次 `sign.sh`。忘記簽署時，韌體拒絕 shim，VM 不再開機。改以沒有金鑰的變數存放區開機，Secure Boot 就停用，可以在 guest 中補上簽章，再換回原本的 `vars.fd`:
+
+```sh
+vm_ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -qq -y grub-cloud-amd64 >/dev/null 2>&1; sudo sbverify --cert sb-keys/db.crt /boot/efi/EFI/debian/shimx64.efi 2>/dev/null || true'
+vm_down
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd repair-vars.fd
+vm_up disk.qcow2 repair-vars.fd tpm
+vm_ssh 'sh sign.sh'
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'sudo mokutil --sb-state; sudo systemd-creds decrypt --name=demo demo.cred -'
+vm_down
+```
+
+```text
+Signature verification failed
+Signature verification OK
+Signature verification OK
+SecureBoot enabled
+demo secret
+```
+
+### 讓 secret 無法解開的變更
+
+變更 `PK`，`KEK`，`db` 或 `dbx`，停用 Secure Boot，或換掉 `vars.fd` 後，PCR 7 改變，secret 就解不開。shim 也把驗證時用到的憑證，MOK 的 Secure Boot 設定與 SBAT 的撤銷資料記錄到 PCR 7 ([README.tpm](https://github.com/rhboot/shim/blob/main/README.tpm))，所以 shim 的更新，或 Debian 換用另一張簽署憑證，也可能造成同樣的結果。
+
+TPM 沒有繞過這個限制的方法，所以在 VM 以外另存一份 secret。預定要變更金鑰時，先解密，變更並重新開機後，再以 `systemd-creds encrypt` 加密一次。
+
+本頁只綁定 PCR 7。shim 把 MOK 的憑證清單記錄到 PCR 14，所以只綁定 PCR 7 不會發現清單中多了一張憑證。要一併檢查它，就在 `--tpm2-pcrs` 加上 14。
+
+## 不保護什麼
+
+### 主機的帳號
+
+TPM 的狀態與變數存放區都是主機上的一般檔案。複製磁碟與這兩份狀態，就能在另一台 VM 中解開 secret:
+
+```sh
+cp disk.qcow2 copy.qcow2
+cp vars.fd copy-vars.fd
+cp -R tpm copy-tpm
+vm_up copy.qcow2 copy-vars.fd copy-tpm
+vm_ssh 'sudo systemd-creds decrypt --name=demo demo.cred -'
+vm_down
+```
+
+```text
+demo secret
+```
+
+所以 `swtpm` 不能防範主機的 root，也不能防範執行 QEMU 的帳號。它們還能讀取 VM 的記憶體。`swtpm` 預設不加密狀態，`--key` 以一個檔案中的金鑰加密它 ([`swtpm(8)`](https://github.com/stefanberger/swtpm/blob/v0.10.1/man/man8/swtpm.pod))。這能保護單獨外洩的備份，但不能防範同時讀得到金鑰的帳號。備份 VM 時，把磁碟，`tpm` 與 `vars.fd` 都當成 secret 處理。
+
+同一個帳號也能在 VM 關機時換掉 `vars.fd`，例如換成登記了其他金鑰的檔案。pflash 的 `secure` 設定只防範 guest。
+
+### GRUB 的設定與 initrd
+
+shim 與 GRUB 檢查 kernel 的簽章，不檢查 GRUB 的設定與 initrd。guest 自己產生這兩者，它們沒有簽章。下列範例把一個腳本放進 initrd，並在 kernel 的命令列加上一個參數。把腳本存成 `demo-hook`:
+
+{/* lab: file=demo-hook */}
+
+```sh title="demo-hook"
+#!/bin/sh
+if [ "$1" != prereqs ]; then
+  echo 'this script ran from the initrd' >/run/handbook-demo
+fi
+```
+
+```sh
+vm_up disk.qcow2 vars.fd tpm
+scp -q -i vm_key -o IdentitiesOnly=yes -P 2222 -o UserKnownHostsFile=known_hosts demo-hook debian@127.0.0.1:
+vm_ssh 'sudo install -m 755 demo-hook /etc/initramfs-tools/scripts/init-top/ && sudo update-initramfs -u >/dev/null 2>&1'
+vm_ssh "echo 'GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX handbook.demo=1\"' | sudo tee /etc/default/grub.d/99-handbook.cfg >/dev/null && sudo update-grub 2>/dev/null"
+vm_down
+vm_up disk.qcow2 vars.fd tpm
+vm_ssh 'cat /run/handbook-demo; grep -o handbook.demo=1 /proc/cmdline; sudo mokutil --sb-state; sudo systemd-creds decrypt --name=demo demo.cred -'
+```
+
+```text
+this script ran from the initrd
+handbook.demo=1
+SecureBoot enabled
+demo secret
+```
+
+Secure Boot 仍然啟用，secret 也仍解得開，所以 PCR 7 不能證明 guest 的系統沒有被修改。
+
+### 已簽署的程式與執行中的系統
+
+- Secure Boot 接受 `db` 中任何憑證簽署的程式，也接受 shim 信任的程式。它檢查來源，不檢查程式是否安全。有漏洞的舊版本要靠 `dbx` 或 shim 的 SBAT 撤銷 ([SBAT](https://github.com/rhboot/shim/blob/main/SBAT.md))，而本頁沒有登記 `dbx`。
+- 開機完成後，Secure Boot 不再檢查一般的程式。guest 的 root 可以執行任何程式，也能在開機後解開 secret。
+
+## 疑難排解
+
+### 沒有啟動 swtpm
+
+`swtpm` 隨著 QEMU 結束，所以只重新執行 QEMU 的指令會失敗:
+
+{/* lab: exit=nonzero */}
+
+```sh
+vm_down
+qemu-system-x86_64 -display none -chardev socket,id=tpm0-ctrl,path=tpm.sock
+```
+
+```text
+qemu-system-x86_64: -chardev socket,id=tpm0-ctrl,path=tpm.sock: Failed to connect to 'tpm.sock': No such file or directory
+```
+
+### serial.log 沒有任何輸出
+
+以 `OVMF_CODE.secboot.4m.fd` 開機並寫了 `smm=off` 時，韌體在開機過程中停止:
+
+```sh
+sed 's/smm=on/smm=off/' start.sh >start-smm-off.sh
+sh start-smm-off.sh disk.qcow2 vars.fd tpm
+sleep 30
+wc -c <serial.log
+```
+
+```text
+0
+```
+
+這是韌體刻意的行為: 沒有 SMM 就無法保護變數存放區 ([OvmfPkg README](https://github.com/tianocore/edk2/blob/edk2-stable202611/OvmfPkg/README))。這台 VM 不會回應 `vm_down`，以 [清理](#清理) 的 `stop_page_process` 結束它。
+
+不寫 `smm` 時，主機的 KVM 支援 SMM，QEMU 就啟用它。`start.sh` 仍寫出 `smm=on`，所以主機不支援 SMM 時，QEMU 以錯誤結束，不會開出一台停住的 VM ([x86.c](https://gitlab.com/qemu-project/qemu/-/blob/v11.2.0/hw/i386/x86.c))。
+
+## 清理
+
+`stop_page_process` 以 PID 檔找到本頁的行程，並確認這個 PID 的指令列含有本頁的目錄，才結束它。它不需要 guest 回應，也不需要前面的函式，所以在新的 shell 中，或 VM 停在開機過程時也能執行。QEMU 與 `swtpm` 都結束後才刪除目錄:
+
+```sh
+stop_page_process() {
+  pid=$(cat "$HOME/vm/secureboot/$1" 2>/dev/null)
+  if [ -n "$pid" ] && grep -a -q -F "$HOME/vm/secureboot/" "/proc/$pid/cmdline" 2>/dev/null; then
+    kill "$pid"
+    timeout 20 sh -c 'while grep -a -q . "/proc/$1/cmdline" 2>/dev/null; do sleep 0.2; done' sh "$pid"
+  fi
+}
+stop_page_process vm.pid && stop_page_process swtpm.pid && rm -rf ~/vm/secureboot
+```
+
+這也刪除金鑰，TPM 的狀態與複本。`~/vm/images` 中的映像檔留給其他頁面使用。

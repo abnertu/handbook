@@ -24,6 +24,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | 旗標 | 作用 | 說明 |
 | --- | --- | --- |
 | `-machine q35` | 機器類型。`q35` 是目前版本的別名 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-machine q35,smm=on` 與 `-global driver=cfi.pflash01,property=secure,value=on` | 只有韌體在 SMM 中能寫入 UEFI 的變數存放區 | [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/) |
 | `-accel kvm` | 以 KVM 執行 guest 的指令。`-accel tcg` 以軟體翻譯 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
 | `-enable-kvm` | 與 `-accel kvm` 相同 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
 | `-cpu host` | 把主機 CPU 的功能交給 guest。需要 KVM，以 TCG 開機時 QEMU 拒絕這個模型 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
@@ -31,6 +32,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | `-cpu EPYC-Genoa`，`-cpu qemu64` | 具名的 CPU 模型 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-m 1G` | 記憶體 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-smp 2` | vCPU 的數量 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
+| `-tpmdev emulator,id=<名稱>,chardev=<名稱>` 與 `-device tpm-crb,tpmdev=<名稱>` | TPM 2.0，由另一個行程 `swtpm` 模擬 | [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/) |
 | `-name bench,debug-threads=on` | VM 的名稱。QEMU 11.0 之前，`debug-threads=on` 以用途命名 QEMU 的執行緒，例如 `CPU 0/KVM`。從 11.0 起一律命名，這個選項已棄用並被忽略 ([Deprecated features](https://www.qemu.org/docs/master/about/deprecated.html)) | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 
 ([Standard options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))
