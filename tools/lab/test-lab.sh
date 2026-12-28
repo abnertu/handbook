@@ -1172,10 +1172,12 @@ command=$*
 printf '%s\n' "$*" >>"$GH_LOG"
 printf 'GH_REPO=%s GH_TOKEN=%s\n' "$GH_REPO" "${GH_TOKEN:-none}" >>"$GH_LOG.env"
 case $* in
+*registration-token*) echo '{"token": "synthetic-registration"}'; exit ;;
 *'--method POST'* | *'--method DELETE'*) exit ;;
 *git/matching-refs/heads*) pages "{\"ref\": \"refs/heads/main\"}, {\"ref\": \"$(<"$GH_REF")\"}" '{"ref": "refs/heads/build-2"}'; exit ;;
 *git/matching-refs/tags*) pages '' ''; exit ;;
 *' --method GET '*/releases*) pages '{"id": 9}' '{"id": 19}'; exit ;;
+*' --method GET '*/actions/runners*) pages '{"id": 8}' '{"id": 18}' '{"runners": ' '}'; exit ;;
 *per_page=30*) echo '{"workflow_runs": [{"id": 7, "status": "queued"}]}'; exit ;;
 *per_page=1) echo '{"workflow_runs": [{"id": 12345678901}]}'; exit ;;
 esac
@@ -1241,8 +1243,8 @@ mv "$G/good" "$G/bundle"
 
 echo refs/heads/build-1 >"$G/ref"
 result "github hook: reset runs" pass "$(outcome github_hook LAB_ARG_DO=reset)"
-result "  it cancels the run and deletes the releases and branches of all pages, not main" \
-  "POST actions/runs/7/cancel DELETE releases/9 DELETE releases/19 DELETE git/refs/heads/build-1 DELETE git/refs/heads/build-2" \
+result "  it cancels the run and deletes the runners, releases and branches of all pages, not main" \
+  "POST actions/runs/7/cancel DELETE actions/runners/8 DELETE actions/runners/18 DELETE releases/9 DELETE releases/19 DELETE git/refs/heads/build-1 DELETE git/refs/heads/build-2" \
   "$(grep -oE '(POST|DELETE) .*' "$G/log" | sed "s|repos/$scratch/||" | xargs)"
 result "  it leaves main without a file, so no workflow stays active" "1 0" \
   "$(grep -cE ' [0-9a-f]{40}:refs/heads/main$' "$G/log.push") $(wc -l <"$G/log.files")"
@@ -1267,6 +1269,10 @@ grep -q 'another run uses the scratch repository' "$TMP/last.log" || result "  r
 result "  a page without the hook starts" pass "$(
   HANDBOOK_LAB_BACKEND=local outcome flock "$STATE/github.lock" "${RUN[@]}" run fx/guides/exit-met
 )"
+
+result "github hook: runner-token stores a token" pass "$(outcome github_hook LAB_ARG_DO=runner-token)"
+result "  the token goes to the VM once, on stdin, and is not printed" "1 0" \
+  "$(grep -cx 'synthetic-registrationssh x .*' "$G/log.vm") $(grep -c synthetic-registration "$TMP/last.log")"
 
 while IFS='|' read -r label arguments; do
   mapfile -t arguments < <(tr '~' '\n' <<<"$arguments")

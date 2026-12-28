@@ -38,6 +38,9 @@ CALLS = [
     ("POST", "actions", "runs", ID, "cancel"),
     ("GET", "actions", "runs", ID, "jobs"),
     ("GET", "actions", "jobs", ID, "logs"),
+    ("GET", "actions", "runners"),
+    ("DELETE", "actions", "runners", ID),
+    ("POST", "actions", "runners", "registration-token"),
     ("GET", "git", "matching-refs", "heads|tags"),
     ("GET", "git", "matching-refs", "heads|tags", NAME),
     ("DELETE", "git", "refs", "heads|tags", NAME),
@@ -65,6 +68,7 @@ ACTIONS = {
     "gh": {"cmd"},
     "push": {"ref"},
     "reset": {"dir"},
+    "runner-token": set[str](),
     "run": {"event", "jobs", "none", "ref", "runs", "status", "trace", "wait", "workflow"},
 }
 
@@ -372,6 +376,11 @@ def reset(args: dict[str, str]) -> int:
             api("POST", "actions", "runs", str(run["id"]), "cancel")
 
     empty_main()
+    for runner in [
+        runner for page in api_pages("actions", "runners") for runner in page["runners"]
+    ]:
+        api("DELETE", "actions", "runners", str(runner["id"]))
+
     for release in [release for page in api_pages("releases") for release in page]:
         api("DELETE", "releases", str(release["id"]))
 
@@ -392,6 +401,23 @@ def reset(args: dict[str, str]) -> int:
     # The version of gh for the verification line of the page.
     store_answer(["--version"], ["--version"])
     print(f"the repo holds only main, without files, and {directory} has the remote origin")
+
+    return 0
+
+
+def runner_token() -> int:
+    """Store a new registration token, the repo's address and its name as secrets of the VM."""
+    token = api("POST", "actions", "runners", "registration-token")["token"]
+    values = {
+        "registration-token": token,
+        "repo-url": f"https://github.com/{REPO}",
+        "repo-name": REPO,
+    }
+    for name, value in values.items():
+        path = f"/var/lib/lab/secrets/{name}"
+        in_vm(f"sudo sh -c 'umask 077; mkdir -p /var/lib/lab/secrets; cat >{path}'", value)
+
+    print("stored registration-token, repo-url and repo-name")
 
     return 0
 
@@ -481,6 +507,8 @@ def main() -> int:
     match args["do"]:
         case "gh":
             return gh_command(args)
+        case "runner-token":
+            return runner_token()
         case "push":
             return push(args)
         case "run":

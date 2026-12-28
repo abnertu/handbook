@@ -5,7 +5,7 @@
 # the VM as hostile data.
 # The output shows OWNER, REPO and RUN_ID in place of the names and IDs of that repo.
 # Args:
-#   do=reset                  cancel unfinished runs, and delete each release, tag and
+#   do=reset                  cancel unfinished runs, and delete each runner, release, tag and
 #                             branch except main, and leave main without files. It stops before the
 #                             first change when a name in the repo is not of the form that do=push
 #                             accepts.
@@ -22,6 +22,9 @@
 #     trace="line|line"         each line equals a log line without time stamps
 #     none=yes                  GitHub starts no run for the commit
 #     wait=started              return once the run is in progress, for steps that act on it
+#   do=runner-token           store a registration token for a self-hosted runner and the
+#                             address and name of the repo as the VM's secrets registration-token,
+#                             repo-url and repo-name
 #   do=gh cmd="<command>"     run this command, without the word gh, and store the answer in the VM.
 #                             The block after the hook then runs the same command, and the VM's `gh`
 #                             prints that answer. In cmd=, {run} is the ID of the newest run, which
