@@ -157,7 +157,7 @@ tools/lab/run-page.py --stamp containers/compose/labs/01-web-and-database
 :::
 ```
 
-- 實機執行的那一行由 lab 工具依執行紀錄寫入，不手寫。結尾依序加上下列說明: 網頁介面的步驟以 API 代替時加上 `，網頁介面步驟以 API 執行`，有讀者自訂值以 `replace=` 取代時加上 `，取代 <n> 個讀者自訂值`，有略過的區塊時加上 `，略過 <n> 個區塊`。前者的 `<n>` 是本頁 (不含前置頁面) 執行的區塊中 `replace=` 列出的值的組數，同一組值在兩個區塊出現時算兩次。後者的 `<n>` 是略過的區塊數。
+- 實機執行的那一行由 lab 工具依執行紀錄寫入，不手寫。結尾依序加上下列說明: 網頁介面的步驟以 API 代替時加上 `，網頁介面步驟以 API 執行`，使用 `hook=github` 時加上 `，gh 與推送到 GitHub 的步驟在 lab 主機執行`，有讀者自訂值以 `replace=` 取代時加上 `，取代 <n> 個讀者自訂值`，有略過的區塊時加上 `，略過 <n> 個區塊`。前者的 `<n>` 是本頁 (不含前置頁面) 執行的區塊中 `replace=` 列出的值的組數，同一組值在兩個區塊出現時算兩次。後者的 `<n>` 是略過的區塊數。
 - 概念，參考與概觀頁不放驗證區塊。版本與核對日期寫在手冊的概觀頁。
 
 ### 頁面設定
@@ -176,6 +176,7 @@ lab:
 - `requires` 的頁面的 `env` 必須與本頁相同，否則 lab 工具不執行本頁。
 - `env: host` 在主機上執行全部的區塊，不使用 VM。只在虛擬化手冊使用它。lab 工具以目前的帳號執行，只在記憶體上限 8 GiB 以下的 systemd scope 中執行這種頁面。快取 VM 仍然啟動，供 guest 下載套件與映像檔。
 - `env: host` 的頁面有自己的目錄，`HOME` 是其下的 `home/`，開始時只有空的 `.ssh/`。`PATH` 的第一個目錄是其下的 `bin/`，其中的 `ssh` 與 `scp` 以 `-F` 只讀頁面目錄的 `ssh_config`，不讀使用者與系統的 SSH 設定。這個檔案把 `UserKnownHostsFile` 設為頁面的 `HOME` 下的檔案，並設定 `GlobalKnownHostsFile /dev/null`，`IdentityAgent none`，`IdentitiesOnly yes`，`BatchMode yes`，`ControlMaster no`，`ControlPath none`，`ForwardAgent no` 與 `ConnectTimeout 10`。所以區塊不能使用 SSH agent，也不能輸入密碼。
+- VM 中的頁面需要 GitHub 時使用 `hook=github`。它在主機上以主機的 `gh` 登入執行，`gh` 的登入 token 不進入 VM，頁面與執行紀錄。它只使用 `tools/lab/github/labgithub.py` 中寫定的一個 repository 與列出的 `gh` 子指令，API 路徑與選項，拒絕其他的寫法。`do=gh` 在主機執行一個指令，把結果存進 VM。下一個區塊在 VM 執行同一個 `gh` 指令時，得到這個結果，所以預期輸出照常核對。
 - `env: host` 的區塊在引號外使用 `sudo`，包括 `/usr/bin/sudo` 這種路徑時，lab 工具不執行這一頁。引號內的 `sudo` 在主機執行時，`bin/sudo` 以結束碼 126 失敗。經 `ssh` 在 guest 執行的 `sudo` 不受影響。
 - `versions` 的版本在 "清理" 一節之前讀取，所以頁面可以在清理時移除這些軟體。
 - 建置會檢查 `lab` 的形狀。例如 `env` 不是字串時建置失敗。

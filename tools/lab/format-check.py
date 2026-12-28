@@ -26,7 +26,7 @@ SUBOPTIONS = {"mode="}
 # The environment comes first; software versions are optional (lab.versions is optional).
 STAMP = re.compile(
     r"^實機執行: [^，]+(，[^，]+)*，\d{4}-\d{2}-\d{2}"
-    r"(，網頁介面步驟以 API 執行)?(，取代 [1-9]\d* 個讀者自訂值)?(，略過 [1-9]\d* 個區塊)?$"
+    r"(，網頁介面步驟以 API 執行)?(，gh 與推送到 GitHub 的步驟在 lab 主機執行)?(，取代 [1-9]\d* 個讀者自訂值)?(，略過 [1-9]\d* 個區塊)?$"
 )
 UNRUN = re.compile(r"^依官方文件核對: .+，\d{4}-\d{2}-\d{2}，未實機執行: \S.*$")
 

@@ -8,12 +8,13 @@ host, for the tool tests that need no VM; account switching is then unavailable.
 import json
 import os
 import pwd
-import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import labscan
 
 LOCAL = os.environ.get("LAB_GUEST_LOCAL") == "1"
 # The host profile: a page runs on the host with a minimal environment, an empty home,
@@ -59,17 +60,6 @@ pwd >"$__lab_state/cwd"
 mv -f "$__lab_state/env.sh.new" "$__lab_state/env.sh"
 """
 
-PREFIXES = [
-    (re.compile(r"\b(glrt-|glrtr-|glpat-|glcbt-|gldt-)[A-Za-z0-9_.\-]{8,}"), r"\1[masked]"),
-    (
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-        "[masked key]",
-    ),
-    (re.compile(r"(_gitlab_session=)[^;\s]+"), r"\1[masked]"),
-    (re.compile(r"(PRIVATE-TOKEN:\s*)(?!\$)[^\s\"']+"), r"\1[masked]"),
-    (re.compile(r"(Authorization:\s*)(?!\$)(?:\w+\s+)?[^\s\"']+"), r"\1[masked]"),
-]
-
 
 def secret_values() -> list[tuple[str, str]]:
     values = []
@@ -90,10 +80,7 @@ def mask(text: str) -> str:
     for name, value in secret_values():
         text = text.replace(value, f"[secret:{name}]")
 
-    for pattern, replacement in PREFIXES:
-        text = pattern.sub(replacement, text)
-
-    return text
+    return labscan.mask(text)
 
 
 def account(user: str) -> dict:

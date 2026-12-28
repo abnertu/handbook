@@ -15,6 +15,7 @@ The [writing guide](https://abnertu.github.io/handbook/zh-tw/contributing/writin
 - A systemd user session. `systemd-run --user` starts each VM under a memory limit.
 - `/etc/os-release`, for the verification line of pages with `env: host`.
 - 20 GB of memory for the largest profile. `lab.sh` starts no VMs over that limit.
+- For pages with `hook=github`, a `gh` login with access to the repository that `github/labgithub.py` names. The hook replaces the content of that repository, and one page at a time uses it.
 - Free ports from 22800 to 22899 on 127.0.0.1.
 
 The tool uses no `sudo` on the host.
@@ -48,6 +49,11 @@ tools/lab/run-page.py --stale podman
 ```
 
 `run-page.py --help` lists the other commands.
+
+## Review a page with `hook=github`
+
+- Each `do=gh cmd="api …"` has a `--jq` path to the needed value. The mask hides account IDs, workflow IDs and repository IDs only from 10 digits on.
+- Each job in a workflow of the page has `timeout-minutes`, because its time counts against the account.
 
 ## State directory
 

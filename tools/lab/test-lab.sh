@@ -773,9 +773,22 @@ python3 "$HERE/labscan.py" record "$STATE/transcripts/scans.tsv" n/a "$O/a.txt" 
 result "scans: recorded file passes" pass "$(outcome "${VERDICT[@]}" scans "$O")"
 echo "changed" >>"$O/a.txt"
 result "scans: file changed after its record fails" fail "$(outcome "${VERDICT[@]}" scans "$O")"
-printf 'token glrt-%s\n' abcdefghijklmnop >"$O/a.txt"
-python3 "$HERE/labscan.py" record "$STATE/transcripts/scans.tsv" n/a "$O/a.txt" >/dev/null
-result "scans: recorded file with a token fails" fail "$(outcome "${VERDICT[@]}" scans "$O")"
+# The guest and labscan.py mask the same forms. A mask that ends early leaves the signature of a JWT.
+# The parts are joined at run time, so no file holds a token.
+word=abcdefghijklmnopqrst
+jwt=eyJ$word.eyJ$word.${word}-_x
+for token in "glrt-$word" gh{p,o,u,s,r}_"$word" "github_pat_$word" "ghs_123_$word.bbbbbbbb-cccc.dddd" \
+  "ghs_123_$jwt" "$jwt" "X_ghs_$word" "Xglrt-$word"; do
+  printf 'token %s end\n' "$token" >"$O/a.txt"
+  python3 "$HERE/labscan.py" record "$STATE/transcripts/scans.tsv" n/a "$O/a.txt" >/dev/null
+  result "scans: recorded file with a token fails: ${token:0:16}" fail "$(outcome "${VERDICT[@]}" scans "$O")"
+  prefix=$(grep -oE '^X?_?(glrt-|gh[pousr]_|github_pat_)' <<<"$token")
+  result "  labscan.py masks it to its end" "token ${prefix}[masked] end" "$(python3 "$HERE/labscan.py" mask <"$O/a.txt")"
+  result "  the guest masks it to its end" "token ${prefix}[masked] end" "$(
+    jq -n --arg command "cat '$O/a.txt'" '{op: "probe", command: $command}' |
+      LAB_GUEST_LOCAL=1 LAB_GUEST_BASE=$TMP/guest python3 "$HERE/guest.py" | jq -r .output
+  )"
+done
 rm -rf "$O"
 
 # Job logs: time stamps, stream markers, colors and section markers are removed.
@@ -1144,6 +1157,213 @@ chmod +x "$W/bin/sudo" "$W/bin/cat" "$W/lab.sh"
 LAB_SH=$W/lab.sh LAB_VM=x LAB_ARG_ACTION=start bash "$HERE/hooks/watch-cmdline" >"$TMP/last.log" 2>&1
 sleep 0.5
 result "watch-cmdline: the canary keeps its value when sh is Bash" pass "$(outcome pgrep -f "lab-canary-fixture-$$")"
+
+# The github hook runs the host's gh on the scratch repo only. A fake gh, git and lab.sh record
+# their calls, so a refused request must leave no record.
+G=$TMP/github
+mkdir -p "$G/bin"
+cat >"$G/bin/gh" <<'SH'
+#!/usr/bin/env bash
+pages() { # the items of two pages, and what stands around the list of a page
+  local first="$3[$1]$4"
+  [[ $command != *--paginate* ]] && echo "$first" || echo "[$first, $3[$2]$4]"
+}
+command=$*
+printf '%s\n' "$*" >>"$GH_LOG"
+printf 'GH_REPO=%s GH_TOKEN=%s\n' "$GH_REPO" "${GH_TOKEN:-none}" >>"$GH_LOG.env"
+case $* in
+*'--method POST'* | *'--method DELETE'*) exit ;;
+*git/matching-refs/heads*) pages "{\"ref\": \"refs/heads/main\"}, {\"ref\": \"$(<"$GH_REF")\"}" '{"ref": "refs/heads/build-2"}'; exit ;;
+*git/matching-refs/tags*) pages '' ''; exit ;;
+*' --method GET '*/releases*) pages '{"id": 9}' '{"id": 19}'; exit ;;
+*per_page=30*) echo '{"workflow_runs": [{"id": 7, "status": "queued"}]}'; exit ;;
+*per_page=1) echo '{"workflow_runs": [{"id": 12345678901}]}'; exit ;;
+esac
+echo "completed https://github.com/$GH_REPO/actions/runs/12345678901 by ${GH_REPO%/*}"
+echo "token ghs_$(printf 'x%.0s' {1..36})"
+printf '\033]0;title\a\033[1;31mred\033[0m\033(B \033]8;;https://a.example\033\\link\033]8;;\033\\\b end\033\n'
+SH
+cat >"$G/bin/git" <<'SH'
+#!/usr/bin/env bash
+[[ $* != *push* ]] || {
+  commit=${*: -1}
+  printf '%s\n' "$*" >>"$GH_LOG.push"
+  /usr/bin/git -C "$2" ls-tree -r --name-only "${commit%%:*}" >"$GH_LOG.files"
+  exit 0
+}
+exec /usr/bin/git "$@"
+SH
+printf '#!/usr/bin/env bash\necho "$*" >>"$GH_LOG.vm"\ncat >>"$GH_LOG.vm"\ncat "$GH_BUNDLE"\n' >"$G/lab.sh"
+chmod +x "$G/bin/gh" "$G/bin/git" "$G/lab.sh"
+fixture_git update-ref refs/heads/main HEAD
+fixture_git bundle create -q "$G/bundle" main
+github_hook() { # KEY=value... : the page's arguments
+  # The log is a path that the hook does not know, so the fakes hold it.
+  rm -f "$G"/log*
+  env PATH="$G/bin:$PATH" GH_TOKEN=synthetic-host-token LAB_SH="$G/lab.sh" LAB_VM=x "$@" \
+    "$HERE/hooks/github"
+}
+sed -i "2i export GH_LOG=$(printf '%q' "$G/log") GH_BUNDLE=$(printf '%q' "$G/bundle") GH_REF=$(printf '%q' "$G/ref")" "$G/bin/gh" "$G/bin/git" "$G/lab.sh"
+
+result "github hook: an allowed subcommand runs" pass "$(outcome github_hook LAB_ARG_DO=gh LAB_ARG_CMD="run list --limit 1 --json databaseId --jq '.[0].databaseId'")"
+result "  gh gets the page's arguments" "run list --limit 1 --json databaseId --jq .[0].databaseId" "$(cat "$G/log")"
+result "  the hook sets the repo and passes no token of its environment" yes "$(grep -qxE 'GH_REPO=[^/ ]+/[^/ ]+ GH_TOKEN=none' "$G/log.env" && echo yes || echo no)"
+scratch=$(sed -nE 's/^GH_REPO=([^ ]+) .*/\1/p' "$G/log.env")
+result "  the output names no account, repo or run" 0 "$(grep -cE "${scratch%/*}|${scratch#*/}|12345678901" "$TMP/last.log")"
+result "  the VM gets the answer without names, ID and token" 1 "$(grep -cF '"out": "completed https://github.com/OWNER/REPO/actions/runs/RUN_ID by OWNER\ntoken ghs_[masked]\nred link end\n"' "$G/log.vm")"
+result "github hook: an API path of the scratch repo runs" "pass api --allow-escape-sequences --method GET repos/$scratch/actions/runs --jq .total_count" \
+  "$(outcome github_hook LAB_ARG_DO=gh LAB_ARG_CMD="api repos/{owner}/{repo}/actions/runs --jq .total_count") $(cat "$G/log")"
+result "github hook: push sends the branch to the scratch repo" pass "$(outcome github_hook LAB_ARG_DO=push LAB_ARG_REF=main)"
+result "  git pushes one commit to one ref of one URL" 1 \
+  "$(grep -cE -- " --force https://github.com/$scratch.git $(fixture_git rev-parse HEAD):refs/heads/main\$" "$G/log.push")"
+
+# What the VM sends instead of a bundle of main. A gitfile leads Git to a repository of the host.
+fixture_git update-ref refs/heads/other HEAD
+fixture_git init -q --bare "$G/host-repository"
+fixture_git push -q "$G/host-repository" HEAD:refs/heads/private
+printf 'gitdir: %s\n' "$G/host-repository" >"$G/gitfile"
+fixture_git bundle create -q "$G/other-ref" other
+fixture_git bundle create -q "$G/two-refs" main other
+{ cat "$G/bundle" && head -c 6000000 /dev/zero; } >"$G/too-long"
+{ head -2 "$G/bundle" && printf '\nPACK but no pack'; } >"$G/broken-pack"
+cp "$G/bundle" "$G/good"
+for sent in gitfile other-ref two-refs too-long broken-pack; do
+  cp "$G/$sent" "$G/bundle"
+  outcome github_hook LAB_ARG_DO=push LAB_ARG_REF=main >"$TMP/outcome"
+  result "github hook: push refuses a VM that sends $sent" "fail 1 no" \
+    "$(<"$TMP/outcome") $(grep -c '^refused: ' "$TMP/last.log") $([[ -e $G/log.push ]] && echo yes || echo no)"
+done
+printf '%s' "$(fixture_git rev-parse HEAD)&event=y" >"$G/bundle"
+outcome github_hook LAB_ARG_DO=run LAB_ARG_REF=main >"$TMP/outcome"
+result "github hook: run refuses a VM that sends no commit ID" "fail 1 no" \
+  "$(<"$TMP/outcome") $(grep -c '^refused: ' "$TMP/last.log") $([[ -e $G/log ]] && echo yes || echo no)"
+mv "$G/good" "$G/bundle"
+
+echo refs/heads/build-1 >"$G/ref"
+result "github hook: reset runs" pass "$(outcome github_hook LAB_ARG_DO=reset)"
+result "  it cancels the run and deletes the releases and branches of all pages, not main" \
+  "POST actions/runs/7/cancel DELETE releases/9 DELETE releases/19 DELETE git/refs/heads/build-1 DELETE git/refs/heads/build-2" \
+  "$(grep -oE '(POST|DELETE) .*' "$G/log" | sed "s|repos/$scratch/||" | xargs)"
+result "  it leaves main without a file, so no workflow stays active" "1 0" \
+  "$(grep -cE ' [0-9a-f]{40}:refs/heads/main$' "$G/log.push") $(wc -l <"$G/log.files")"
+for ref in refs/heads/%2e%2e/%2e%2e/%2e%2e/other refs/heads/../../../../other refs/heads/a/b 'refs/heads/a?b' refs/pull/1/head; do
+  echo "$ref" >"$G/ref"
+  outcome github_hook LAB_ARG_DO=reset >"$TMP/outcome"
+  result "github hook: reset stops at the ref $ref and changes nothing" "fail 1 0 no" \
+    "$(<"$TMP/outcome") $(grep -c '^refused: ' "$TMP/last.log") $(grep -cE 'POST|DELETE' "$G/log") $([[ -e $G/log.push ]] && echo yes || echo no)"
+done
+
+# The verification line says that these steps did not run in the VM.
+printf -- '---\ntitle: gh\ndescription: fixture\nlab:\n  env: plain\n---\n\n{/* lab: hook=github do=push ref=main */}\n\n```sh\ntrue\n```\n' >"$C/fx/guides/use-github.mdx"
+result "a page with hook=github runs" pass "$(
+  PATH=$G/bin:$PATH HANDBOOK_LAB_BACKEND=local HANDBOOK_LAB_SH=$G/lab.sh outcome "${RUN[@]}" run fx/guides/use-github
+)"
+result "  the verification line names the host" 1 "$(grep -c '"stamp": ".*，gh 與推送到 GitHub 的步驟在 lab 主機執行"' "$STATE/transcripts/fx__guides__use-github/1.json")"
+
+result "a second page with hook=github does not start while one runs" fail "$(
+  PATH=$G/bin:$PATH HANDBOOK_LAB_BACKEND=local HANDBOOK_LAB_SH=$G/lab.sh outcome flock "$STATE/github.lock" "${RUN[@]}" run fx/guides/use-github
+)"
+grep -q 'another run uses the scratch repository' "$TMP/last.log" || result "  reason names the scratch repository" yes no
+result "  a page without the hook starts" pass "$(
+  HANDBOOK_LAB_BACKEND=local outcome flock "$STATE/github.lock" "${RUN[@]}" run fx/guides/exit-met
+)"
+
+while IFS='|' read -r label arguments; do
+  mapfile -t arguments < <(tr '~' '\n' <<<"$arguments")
+  arguments=("${arguments[@]//\\n/$'\n'}")
+  refused=no
+  github_hook "${arguments[@]}" >"$TMP/last.log" 2>&1 || refused=$(grep -q '^refused: ' "$TMP/last.log" && echo yes || echo no)
+  result "github hook refuses $label" "yes 0" "$refused $(find "$G" -maxdepth 1 -name 'log*' | wc -l)"
+done <<'CASES'
+another subcommand|LAB_ARG_DO=gh~LAB_ARG_CMD=repo delete
+another command of an allowed group|LAB_ARG_DO=gh~LAB_ARG_CMD=run delete 1
+a login command|LAB_ARG_DO=gh~LAB_ARG_CMD=auth token
+an empty command|LAB_ARG_DO=gh~LAB_ARG_CMD=
+--repo|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --repo a/b
+--repo=|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --repo=a/b
+-R|LAB_ARG_DO=gh~LAB_ARG_CMD=run list -R a/b
+-Ra/b|LAB_ARG_DO=gh~LAB_ARG_CMD=run list -Ra/b
+--repo before the subcommand|LAB_ARG_DO=gh~LAB_ARG_CMD=--repo a/b run list
+--repo as the value of an option|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --branch --repo=a/b
+--hostname|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --hostname example.com
+GH_REPO in the command|LAB_ARG_DO=gh~LAB_ARG_CMD=GH_REPO=a/b run list
+GH_REPO as an argument|LAB_ARG_DO=gh~LAB_ARG_CMD=run list~LAB_ARG_GH_REPO=a/b
+an unknown argument|LAB_ARG_DO=gh~LAB_ARG_CMD=run list~LAB_ARG_REPO=a/b
+a URL in place of an ID|LAB_ARG_DO=gh~LAB_ARG_CMD=run view https://github.com/a/b/actions/runs/1
+an API path of another repo|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/a/b/actions/runs
+an API path of the account|LAB_ARG_DO=gh~LAB_ARG_CMD=api user/keys
+an API URL|LAB_ARG_DO=gh~LAB_ARG_CMD=api https://api.github.com/repos/{owner}/{repo}/actions
+GraphQL|LAB_ARG_DO=gh~LAB_ARG_CMD=api graphql
+an API path that leaves the repo|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/../../../user
+an API path that leaves the repo, encoded|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/%2e%2e/%2e%2e/user
+an API call that writes|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runners/registration-token --method POST
+an API call with a field|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/git/refs --raw-field ref=x
+a second API path|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs user
+a field that reads a host file|LAB_ARG_DO=gh~LAB_ARG_CMD=workflow run a.yml --field x=@/etc/hostname
+a quoted subcommand with a space|LAB_ARG_DO=gh~LAB_ARG_CMD='run list' --repo=a/b
+a quoted subcommand of one word|LAB_ARG_DO=gh~LAB_ARG_CMD='run' list
+an escaped subcommand|LAB_ARG_DO=gh~LAB_ARG_CMD=r\un list
+a quoted api|LAB_ARG_DO=gh~LAB_ARG_CMD='api' repos/{owner}/{repo}/actions/runs
+-R without a space after the subcommand|LAB_ARG_DO=gh~LAB_ARG_CMD=run view {run} -Ra/b
+an abbreviated option|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --rep a/b
+--|LAB_ARG_DO=gh~LAB_ARG_CMD=run list -- --repo a/b
+-- in an API call|LAB_ARG_DO=gh~LAB_ARG_CMD=api -- user
+--hostname=|LAB_ARG_DO=gh~LAB_ARG_CMD=api --hostname=example.com repos/{owner}/{repo}/actions/runs
+-X|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs -X DELETE
+-XDELETE|LAB_ARG_DO=gh~LAB_ARG_CMD=api -XDELETE repos/{owner}/{repo}/actions/runs
+--method=|LAB_ARG_DO=gh~LAB_ARG_CMD=api --method=DELETE repos/{owner}/{repo}/actions/runs
+-f|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs -f a=b
+-F|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs -F a=@/etc/hostname
+--field|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --field a=b
+--input|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --input /etc/hostname
+-H|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs -H a:b
+--template|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --template x
+--template in an API call|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --template x
+--cache|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --cache 1h
+a jq program that prints the environment|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --jq env
+a jq path with a name in brackets|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --jq .[env]
+a jq path into the environment|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs --jq .workflow_runs[env.PATH]
+a jq path with a jq function|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --json databaseId --jq .[input]
+a jq program with a pipe|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --json databaseId --jq '.[]|$ENV'
+a leading slash|LAB_ARG_DO=gh~LAB_ARG_CMD=api /repos/{owner}/{repo}/actions/runs
+an empty segment|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}//actions/runs
+a slash at the end|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs/
+the repo itself|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}
+another path of the repo|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/secrets
+an API path with ..|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/git/matching-refs/tags/..
+an API path with %2e|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/git/matching-refs/tags/%2e%2e
+an API path with #|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs#a
+an API path with a query|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs?per_page=1
+an API path with @|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/git/matching-refs/tags/@a
+an API path with a space|LAB_ARG_DO=gh~LAB_ARG_CMD=api 'repos/{owner}/{repo}/actions/runs user'
+an API path with a newline|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/actions/runs\nuser
+a newline between two commands|LAB_ARG_DO=gh~LAB_ARG_CMD=run list\nauth token
+{branch}|LAB_ARG_DO=gh~LAB_ARG_CMD=api repos/{owner}/{repo}/git/matching-refs/heads/{branch}
+run download|LAB_ARG_DO=gh~LAB_ARG_CMD=run download 1
+release download|LAB_ARG_DO=gh~LAB_ARG_CMD=release download v1
+release upload|LAB_ARG_DO=gh~LAB_ARG_CMD=release upload v1 /etc/hostname
+release create|LAB_ARG_DO=gh~LAB_ARG_CMD=release create v1
+release delete|LAB_ARG_DO=gh~LAB_ARG_CMD=release delete v1
+a release of a URL|LAB_ARG_DO=gh~LAB_ARG_CMD=release view https://github.com/a/b/releases/tag/v1
+alias|LAB_ARG_DO=gh~LAB_ARG_CMD=alias set x y
+extension|LAB_ARG_DO=gh~LAB_ARG_CMD=extension install a/b
+secret|LAB_ARG_DO=gh~LAB_ARG_CMD=secret list
+config|LAB_ARG_DO=gh~LAB_ARG_CMD=config list
+--web|LAB_ARG_DO=gh~LAB_ARG_CMD=run view {run} --web
+a run ID of the page|LAB_ARG_DO=gh~LAB_ARG_CMD=run view 1
+a second run|LAB_ARG_DO=gh~LAB_ARG_CMD=run view {run} {run}
+a workflow path|LAB_ARG_DO=gh~LAB_ARG_CMD=workflow run ../a.yml
+an option as a workflow|LAB_ARG_DO=gh~LAB_ARG_CMD=workflow run --json
+an option without its value|LAB_ARG_DO=gh~LAB_ARG_CMD=run list --branch
+a refspec|LAB_ARG_DO=push~LAB_ARG_REF=main:other
+an option as the ref|LAB_ARG_DO=push~LAB_ARG_REF=--mirror
+a full ref|LAB_ARG_DO=push~LAB_ARG_REF=refs/heads/main
+a ref with shell syntax|LAB_ARG_DO=push~LAB_ARG_REF=main;id
+a ref with ..|LAB_ARG_DO=run~LAB_ARG_REF=a..b
+an event with a query|LAB_ARG_DO=run~LAB_ARG_REF=main~LAB_ARG_EVENT=push&a=b
+a directory with shell syntax|LAB_ARG_DO=reset~LAB_ARG_DIR=/home/lab;id
+an unknown action|LAB_ARG_DO=clone
+CASES
 
 # ------------------------------------------------------ lab.sh with stand-ins for QEMU and SSH
 F=$TMP/fake-vm

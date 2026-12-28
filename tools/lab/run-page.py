@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ CGROUPS = Path(
     if BACKEND == "local"
     else "/sys/fs/cgroup"
 )
-GUEST_PATH = "/var/tmp/lab-run/guest.py"
+GUEST_DIR = "/var/tmp/lab-run"
 
 # profile -> display name of the environment (the probe fills in the release)
 PROFILE_ENV = {
@@ -95,6 +96,8 @@ PROBES = {
         "podman-compose --version",
         r"podman-compose version (\S+)",
     ),
+    # hook=github stores the answer of the host's gh in the VM.
+    "gh": ("GitHub CLI", "gh --version", r"gh version (\S+)"),
     "gitlab-runner": ("GitLab Runner", "gitlab-runner --version", r"Version:\s+(\S+)"),
     "nix": ("Nix", "nix --version", r"(\d+\.\d+\.\d+)"),
     "qemu": ("QEMU", "qemu-system-x86_64 --version", r"version (\S+)"),
@@ -144,15 +147,15 @@ class Backend:
         self.lab_up(profile)
         vms = lab(["vms", profile]).split()
         for vm in vms:
-            data = (TOOL / "guest.py").read_bytes()
-            run_lab(
-                [
-                    "ssh",
-                    vm,
-                    f"sudo mkdir -p -m 711 /var/tmp/lab-run && sudo tee {GUEST_PATH} >/dev/null",
-                ],
-                data,
-            )
+            for name in ("labscan.py", "guest.py"):
+                run_lab(
+                    [
+                        "ssh",
+                        vm,
+                        f"sudo mkdir -p -m 711 {GUEST_DIR} && sudo tee {GUEST_DIR}/{name} >/dev/null",
+                    ],
+                    (TOOL / name).read_bytes(),
+                )
 
         return vms
 
@@ -256,7 +259,7 @@ class Backend:
         if self.local or self.host:
             argv = [sys.executable, str(TOOL / "guest.py")]
         else:
-            argv = [str(LAB_SH), "ssh", vm, f"sudo python3 {GUEST_PATH}"]
+            argv = [str(LAB_SH), "ssh", vm, f"sudo python3 {GUEST_DIR}/guest.py"]
 
         proc = subprocess.run(
             argv, input=data, capture_output=True, timeout=timeout, env=self.env()
@@ -887,6 +890,9 @@ def stamp_text(transcript: dict) -> str:
     if transcript["web_ui"]:
         text += "，網頁介面步驟以 API 執行"
 
+    if "github" in transcript["hooks"]:
+        text += "，gh 與推送到 GitHub 的步驟在 lab 主機執行"
+
     if transcript.get("replaced"):
         text += f"，取代 {transcript['replaced']} 個讀者自訂值"
 
@@ -913,6 +919,17 @@ def cmd_run(arg: str, keep: bool, env_profile: str | None = None) -> int:
                 f"{p.page_id}: env {p.lab.get('env')} differs from {page.lab['env']}",
                 file=sys.stderr,
             )
+            return 2
+
+    # The pages with hook=github share one repository. The lock ends with this process.
+    if any(unit.directives.get("hook") == "github" for p in [*chain, page] for unit in p.units):
+        lp.STATE.mkdir(parents=True, exist_ok=True)
+        lock = (lp.STATE / "github.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another run uses the scratch repository of hook=github", file=sys.stderr)
+
             return 2
 
     # --env runs the page on another profile. Its transcript is kept apart from the page's own

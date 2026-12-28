@@ -8,12 +8,18 @@ import re
 import sys
 from pathlib import Path
 
-# A prefix followed by token characters. A masked value reads "[masked]".
+# The guest imports this module too, so the VM and the host mask the same values.
+# A prefix that stays readable, and the token characters after it. A masked value reads "[masked]".
+# The prefix can follow any character, as in TOKEN_ghs_….
+# A GitHub installation token can hold a JWT, with dots and dashes.
+TOKENS = {
+    "runner token": (r"(?:glrt|glrtr|glpat|glcbt|gldt)-", r"[A-Za-z0-9_.\-]{8,}"),
+    "GitHub token": (r"(?:gh[oprsu]_|github_pat_)", r"[A-Za-z0-9_.\-]{20,}"),
+    "JWT": ("", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+}
+
 FINDINGS = [
-    (
-        "runner token",
-        re.compile(r"\b(?:glrt|glrtr|glpat|glcbt|gldt)-(?!\[masked\])[A-Za-z0-9_.\-]{8,}"),
-    ),
+    *((name, re.compile(prefix + value)) for name, (prefix, value) in TOKENS.items()),
     ("private key", re.compile(r"PRIVATE KEY-----")),
     ("session cookie", re.compile(r"_gitlab_session=(?!\[masked\])[^;\s\"']{6,}")),
     ("private token header", re.compile(r"PRIVATE-TOKEN:\s*(?!\[masked\]|\$)[^\s\"'\\]{6,}")),
@@ -24,7 +30,7 @@ FINDINGS = [
 ]
 
 MASKS = [
-    (re.compile(r"\b(glrt-|glrtr-|glpat-|glcbt-|gldt-)[A-Za-z0-9_.\-]{8,}"), r"\1[masked]"),
+    *((re.compile(f"({prefix}){value}"), r"\1[masked]") for prefix, value in TOKENS.values()),
     (
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
         "[masked key]",
