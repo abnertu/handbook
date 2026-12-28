@@ -33,7 +33,7 @@ KVM 是 Linux kernel 的一部分，讓 guest 的指令直接在 CPU 上執行�
 ## 學習路徑
 
 1. 先讀 **概念**，從 [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) 開始，再讀虛擬硬體，磁碟與映像檔，網路與 libvirt。
-2. 依 **操作指南** 開機一個 cloud image，以 cloud-init 設定 guest，做出拋棄式 VM，連接兩台 VM，以 libvirt 管理 VM，並量測效能。需要測試簽署的開機流程時，讀 [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/)。
+2. 依 **操作指南** 開機一個 cloud image，以 cloud-init 設定 guest，做出拋棄式 VM，連接兩台 VM，以 libvirt 管理 VM，並量測效能。需要沒有 PCI 的 VM 或共用主機的目錄時，讀 [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/)。需要測試簽署的開機流程時，讀 [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/)。
 3. 需要查詢旗標或 domain XML 時使用 **參考**。
 4. 依序完成 **實作練習**，每個練習都包含確認結果，清理與延伸挑戰。
 

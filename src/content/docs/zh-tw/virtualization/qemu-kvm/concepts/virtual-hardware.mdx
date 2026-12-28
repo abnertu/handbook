@@ -29,7 +29,7 @@ sidebar:
 | `pc` | i440FX 與 PIIX3 | QEMU 11.1 的預設類型，是 `pc-i440fx-11.1` 的別名 |
 | `q35` | Q35 與 ICH9 | `pc-q35-11.1` 的別名 |
 
-`pc` 模擬 1996 年的 i440FX 主機橋接器與 PIIX3 PCI 至 ISA 橋接器 ([i440fx PC](https://www.qemu.org/docs/master/system/i386/pc.html))。QEMU 的 PCI Express 功能只在 `q35` 上可用，其他機器類型不使用 PCIe ([PCI EXPRESS GUIDELINES](https://github.com/qemu/qemu/blob/73962cc5f06a3f946fe58fb227600c113cb9c90d/docs/pcie.txt))。所以本手冊寫 `-machine q35`，沒有寫時 QEMU 使用 `pc`。
+`pc` 模擬 1996 年的 i440FX 主機橋接器與 PIIX3 PCI 至 ISA 橋接器 ([i440fx PC](https://www.qemu.org/docs/master/system/i386/pc.html))。QEMU 的 PCI Express 功能只在 `q35` 上可用，其他機器類型不使用 PCIe ([PCI EXPRESS GUIDELINES](https://github.com/qemu/qemu/blob/73962cc5f06a3f946fe58fb227600c113cb9c90d/docs/pcie.txt))。所以本手冊寫 `-machine q35`，沒有寫時 QEMU 使用 `pc`。第三種類型 `microvm` 預設沒有 PCI，用於存活時間短的 VM，見 [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/)。
 
 `pc-q35-11.1` 這類帶版本的名稱是為了 live migration: QEMU 的每個版本都加入一個新的帶版本機器類型，新版本也支援舊版本的類型，VM 才能遷移到升級後的主機 ([QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))。QEMU 11.1.4 支援 18 個 `pc-q35-` 版本，最舊的是已棄用的 `pc-q35-5.2`。不做 live migration 的 VM 直接寫 `q35`，每次都取得目前版本的類型。
 

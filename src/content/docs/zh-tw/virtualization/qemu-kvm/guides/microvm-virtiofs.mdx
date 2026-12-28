@@ -1,0 +1,397 @@
+---
+title: 開機 microVM 並共用主機的目錄
+description: 以 QEMU 的 microvm 機器類型開機一台沒有 PCI 的 VM，比較它與 q35 的開機時間，再以 virtiofs 掛載主機的一個目錄，並說明 virtiofsd 的 sandbox 不保護什麼。
+sidebar:
+  order: 7
+lab:
+  env: host
+  versions: [qemu]
+---
+
+:::note[驗證]
+實機執行: Arch Linux 主機，QEMU 11.2.0，2026-12-28
+:::
+
+`microvm` 是 QEMU 為存活時間短的 VM 設計的機器類型。它預設沒有 PCI，磁碟與網卡改接到 virtio-mmio。代價是不能使用只有 PCI 版本的裝置，執行中不能加上或移除裝置，也不能 live migration 到另一個版本的 QEMU ([microvm](https://www.qemu.org/docs/master/system/i386/microvm.html))。
+
+本頁先開機一台這樣的 VM，再以 virtiofs 把主機的一個目錄交給它。整個流程不需要 root。
+
+## 先決條件
+
+- 完成 [開機一個 cloud image](/handbook/zh-tw/virtualization/qemu-kvm/guides/boot-a-cloud-image/)。overlay，seed 與 `ssh` 選項的作用見該頁。
+- `virtiofsd`。Arch Linux 的 `virtiofsd` 套件把它放在 `/usr/lib/virtiofsd`，Debian 13 的套件放在 [`/usr/libexec/virtiofsd`](https://packages.debian.org/trixie/amd64/virtiofsd/filelist)，所以在 Debian 上修改下列變數。
+- 約 1 GiB 可用記憶體。
+
+```sh
+virtiofsd=/usr/lib/virtiofsd
+"$virtiofsd" --version
+```
+
+```text
+virtiofsd 1.15.0
+```
+
+## 準備磁碟
+
+{/* lab: hook=seed-image to=vm/images/debian-13-genericcloud-amd64.qcow2 */}
+
+```sh
+mkdir -p ~/vm/images && cd ~/vm/images
+[ -f debian-13-genericcloud-amd64.qcow2 ] || curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+curl -fLO https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+mkdir ~/vm/microvm && cd ~/vm/microvm && mkdir seed share
+```
+
+```text
+debian-13-genericcloud-amd64.qcow2: OK
+```
+
+`~/vm/microvm` 只屬於本頁。目錄已經存在時，最後一行的 `mkdir` 失敗。它是本頁先前建立的，就先執行 [清理](#清理)，再重新開始。不是本頁建立的，就不要執行清理，把本頁的 `~/vm/microvm` 與 `$HOME/vm/microvm` 都換成另一個名稱。
+
+```sh
+qemu-img create -q -f qcow2 -F qcow2 -b ../images/debian-13-genericcloud-amd64.qcow2 disk.qcow2 10G
+ssh-keygen -q -t ed25519 -N '' -C microvm -f vm_key
+printf 'instance-id: microvm-1\nlocal-hostname: microvm\n' >seed/meta-data
+printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat vm_key.pub)" >seed/user-data
+```
+
+{/* lab: hook=guest-apt-cache dir=vm/microvm/seed */}
+
+```sh
+xorriso -as mkisofs -quiet -o seed.iso -V cidata -J -r seed
+```
+
+以下三個函式等待 SSH，在 guest 中執行指令，以及關機:
+
+```sh
+vm_wait() {
+  timeout 120 sh -c 'until ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 debian@127.0.0.1 true 2>/dev/null; do sleep 0.2; done' || {
+    echo 'no SSH after 120 s, last lines of serial.log:' >&2
+    tail -n 5 serial.log >&2
+    return 1
+  }
+}
+vm_ssh() {
+  ssh -n -i vm_key -o IdentitiesOnly=yes -p 2222 -o UserKnownHostsFile=known_hosts debian@127.0.0.1 "$@"
+}
+vm_down() {
+  vm_ssh 'sudo poweroff' || true
+  timeout 60 sh -c 'while [ -e vm.pid ] || { [ -e virtiofsd.pid ] && kill -0 "$(cat virtiofsd.pid)" 2>/dev/null; }; do sleep 0.2; done'
+}
+```
+
+## 以 microvm 開機
+
+```sh
+qemu-system-x86_64 -machine microvm,kernel-irqchip=on,ioapic2=off -accel kvm -cpu host -m 1G -smp 2 \
+  -nodefaults -no-user-config \
+  -drive if=none,id=disk0,file=disk.qcow2,format=qcow2 \
+  -device virtio-blk-device,drive=disk0,bootindex=0 \
+  -drive if=none,id=seed0,file=seed.iso,format=raw,readonly=on \
+  -device virtio-blk-device,drive=seed0 \
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -device virtio-net-device,netdev=net0 \
+  -display none -serial file:serial.log -daemonize -pidfile "$HOME/vm/microvm/vm.pid"
+vm_wait
+vm_ssh 'cloud-init status --wait; ls /sys/bus/pci/devices | wc -l; ls /sys/bus/virtio/devices'
+```
+
+```text
+…status: done
+0
+virtio0
+virtio1
+virtio2
+```
+
+`…` 是 `cloud-init status --wait` 等待時印出的點。guest 沒有 PCI 裝置，三個 virtio 裝置是兩個磁碟與網卡。
+
+| 旗標 | 作用 |
+| --- | --- |
+| `-machine microvm` | 沒有 PCI 的機器類型 |
+| `kernel-irqchip=on,ioapic2=off` | 由 KVM 處理 virtio-mmio 的中斷，避開會讓磁碟停住的 [中斷遺失](#磁碟停住)。`ioapic2=off` 把 virtio-mmio 裝置的數量限制為 8 個 ([microvm.c](https://gitlab.com/qemu-project/qemu/-/blob/v11.2.0/hw/i386/microvm.c)) |
+| `-nodefaults -no-user-config` | 不建立預設裝置，也不讀取使用者的 QEMU 設定檔 |
+| `-device virtio-blk-device` | virtio-mmio 的磁碟。`q35` 使用的是 `virtio-blk-pci` |
+| `bootindex=0` | 先從這個磁碟開機。沒有它時，這台 VM 有兩個磁碟，SeaBIOS 沒有從 `disk.qcow2` 開機 |
+| `-device virtio-net-device` | virtio-mmio 的網卡。`q35` 使用的是 `virtio-net-pci` |
+| `-pidfile "$HOME/vm/microvm/vm.pid"` | 寫出完整路徑。[清理](#清理) 以這個路徑辨認本頁的 QEMU |
+
+名稱以 `-pci` 結尾的裝置需要 PCI bus，在 `microvm` 上無法建立:
+
+{/* lab: exit=nonzero */}
+
+```sh
+qemu-system-x86_64 -machine microvm -nodefaults -display none -device virtio-net-pci
+```
+
+```text
+qemu-system-x86_64: -device virtio-net-pci: No 'PCI' bus found for device 'virtio-net-pci'
+```
+
+## 直接載入 kernel
+
+上面的 VM 由 SeaBIOS 與磁碟上的 GRUB 載入 kernel。QEMU 也能從主機的檔案直接載入 kernel 與 initrd，省略這兩步。先從 guest 複製這兩個檔案，並記下根檔案系統的 UUID，再關機:
+
+```sh
+scp -q -i vm_key -o IdentitiesOnly=yes -P 2222 -o UserKnownHostsFile=known_hosts 'debian@127.0.0.1:/boot/vmlinuz-*' vmlinuz
+scp -q -i vm_key -o IdentitiesOnly=yes -P 2222 -o UserKnownHostsFile=known_hosts 'debian@127.0.0.1:/boot/initrd.img-*' initrd
+root_uuid=$(vm_ssh 'findmnt -no UUID /')
+vm_down
+```
+
+之後加上 `-kernel vmlinuz -initrd initrd -append "root=UUID=$root_uuid console=ttyS0"` 開機。`-append` 是 kernel 的命令列，取代 GRUB 的設定，所以要寫上根檔案系統與 console。代價是 guest 更新 kernel 套件後，主機上的檔案不會跟著改變: 舊的 kernel 繼續開機，而它的模組可能已經從 guest 移除。每次更新後都要重新複製。
+
+QEMU 的文件寫著 `microvm` 只能這樣開機，因為沒有韌體能從 virtio-mmio 的磁碟開機。QEMU 11.2.0 預設啟用 ACPI，這時載入的是能從這種磁碟開機的 SeaBIOS，只有 `acpi=off` 時才使用文件中的 qboot ([microvm.c](https://gitlab.com/qemu-project/qemu/-/blob/v11.2.0/hw/i386/microvm.c))。
+
+## 比較開機時間
+
+`q35` 也能直接載入 kernel，所以要比較四種設定，不能只比較本頁的兩種 `microvm`。它們使用同一個磁碟，輪流各開機 5 次，列出中位數，以及時間的最小與最大值。`q35` 保留預設裝置: 以 `-nodefaults` 去掉 VGA 後，這個映像檔的 GRUB 在本手冊的主機上反覆重新開機，沒有載入 kernel。時間從啟動 QEMU 算到 serial port 出現登入提示:
+
+```sh
+measure() {
+  name=$1
+  shift
+  rm -f serial.log
+  start=$(date +%s%N)
+  qemu-system-x86_64 -accel kvm -cpu host -m 1G -smp 2 \
+    -drive if=none,id=disk0,file=disk.qcow2,format=qcow2 \
+    -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -display none -serial file:serial.log -daemonize -pidfile "$HOME/vm/microvm/vm.pid" "$@"
+  timeout 120 sh -c 'until grep -a -q "login:" serial.log; do sleep 0.02; done'
+  ms=$((($(date +%s%N) - start) / 1000000))
+  echo "$name $ms" >>times.txt
+  vm_wait
+  vm_down
+}
+pick() {
+  awk -v n="$1" '$1 == n {print $2}' times.txt | sort -n | sed -n "$2p"
+}
+q35=(-machine q35 -device "virtio-blk-pci,drive=disk0" -device "virtio-net-pci,netdev=net0")
+microvm=(-machine "microvm,kernel-irqchip=on,ioapic2=off" -nodefaults -no-user-config -device "virtio-blk-device,drive=disk0" -device "virtio-net-device,netdev=net0")
+direct=(-kernel vmlinuz -initrd initrd -append "root=UUID=$root_uuid console=ttyS0")
+```
+
+{/* lab: id=boot */}
+
+```sh
+rm -f times.txt
+for _ in 1 2 3 4 5; do
+  measure q35 "${q35[@]}"
+  measure microvm "${microvm[@]}"
+  measure q35-kernel "${q35[@]}" "${direct[@]}"
+  measure microvm-kernel "${microvm[@]}" "${direct[@]}"
+done
+for name in q35 microvm q35-kernel microvm-kernel; do
+  echo "$name: $(pick $name 3) ms, $(pick $name 1) - $(pick $name 5) ms"
+done
+```
+
+```text
+q35: … ms, … - … ms
+microvm: … ms, … - … ms
+q35-kernel: … ms, … - … ms
+microvm-kernel: … ms, … - … ms
+```
+
+`…` 是每次不同的量測值。本手冊的主機得到下列數字:
+
+{/* lab: numbers=boot */}
+
+| 設定 | 時間中位數 | 最小與最大值 |
+| --- | --- | --- |
+| `q35` | 6232 ms | 6203 - 6376 ms |
+| `microvm` | 6045 ms | 5970 - 6139 ms |
+| `q35-kernel` | 5435 ms | 5385 - 5476 ms |
+| `microvm-kernel` | 5453 ms | 5437 - 5489 ms |
+
+在這台主機上，直接載入 kernel 的兩種設定比從磁碟開機快約 0.6 到 0.8 秒，而且兩者的範圍重疊。只換成 `microvm` 的差別不到 0.2 秒，另一次執行時 `microvm` 與 `q35` 的範圍也重疊。所以不要只為了開機時間選擇 `microvm`。
+
+這些數字屬於整組設定，不能單獨算給韌體，GRUB 或機器類型: 直接載入的設定使用另一份 kernel 命令列，`q35` 還多了預設裝置。
+
+## 以 virtiofs 共用目錄
+
+virtiofs 讓 guest 直接掛載主機的目錄，不經過網路 ([virtiofs](https://docs.kernel.org/filesystems/virtiofs.html))。主機上的 `virtiofsd` 讀寫檔案，QEMU 只把 guest 的請求轉到它的 socket。先在 `share` 放兩個檔案，其中一個只有你的帳號能讀，再啟動 `virtiofsd`。函式把它的 PID 存成 `virtiofsd.pid`:
+
+```sh
+echo 'from host' >share/host.txt
+echo 'demo only' >share/private.txt
+chmod 600 share/private.txt
+start_virtiofsd() {
+  rm -f fs.sock
+  "$virtiofsd" --socket-path=fs.sock --shared-dir="$HOME/vm/microvm/share" "$@" >virtiofsd.log 2>&1 &
+  echo $! >virtiofsd.pid
+  timeout 10 sh -c 'until [ -S fs.sock ]; do sleep 0.1; done'
+}
+start_virtiofsd --translate-uid="map:1000:$(id -u):1" --translate-gid="map:1000:$(id -g):1"
+```
+
+guest 的 `debian` 帳號的 UID 與 GID 是 1000。兩個 `--translate` 選項把它對應到執行 `virtiofsd` 的帳號，所以 guest 的 `debian` 能讀寫你的檔案，你的 UID 不是 1000 時也一樣 ([virtiofsd](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.15.0/README.md))。
+
+開機的指令多了三個部分: 共用的記憶體，連到 `virtiofsd` 的 socket，以及 virtiofs 裝置。`virtiofsd` 直接存取 guest 的記憶體，所以記憶體要以 `share=on` 建立，大小要等於 `-m` ([vhost-user](https://www.qemu.org/docs/master/system/devices/virtio/vhost-user.html)):
+
+```sh
+start_shared() {
+  qemu-system-x86_64 -machine microvm,kernel-irqchip=on,ioapic2=off,memory-backend=mem0 -accel kvm -cpu host -m 1G -smp 2 \
+    -object memory-backend-memfd,id=mem0,size=1G,share=on \
+    -chardev socket,id=fs0,path=fs.sock \
+    -device vhost-user-fs-device,chardev=fs0,tag=work \
+    -nodefaults -no-user-config \
+    -drive if=none,id=disk0,file=disk.qcow2,format=qcow2 \
+    -device virtio-blk-device,drive=disk0 \
+    -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -device virtio-net-device,netdev=net0 \
+    -display none -serial file:serial.log -daemonize -pidfile "$HOME/vm/microvm/vm.pid"
+  vm_wait
+}
+start_shared
+```
+
+在 `q35` 上，裝置的名稱是 `vhost-user-fs-pci`。guest 以 `tag` 的值掛載:
+
+```sh
+vm_ssh 'sudo mkdir -p /mnt/work && sudo mount -t virtiofs work /mnt/work && cat /mnt/work/host.txt && echo "from guest" >/mnt/work/guest.txt'
+cat share/guest.txt
+[ "$(stat -c %u share/guest.txt)" = "$(id -u)" ] && echo 'guest.txt: owned by this account'
+```
+
+```text
+from host
+from guest
+guest.txt: owned by this account
+```
+
+guest 建立的檔案立刻出現在主機的 `share`，擁有者是執行 `virtiofsd` 的帳號。
+
+## sandbox 不保護什麼
+
+`virtiofsd` 預設在自己的 namespace 中執行，並以分享的目錄作為根目錄，所以 guest 不能經由 `..` 或 symlink 讀到目錄以外的檔案 ([virtiofsd](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.15.0/README.md))。目錄裡面的檔案則完全交給 guest。guest 的 root 讀得到權限為 `600` 的檔案，也能建立帶有 setuid 的檔案:
+
+```sh
+vm_ssh 'sudo cat /mnt/work/private.txt; sudo sh -c "cp /bin/true /mnt/work/tool && chmod 4755 /mnt/work/tool"'
+stat -c '%a %n' share/private.txt share/tool
+[ "$(stat -c %u share/tool)" = "$(id -u)" ] && echo 'tool: owned by this account'
+```
+
+```text
+demo only
+600 share/private.txt
+4755 share/tool
+tool: owned by this account
+```
+
+`tool` 在主機上屬於你，並帶有 setuid。主機上能執行它的其他帳號，會以你的身分執行 guest 放進去的程式。
+
+guest 也能建立 symlink，指向主機上的任何路徑。`virtiofsd` 不會跟著它離開目錄，主機上的程式卻會。下列的 `outside.txt` 不在分享的目錄中:
+
+```sh
+echo 'host only' >outside.txt
+vm_ssh 'ln -s ../outside.txt /mnt/work/notes.txt; cat /mnt/work/notes.txt || true'
+cat share/notes.txt
+find share -type l
+```
+
+```text
+cat: /mnt/work/notes.txt: No such file or directory
+host only
+share/notes.txt
+```
+
+guest 讀不到 `outside.txt`，主機上的 `cat` 卻讀到了。寫入也一樣: 主機上的編輯器或備份工具可能覆寫，或複製目錄以外的檔案。所以:
+
+- 分享一個專用的目錄，不要分享家目錄或含有金鑰的目錄。權限位元擋不住 guest 的 root。
+- 不要在主機上直接執行 guest 能寫入的檔案。Makefile，Git hook 與編輯器的專案設定也算在內。
+- 在主機上讀寫或複製這個目錄之前，先以 `find share -type l` 檢查 symlink。guest 還在執行時，它能在檢查之後再改變檔案，所以先關機。guest 不需要寫入時，使用下一節的 `--readonly`。
+- 主機有其他使用者時，以 `chmod 700` 限制分享的目錄，其他帳號就到不了裡面的檔案。
+- `virtiofsd` 不限制 guest 寫入的容量。目錄所在的檔案系統可能被寫滿。
+- 以一般帳號執行 `virtiofsd`。以 root 執行時，它預設使用 file handle，能開啟同一個檔案系統中的任何檔案，sandbox 擋不住，所以分享的目錄要放在獨立的檔案系統。以一般帳號執行時，它自動停用 file handle ([Security considerations](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.15.0/doc/security.md))。
+
+`microvm` 的裝置較少，但 VM 仍是你的帳號執行的一個 QEMU 行程，隔離的邊界不變，見 [VM 與容器的隔離邊界](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/#vm-與容器的隔離邊界)。
+
+## 只讓 guest 讀取
+
+QEMU 結束時，`virtiofsd` 也跟著結束，所以每次開機之前都要重新啟動它。這次加上 `--readonly`:
+
+```sh
+vm_down
+rm -f share/tool share/notes.txt
+start_virtiofsd --readonly
+start_shared
+vm_ssh 'sudo mount -t virtiofs work /mnt/work; sudo touch /mnt/work/new.txt; sudo cat /mnt/work/private.txt'
+```
+
+```text
+touch: cannot touch '/mnt/work/new.txt': Read-only file system
+demo only
+```
+
+guest 的 root 也不能寫入，也就不能放入程式或 symlink，但仍讀得到每個檔案。`--readonly` 在主機端生效。只在 guest 以 `mount -o ro` 掛載時，guest 的 root 可以重新掛載成可寫入。
+
+## 疑難排解
+
+### 磁碟停住
+
+只寫 `-machine microvm` 時，guest 偶爾停在開機的過程中，或在使用中停住: 磁碟的一個請求永遠不會完成，guest 的 kernel 在約兩分鐘後印出 `blocked for more than 120 seconds`。本手冊以四個同時進行的讀取測試時，預設值的 4 台 VM 都在 3 秒內停住，加上 `kernel-irqchip=on,ioapic2=off` 的 4 台都完成 25 秒的測試。
+
+這與 QEMU 的 [issue 4816](https://gitlab.com/qemu-project/qemu/-/issues/4816) 相符。`microvm` 預設使用 `kernel-irqchip=split`，由 QEMU 模擬 I/O APIC，而 QEMU 處理中斷結束的程式沒有取得需要的 lock，所以可能遺失一個中斷。QEMU 11.2.0 還沒有修正它。`kernel-irqchip=on,ioapic2=off` 改由 KVM 模擬 I/O APIC，就不會執行那段程式。兩個設定要一起使用: 只寫 `kernel-irqchip=on` 時，guest 無法開機。
+
+`vm_wait` 在 120 秒內連不上 SSH 時，印出 `serial.log` 的最後幾行。停住的 guest 不會回應關機，所以執行 [清理](#清理)，再從 [準備磁碟](#準備磁碟) 重新開始。
+
+### 沒有共用的記憶體
+
+`-machine` 缺少 `memory-backend=mem0`，或 `-object` 缺少 `share=on` 時，`virtiofsd` 在 guest 開機的過程中結束，guest 無法使用共用的目錄。終端機沒有錯誤訊息，原因在 `virtiofsd.log` 中。這台 VM 沒有網路，所以最後以 PID 結束它:
+
+```sh
+vm_down
+start_virtiofsd
+qemu-system-x86_64 -machine microvm,kernel-irqchip=on,ioapic2=off -accel kvm -cpu host -m 1G -smp 2 -nodefaults -no-user-config \
+  -chardev socket,id=fs0,path=fs.sock -device vhost-user-fs-device,chardev=fs0,tag=work \
+  -drive if=none,id=disk0,file=disk.qcow2,format=qcow2 -device virtio-blk-device,drive=disk0 \
+  -display none -serial file:serial.log -daemonize -pidfile "$HOME/vm/microvm/vm.pid"
+timeout 60 sh -c 'until grep -q "Waiting for daemon failed" virtiofsd.log; do sleep 0.2; done'
+if [ -e vm.pid ]; then
+  kill "$(cat vm.pid)"
+fi
+timeout 20 sh -c 'while [ -e vm.pid ]; do sleep 0.2; done'
+grep -o 'Waiting for daemon failed.*' virtiofsd.log
+```
+
+```text
+Waiting for daemon failed: HandleRequest(InvalidParam)
+```
+
+### acpi=off 找不到磁碟
+
+guest 從 ACPI 表得知有哪些 virtio-mmio 裝置。以 `-machine microvm,acpi=off` 直接載入 kernel 時，QEMU 改用 kernel 的命令列傳遞它們 ([microvm.c](https://gitlab.com/qemu-project/qemu/-/blob/v11.2.0/hw/i386/microvm.c))。Debian 的 kernel 沒有啟用 [`CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES`](https://salsa.debian.org/kernel-team/linux/-/blob/debian/6.12/trixie/debian/config/config)，讀不到這些參數，所以開機停在 initramfs 的 shell:
+
+```sh
+qemu-system-x86_64 -machine microvm,acpi=off -accel kvm -cpu host -m 1G -smp 2 -nodefaults -no-user-config \
+  -drive if=none,id=disk0,file=disk.qcow2,format=qcow2 -device virtio-blk-device,drive=disk0 \
+  "${direct[@]}" \
+  -display none -serial file:serial.log -daemonize -pidfile "$HOME/vm/microvm/vm.pid"
+timeout 120 sh -c 'until grep -a -q "Dropping to a shell" serial.log; do sleep 1; done'
+grep -a -o 'ALERT!.*' serial.log
+```
+
+```text
+ALERT! UUID=… does not exist. Dropping to a shell!
+```
+
+`…` 是根檔案系統的 UUID。使用發行版的 kernel 時，保留 ACPI 的預設值。這台 VM 沒有網路，也不會自己關機，由下一節的清理結束它。
+
+## 清理
+
+`stop_page_process` 以 PID 檔找到本頁的行程，並確認這個 PID 的指令列含有本頁的目錄，才結束它。它不需要 guest 回應，也不需要前面的函式，所以在新的 shell 中，或 VM 停在開機過程時也能執行。兩個行程都結束後才刪除目錄:
+
+```sh
+stop_page_process() {
+  pid=$(cat "$HOME/vm/microvm/$1" 2>/dev/null)
+  if [ -n "$pid" ] && grep -a -q -F "$HOME/vm/microvm/" "/proc/$pid/cmdline" 2>/dev/null; then
+    kill "$pid"
+    timeout 20 sh -c 'while grep -a -q . "/proc/$1/cmdline" 2>/dev/null; do sleep 0.2; done' sh "$pid"
+  fi
+}
+stop_page_process vm.pid && stop_page_process virtiofsd.pid && rm -rf ~/vm/microvm
+```
+
+這也刪除 `share` 與其中的檔案。你把 `--shared-dir` 指向其他目錄時，那個目錄不受影響，但清理也不會結束那個 `virtiofsd`。QEMU 結束後，它會自己結束。`~/vm/images` 中的映像檔留給其他頁面使用。

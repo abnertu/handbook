@@ -25,6 +25,8 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | --- | --- | --- |
 | `-machine q35` | 機器類型。`q35` 是目前版本的別名 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-machine q35,smm=on` 與 `-global driver=cfi.pflash01,property=secure,value=on` | 只有韌體在 SMM 中能寫入 UEFI 的變數存放區 | [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/) |
+| `-machine microvm,kernel-irqchip=on,ioapic2=off` | 沒有 PCI 的機器類型。後兩個設定避免磁碟停住 | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
+| `-machine ...,memory-backend=<名稱>` 與 `-object memory-backend-memfd,id=<名稱>,size=1G,share=on` | 以可共用的記憶體作為 guest 的記憶體，`size` 與 `-m` 相同 | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
 | `-accel kvm` | 以 KVM 執行 guest 的指令。`-accel tcg` 以軟體翻譯 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
 | `-enable-kvm` | 與 `-accel kvm` 相同 | [KVM 與 QEMU](/handbook/zh-tw/virtualization/qemu-kvm/concepts/kvm-and-qemu/) |
 | `-cpu host` | 把主機 CPU 的功能交給 guest。需要 KVM，以 TCG 開機時 QEMU 拒絕這個模型 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
@@ -33,6 +35,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | `-m 1G` | 記憶體 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-smp 2` | vCPU 的數量 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-tpmdev emulator,id=<名稱>,chardev=<名稱>` 與 `-device tpm-crb,tpmdev=<名稱>` | TPM 2.0，由另一個行程 `swtpm` 模擬 | [以 Secure Boot 與 TPM 開機](/handbook/zh-tw/virtualization/qemu-kvm/guides/secure-boot-tpm/) |
+| `-kernel <檔案> -initrd <檔案> -append '<命令列>'` | 從主機的檔案直接載入 kernel，不經過磁碟上的 GRUB | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
 | `-name bench,debug-threads=on` | VM 的名稱。QEMU 11.0 之前，`debug-threads=on` 以用途命名 QEMU 的執行緒，例如 `CPU 0/KVM`。從 11.0 起一律命名，這個選項已棄用並被忽略 ([Deprecated features](https://www.qemu.org/docs/master/about/deprecated.html)) | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 
 ([Standard options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-0))
@@ -48,11 +51,13 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | `-drive ...,discard=unmap` | 把 guest 的 discard 交給主機的檔案系統，overlay 才會變小 | [磁碟與映像檔](/handbook/zh-tw/virtualization/qemu-kvm/concepts/disks-and-images/) |
 | `-drive if=none,id=<名稱>,...` | 只建立後端，由 `-device` 接上 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-device virtio-blk-pci,drive=<名稱>` | virtio 磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
+| `-device virtio-blk-device,drive=<名稱>` | `microvm` 的 virtio 磁碟 | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
 | `-device ide-hd,drive=<名稱>` | 接到 q35 的 AHCI 控制器的 SATA 磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-device ...,bootindex=0` | 開機順序，數字小的先試 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-device ...,serial=<字串>` | 磁碟的序號，guest 以它找到這顆磁碟 | [量測效能](/handbook/zh-tw/virtualization/qemu-kvm/guides/measure-performance/) |
 | `-drive if=pflash,format=raw,file=<檔案>` | UEFI 韌體 (OVMF) 的程式碼與變數 | [虛擬硬體](/handbook/zh-tw/virtualization/qemu-kvm/concepts/virtual-hardware/) |
 | `-snapshot` | 所有磁碟的寫入存到暫時的檔案，QEMU 結束時丟掉 | [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) |
+| `-chardev socket,id=<名稱>,path=<socket>` 與 `-device vhost-user-fs-device,chardev=<名稱>,tag=<標籤>` | 以 virtiofs 共用主機的目錄。在 `q35` 上使用 `vhost-user-fs-pci` | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
 
 ([Block device options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)，[bootindex](https://www.qemu.org/docs/master/system/bootindex.html))
 
@@ -67,6 +72,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 1G -smp 2 \
 | `-nic none` | 不建立網卡 | [網路](/handbook/zh-tw/virtualization/qemu-kvm/concepts/networking/) |
 | `-netdev dgram,id=<名稱>,local.*=...,remote.*=...` | 以 UDP 與另一個 QEMU 交換封包 | [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) |
 | `-device virtio-net-pci,netdev=<名稱>,mac=<位址>` | 把網卡接到 `-netdev` 建立的後端 | [不用 root 連接兩台 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/connect-vms-without-root/) |
+| `-device virtio-net-device,netdev=<名稱>` | `microvm` 的 virtio 網卡 | [開機 microVM 並共用主機的目錄](/handbook/zh-tw/virtualization/qemu-kvm/guides/microvm-virtiofs/) |
 
 ([Network options](https://www.qemu.org/docs/master/system/invocation.html#hxtool-5))
 
