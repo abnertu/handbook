@@ -50,7 +50,7 @@ npm run dev
 
 Open <http://localhost:4321/handbook/zh-tw/> in a browser.
 
-Format the files, then run the checks that CI runs:
+Format the files, then run the site checks of CI:
 
 ```sh
 npm run format

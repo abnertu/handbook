@@ -1,5 +1,11 @@
 # AGENTS Instructions
 
+## Secrets
+
+- Never read or print access tokens, Runner tokens, ID tokens, passwords or private keys. The lab tool handles all of them.
+- Keep them out of Git, command arguments, logs and error messages.
+- Use synthetic values in tests and fixtures.
+
 ## Site
 
 - Keep all content under `src/content/docs/zh-tw/`. Give a new language its own locale directory, so that no existing URL moves.
@@ -12,7 +18,7 @@
 ## Labs
 
 - Run each command of a page in `guides/` or `labs/` in a disposable environment before you publish it. The expected output comes from that run. The writing guide lists the exceptions.
-- Run a page with `tools/lab/run-page.py`. Read `tools/lab/README.md` before you run or change the tool.
+- Run a page with `tools/lab/run-page.py`.
 - Never commit the state of the lab tool, such as transcripts, images and keys. A transcript holds output of the host that ran it.
 - When you change a rule that the lab tool applies, change the writing guide and `tools/lab/test-lab.sh` in the same commit.
 - Keep large lab files, such as VM images, in `/var/tmp`. A checkout that a Nix `path:` reference copies must stay small, and `/tmp` can be in memory.
@@ -101,3 +107,4 @@
 - The two-pass rule applies to the other non-English docs.
 - Read `src/content/docs/zh-tw/contributing/writing-guide.mdx` before you write or edit a page.
 - Read `src/content/docs/zh-tw/contributing/structure.mdx` before you add a handbook, a section or a language.
+- Read `tools/lab/README.md` before you run or change the lab tool.
