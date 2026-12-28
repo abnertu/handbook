@@ -1389,7 +1389,7 @@ cat /etc/alpine-release
 ```
 
 ```text
-3.22
+3.22.…
 ```
 
 {/* lab: at=container:fx file=/tmp/c.txt */}
