@@ -15,7 +15,7 @@ lab:
 
 GitHub Actions 的 job 沒有設定 `timeout-minutes` 時最長可以執行 360 分鐘 ([timeout-minutes](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes))，沒有設定 `permissions` 時，`GITHUB_TOKEN` 的權限取自 enterprise，組織或 repository 的預設值 ([How permissions are calculated](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#how-permissions-are-calculated-for-a-workflow-job))。所以每份 workflow 都要寫出這兩項。拆成多個 job 的代價是，使用 GitHub-hosted runner 時每個 job 都從新的 runner 開始 ([Choosing GitHub-hosted runners](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#choosing-github-hosted-runners))，要重新取得原始碼。檢查只有一兩個指令時，留在同一個 job 就好。
 
-每個版本都以 [act](https://github.com/nektos/act) 在本機執行。act 在 Docker 容器中執行 job，不是 GitHub 的 runner。它忽略 `permissions`，`concurrency` 與 job 的 `timeout-minutes` ([Unsupported functionality](https://nektosact.com/not_supported.html))，也不判斷 `branches` 這類過濾條件，只比對事件的名稱 ([planner.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/model/planner.go#L216-L217))。本頁對這些鍵的說明依據 GitHub 的文件，沒有在執行中驗證。
+每個版本都以 [act](https://github.com/nektos/act) 在本機執行。act 在 Docker 容器中執行 job，不是 GitHub 的 runner。它忽略 `permissions`，`concurrency` 與 job 的 `timeout-minutes` ([Unsupported functionality](https://nektosact.com/not_supported.html))，也不判斷 `branches` 這類過濾條件，只比對事件的名稱 ([planner.go](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/model/planner.go#L216-L217))。本頁對這些鍵的說明依據 GitHub 的文件，沒有在執行中驗證。[練習 4](/handbook/zh-tw/ci/pipeline-config/labs/04-run-a-workflow-on-github/) 在 GitHub 上觀察 `branches`，`permissions` 與 `concurrency` 的作用。
 
 ## 先決條件
 

@@ -1,0 +1,349 @@
+---
+title: "練習 4: 在 GitHub 執行 workflow"
+description: 在自己的私有 repository 推送一份 workflow，以 gh 讀出失敗的原因，再觀察分支的過濾條件，GITHUB_TOKEN 的權限與 concurrency 的作用。
+sidebar:
+  label: "4. 在 GitHub 執行"
+  order: 4
+lab:
+  env: plain
+  versions: [gh]
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+:::note[驗證]
+實機執行: Debian 13.8 VM，GitHub CLI 2.108.0，2026-12-28，gh 與推送到 GitHub 的步驟在 lab 主機執行，略過 1 個區塊
+:::
+
+[act](https://github.com/nektos/act) 在本機執行 workflow 時，不判斷分支的過濾條件，也忽略 `permissions` 與 `concurrency`，見 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。這個練習把 workflow 推送到 GitHub，觀察這三者的作用。本頁的 job 在 GitHub 的 `ubuntu-24.04` runner 上執行。
+
+## 目標
+
+完成後你能:
+
+- 以 `gh` 等待一次執行，並只讀出失敗步驟的 log。
+- 從 `Resource not accessible by integration` 看出 `GITHUB_TOKEN` 缺少權限，並只替需要的 job 加上它。
+- 說明為什麼推送之後沒有任何執行。
+- 以 `concurrency` 讓新的執行取消舊的執行。
+
+## 先決條件
+
+- 一個 GitHub 帳號，裝有 `git` 與 [GitHub CLI](https://cli.github.com/) 的 Linux 主機，已經以 `gh auth login` 登入，而且能推送到自己的 repository。以 HTTPS 推送 workflow 檔時，token 需要 `workflow` scope。推送被拒絕時執行 `gh auth refresh -s workflow`。
+- 讀過 [撰寫 GitHub Actions workflow](/handbook/zh-tw/ci/pipeline-config/guides/write-github-actions/)。
+- 練習使用私有的 repository，所以執行時間會用掉帳號內含的 Actions 分鐘數 ([GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions))。整個練習執行 5 個 job，每個 job 都在一分鐘左右或更短的時間內結束。
+
+Debian 的 `git` 以下面的指令安裝:
+
+```sh
+sudo apt-get install -y -q git >/dev/null
+```
+
+## 步驟
+
+<Steps>
+  1. 建立練習的目錄。目錄已經存在時 `mkdir` 失敗，後面的指令不會執行:
+
+     ```sh
+     mkdir ~/actions-lab && cd ~/actions-lab &&
+       git init -q -b main &&
+       git config user.name "CI Lab" &&
+       git config user.email ci-lab@example.invalid &&
+       mkdir -p .github/workflows
+     ```
+
+  2. 在 GitHub 建立私有的 repository，並把它設為 `origin`:
+
+     {/* lab: skip=external-service */}
+
+     ```sh
+     gh repo create actions-lab --private --source . --remote origin
+     ```
+
+     {/* lab: hook=github do=reset dir=/home/lab/actions-lab */}
+
+  3. 寫入第一份 workflow。它以 GitHub 的 API 建立一個 tag，但 token 只有讀取的權限:
+
+     {/* lab: file=.github/workflows/tag-build.yml check=actionlint id=read-only */}
+
+     ```yaml title=".github/workflows/tag-build.yml"
+     name: Tag Build
+
+     on:
+       push:
+         branches: [main]
+
+     permissions:
+       contents: read
+
+     jobs:
+       create_tag:
+         name: Create Tag
+         runs-on: ubuntu-24.04
+         timeout-minutes: 5
+         steps:
+           - name: Call API
+             env:
+               GH_TOKEN: ${{ github.token }}
+             run: |
+               gh api "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+                 --raw-field ref="refs/tags/build-$GITHUB_RUN_NUMBER" \
+                 --raw-field sha="$GITHUB_SHA"
+               echo "created build-$GITHUB_RUN_NUMBER"
+     ```
+
+  4. commit 並推送 `main`:
+
+     {/* lab: id=push-read-only */}
+
+     ```sh
+     git add .github
+     git commit -qm "Tag each build"
+     git push -q origin main
+     ```
+
+     {/* lab: hook=github do=push ref=main */}
+
+     {/* lab: hook=github do=run ref=main status=failure jobs="Create Tag:failure" */}
+
+  5. 取得最新一次執行的 ID，等待它結束，再讀出失敗步驟的 log。`--exit-status` 讓 `gh run watch` 在執行失敗時以非 `0` 的結束碼結束:
+
+     {/* lab: hook=github do=gh cmd="run list --limit 1 --json databaseId --jq '.[0].databaseId'" */}
+
+     {/* lab: hook=github do=gh cmd="run watch {run} --exit-status" */}
+
+     {/* lab: hook=github do=gh cmd="run view {run} --log-failed" */}
+
+     {/* lab: id=read-failure */}
+
+     ```sh
+     run=$(gh run list --limit 1 --json databaseId --jq '.[0].databaseId')
+     gh run watch "$run" --exit-status || echo "run failed"
+     gh run view "$run" --log-failed
+     ```
+
+     ```text
+     …
+     run failed
+     …
+     Create Tag Call API … gh: Resource not accessible by integration (HTTP 403)
+     Create Tag Call API … ##[error]Process completed with exit code 1.
+     ```
+
+     每一行依序是 job，步驟，時間與訊息，`…` 代表省略的部分。剛推送時 GitHub 還沒有建立執行，`gh run list` 這時列出前一次的執行或沒有輸出，等幾秒再執行一次。
+
+  6. 建立分支 `fix-token`，只在 `create_tag` 這個 job 加上 `contents: write`。建立 tag 這類 Git ref 需要它 ([Create a reference](https://docs.github.com/en/rest/git/refs#create-a-reference))。最上層維持唯讀，之後加入的 job 就不會得到寫入的權限:
+
+     ```sh
+     git switch -qc fix-token
+     ```
+
+     {/* lab: file=.github/workflows/tag-build.yml check=actionlint id=job-write */}
+
+     ```yaml title=".github/workflows/tag-build.yml"
+     name: Tag Build
+
+     on:
+       push:
+         branches: [main]
+
+     permissions:
+       contents: read
+
+     jobs:
+       create_tag:
+         name: Create Tag
+         runs-on: ubuntu-24.04
+         timeout-minutes: 5
+         permissions:
+           contents: write
+         steps:
+           - name: Call API
+             env:
+               GH_TOKEN: ${{ github.token }}
+             run: |
+               gh api "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+                 --raw-field ref="refs/tags/build-$GITHUB_RUN_NUMBER" \
+                 --raw-field sha="$GITHUB_SHA"
+               echo "created build-$GITHUB_RUN_NUMBER"
+     ```
+
+  7. 推送這個分支，等幾秒後計算它有幾次執行:
+
+     {/* lab: id=push-branch */}
+
+     ```sh
+     git commit -qam "Allow the tag job to write"
+     git push -q origin fix-token
+     ```
+
+     {/* lab: hook=github do=push ref=fix-token */}
+
+     {/* lab: hook=github do=run ref=fix-token none=yes */}
+
+     {/* lab: hook=github do=gh cmd="run list --branch fix-token --json databaseId --jq length" */}
+
+     {/* lab: id=no-run */}
+
+     ```sh
+     gh run list --branch fix-token --json databaseId --jq length
+     ```
+
+     ```text
+     0
+     ```
+
+     `branches: [main]` 不符合 `fix-token`，所以 GitHub 沒有建立執行，也沒有任何錯誤訊息。只在 `main` 執行的 workflow，修改後要到合併才知道對不對。檢查類的 workflow 因此也要由 `pull_request` 觸發。
+
+  8. 合併到 `main` 並推送。commit 與上一步相同，這次分支符合條件:
+
+     {/* lab: id=push-main */}
+
+     ```sh
+     git switch -q main
+     git merge -q --ff-only fix-token
+     git push -q origin main
+     ```
+
+     {/* lab: hook=github do=push ref=main */}
+
+     {/* lab: hook=github do=run ref=main jobs="Create Tag:success" */}
+
+     {/* lab: hook=github do=gh cmd="run list --limit 1 --json databaseId --jq '.[0].databaseId'" */}
+
+     {/* lab: hook=github do=gh cmd="run watch {run} --exit-status" */}
+
+     {/* lab: hook=github do=gh cmd="run view {run} --log" */}
+
+     {/* lab: id=read-success */}
+
+     ```sh
+     run=$(gh run list --limit 1 --json databaseId --jq '.[0].databaseId')
+     gh run watch "$run" --exit-status
+     gh run view "$run" --log | grep -E 'Contents:|created build-[0-9]'
+     ```
+
+     ```text
+     … Contents: write
+     … created build-…
+     ```
+
+     log 開頭的 `GITHUB_TOKEN Permissions` 列出這個 job 的 token 實際得到的權限。修正權限時要推送新的 commit: `gh run rerun` 使用原來的 commit，也就使用原來的 workflow ([Re-running workflows and jobs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs))。
+
+     以 `GITHUB_TOKEN` 建立的 tag 不會觸發其他 workflow ([GITHUB_TOKEN](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs))，所以由 tag 觸發的發布 workflow 不會因為這個 job 而執行。
+
+  9. 加入第二份 workflow。它由人啟動，並以 `concurrency` 讓同一個分支只保留最新的一次執行:
+
+     {/* lab: file=.github/workflows/preview.yml check=actionlint id=preview */}
+
+     ```yaml title=".github/workflows/preview.yml"
+     name: Preview
+
+     on:
+       workflow_dispatch:
+
+     permissions: {}
+
+     concurrency:
+       group: preview-${{ github.ref }}
+       cancel-in-progress: true
+
+     jobs:
+       build:
+         name: Build
+         runs-on: ubuntu-24.04
+         timeout-minutes: 5
+         steps:
+           - name: Simulate Build
+             run: sleep 40
+     ```
+
+     {/* lab: id=push-preview */}
+
+     ```sh
+     git add .github
+     git commit -qm "Add a preview"
+     git push -q origin main
+     ```
+
+     {/* lab: hook=github do=push ref=main */}
+
+     {/* lab: hook=github do=run ref=main */}
+
+     `workflow_dispatch` 只在 workflow 檔已經在預設分支上時才能觸發執行 ([workflow_dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch))。
+
+  10. 啟動兩次。第一次開始執行後，在 40 秒內啟動第二次:
+
+      {/* lab: hook=github do=gh cmd="workflow run preview.yml" */}
+
+      {/* lab: hook=github do=run ref=main event=workflow_dispatch workflow=preview.yml wait=started */}
+
+      {/* lab: id=dispatch-first */}
+
+      ```sh
+      gh workflow run preview.yml
+      ```
+
+      {/* lab: hook=github do=gh cmd="workflow run preview.yml" */}
+
+      {/* lab: hook=github do=run ref=main event=workflow_dispatch workflow=preview.yml runs=2 */}
+
+      {/* lab: hook=github do=gh cmd="run list --workflow preview.yml --limit 2 --json number,conclusion --jq '.[].conclusion'" */}
+
+      {/* lab: id=dispatch-second */}
+
+      ```sh
+      gh workflow run preview.yml
+      ```
+
+  11. 等一分鐘，列出這兩次執行的結果，新的在前:
+
+      {/* lab: id=conclusions */}
+
+      ```sh
+      gh run list --workflow preview.yml --limit 2 --json number,conclusion --jq '.[].conclusion'
+      ```
+
+      ```text
+      success
+      cancelled
+      ```
+
+      第二次執行與第一次屬於同一個 `group`，`cancel-in-progress: true` 取消了還在執行的第一次 ([concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency))。沒有這一行時，第二次會等第一次結束。部署的 workflow 通常不取消執行中的工作，因為部署到一半的環境可能處於不完整的狀態。
+</Steps>
+
+## 確認結果
+
+列出 workflow 建立的 tag:
+
+{/* lab: hook=github do=gh cmd="api repos/{owner}/{repo}/git/matching-refs/tags/build- --jq '.[].ref'" */}
+
+{/* lab: id=tags */}
+
+```sh
+gh api 'repos/{owner}/{repo}/git/matching-refs/tags/build-' --jq '.[].ref'
+```
+
+```text
+refs/tags/build-…
+refs/tags/build-…
+```
+
+`gh` 把 `{owner}` 與 `{repo}` 換成目前目錄的 repository。tag 有兩個: 第一次執行因為權限不足而失敗，沒有建立 tag，推送到 `fix-token` 沒有觸發執行。
+
+## 清理
+
+刪除本機的目錄:
+
+```sh
+rm -rf ~/actions-lab
+```
+
+{/* lab: hook=github do=reset */}
+
+在 GitHub 開啟練習用的 repository，在 **Settings** 的 **General** 頁最下方選擇 **Delete this repository** ([Deleting a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/deleting-a-repository))。刪除前確認名稱是 `actions-lab`。`gh repo delete` 也能刪除它，但需要 `gh auth login` 預設不要求的 `delete_repo` scope。從網頁刪除，就不必給這台主機上的 token 刪除任何 repository 的權限。
+
+## 延伸挑戰
+
+- 把 `Simulate Build` 改成 `sleep 180`，並把 `timeout-minutes` 改成 `1`。執行的結果是 `cancelled`，`failure` 還是其他值? log 如何說明原因?
+- 把 `cancel-in-progress` 改成 `false`，連續啟動三次 `Preview`。第二次為什麼沒有執行?
+- 加上 `pull_request` 觸發，並讓 `Create Tag` 只在 `push` 執行。從分支開啟 pull request，看看被略過的 job 在 pull request 頁面如何顯示。
