@@ -198,7 +198,7 @@ Nix 先印出求值的堆疊，每一項以 `…` 開頭，這裡省略，只列
 
 ## 以 assertion 檢查多個 option
 
-型別的 `check` 只拿到一個定義的值 ([mkOptionType](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.mkOptionType))，看不到其他 option。`service.nix` 的條件牽涉兩個 option: `service.enable` 是 `true` 時，`service.users` 不能是空的。所以它寫成 assertion，不寫成型別。Nacre 的 [configuration-assertions.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-assertions.nix#L1) 在開頭註明同樣的分工: 型別檢查單一的值，跨多個 option 的規則寫成 assertion。
+型別的 `check` 只拿到一個定義的值 ([mkOptionType](https://nixos.org/manual/nixpkgs/stable/#function-library-lib.types.mkOptionType))，看不到其他 option。`service.nix` 的條件牽涉兩個 option: `service.enable` 是 `true` 時，`service.users` 不能是空的。所以它寫成 assertion，不寫成型別。Forma 的 [configuration-assertions.nix](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-assertions.nix#L1) 在開頭註明同樣的分工: 型別檢查單一的值，跨多個 option 的規則寫成 assertion。
 
 `enable-only.nix` 啟用 service，但沒有定義帳號:
 
@@ -238,7 +238,7 @@ Failed assertions:
 - service.enable needs at least one entry in service.users
 ```
 
-NixOS 替模組做這件事。它在求出系統的 derivation 時，以同一個函式檢查 `assertions` 與 `warnings` ([top-level.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/modules/system/activation/top-level.nix#L64))，所以 NixOS 的模組只要定義 `assertions` ([Warnings and Assertions](https://nixos.org/manual/nixos/stable/#sec-assertions))。Nacre 的 [eval-configuration.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/eval-configuration.nix#L1-L4) 同時提供兩種結果: 不檢查的 `config` 讓測試讀取 assertion 的訊息，`checked` 在每個 assertion 都成立時才傳回設定。
+NixOS 替模組做這件事。它在求出系統的 derivation 時，以同一個函式檢查 `assertions` 與 `warnings` ([top-level.nix](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/nixos/modules/system/activation/top-level.nix#L64))，所以 NixOS 的模組只要定義 `assertions` ([Warnings and Assertions](https://nixos.org/manual/nixos/stable/#sec-assertions))。Forma 的 [eval-configuration.nix](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/eval-configuration.nix#L1-L4) 同時提供兩種結果: 不檢查的 `config` 讓測試讀取 assertion 的訊息，`checked` 在每個 assertion 都成立時才傳回設定。
 
 ## 唯讀的衍生值
 

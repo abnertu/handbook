@@ -401,7 +401,7 @@ jobs:
 
 ### 沒有 lockfile 時
 
-Nacre 的 [`test-deployment-lifecycle.yml`](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 在容器中安裝 Arch Linux 的套件，並以 cache 保存下載的套件檔。它的 key 是 `container-packages-${{ github.run_id }}`，每次新的執行都不同，所以不會完全命中。`restore-keys: container-packages-` 以前綴找到最近一次的 cache，已經下載過的套件就不必再下載。
+Forma 的 [`test-deployment-lifecycle.yml`](https://github.com/abnertu/forma/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 在容器中安裝 Arch Linux 的套件，並以 cache 保存下載的套件檔。它的 key 是 `container-packages-${{ github.run_id }}`，每次新的執行都不同，所以不會完全命中。`restore-keys: container-packages-` 以前綴找到最近一次的 cache，已經下載過的套件就不必再下載。
 
 這種 key 每次都寫入一份新的 cache，所以它只在 `main` 的 push 與排程執行時儲存，並在儲存後刪除較舊的項目。它適合會自己檢查檔案並補上缺少部分的工具。工具不檢查就使用目錄中的檔案時，前綴比對會帶來過時的內容。
 

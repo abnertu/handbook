@@ -448,7 +448,7 @@ git restore greet.mjs
 
 同一個 pull request 連續推送兩次時，第一次的結果已經沒有用處。`concurrency` 讓同一個 `group` 同時只有一次執行，`cancel-in-progress` 為 `true` 時取消正在執行的那一次 ([concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency))。
 
-上面的設定只取消 pull request 的執行。`push` 的 `group` 使用 `github.run_id`，每次執行都不同，所以每次推送到 `main` 都有自己的結果。只把 `cancel-in-progress` 設為 `false` 不夠: 同一個 `group` 預設只保留一個等待中的執行，新的執行會取消等待中的那一個。[Nacre 的 validate.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml#L13-L17) 使用同樣的寫法，它也以一個 job 列出檢查，再以 matrix 分散執行。
+上面的設定只取消 pull request 的執行。`push` 的 `group` 使用 `github.run_id`，每次執行都不同，所以每次推送到 `main` 都有自己的結果。只把 `cancel-in-progress` 設為 `false` 不夠: 同一個 `group` 預設只保留一個等待中的執行，新的執行會取消等待中的那一個。[Forma 的 validate.yml](https://github.com/abnertu/forma/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml#L13-L17) 使用同樣的寫法，它也以一個 job 列出檢查，再以 matrix 分散執行。
 
 部署的取捨相反: 中途取消一次部署，可能留下只更新了一部分的結果。[本站的 deploy-pages.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/deploy-pages.yml#L9-L14) 使用固定的 `group` 與 `cancel-in-progress: false`，正在執行的部署會跑完，等待中的部署則由較新的取代。它的最上層同樣只有 `contents: read`，只有部署的 job 取得寫入 Pages 的權限。
 

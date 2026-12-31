@@ -17,7 +17,7 @@ import { xmlError } from './xml.mjs';
 // Readers copy this code: two spaces, and 80 columns, which fit the Starlight content column.
 const BASE = { plugins: [pluginSh, pluginToml], printWidth: 80, tabWidth: 2, useTabs: false };
 
-// shfmt's own defaults, which the Nacre repository uses too: operators end the line, and no space
+// shfmt's own defaults, which the Forma repository uses too: operators end the line, and no space
 // follows a redirection. prettier-plugin-sh defaults to the opposite. 1 is LangBash: the pages target
 // Bash on Debian and Arch Linux.
 const SH = { binaryNextLine: false, spaceRedirects: false, switchCaseIndent: true, variant: 1 };

@@ -378,7 +378,7 @@ done
 
 拆開的代價是每個 job 的固定成本。matrix 的每個 job 都在新的 runner 上安裝 Nix，取得 Nixpkgs 的原始碼，求值它要建置的 check，再下載這個 check 需要的路徑。前面 `--dry-run` 的前兩行是兩個 check 分開建置時各自要下載的量，在 runner 上數字可能不同，但前兩行的和仍大於第三行。兩個 check 都以 `runCommand` 建置，`runCommand` 使用 `stdenvNoCC` ([trivial-builders](https://github.com/NixOS/nixpkgs/blob/ff8c1669a92f2e940794464130164ea73ed8c9a6/pkgs/build-support/trivial-builders/default.nix#L29-L36))，這類兩者共用的路徑在兩個 job 中各下載一次。job 之間也不共用建置的結果，兩個 check 相依同一個套件時，兩個 job 各建置一次。要在 job 之間共用建置結果，需要一個 binary cache，例如 install-nix-action 的 README 提到的 cachix-action ([README](https://github.com/cachix/install-nix-action/blob/f0447bf06aa65bf41cbcb8dc59be1676534b620c/README.md#L16))。所以只有慢的或很耗資源的 check 才值得自成一個 job，快的 check 留在同一個 job 中，共用一次安裝與下載。
 
-Nacre 的 `validate.yml` 以同樣的方式列出 check，但把它們分成三組 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L21-L28)，節錄):
+Forma 的 `validate.yml` 以同樣的方式列出 check，但把它們分成三組 ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L21-L28)，節錄):
 
 ```yaml
 list_checks:
@@ -391,7 +391,7 @@ list_checks:
     other: ${{ steps.list.outputs.other }}
 ```
 
-這個 job 以 `nix eval --json` 讀出 flake 提供的三個名稱列表，寫成三個輸出 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L39-L51))。VM 測試與套件的列表各自展開成 matrix，每個 check 一個 job ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L139-L147)，[validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L192-L200))。其他的 check 在同一個 job 中以一次 `nix build` 建置 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L119-L128))。VM 測試各自一個 job，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是依成本分組: 一個 check 的成本高過一個 job 的固定成本時，才讓它自成一個 job。
+這個 job 以 `nix eval --json` 讀出 flake 提供的三個名稱列表，寫成三個輸出 ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L39-L51))。VM 測試與套件的列表各自展開成 matrix，每個 check 一個 job ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L139-L147)，[validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L192-L200))。其他的 check 在同一個 job 中以一次 `nix build` 建置 ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L119-L128))。VM 測試各自一個 job，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是依成本分組: 一個 check 的成本高過一個 job 的固定成本時，才讓它自成一個 job。
 
 ## 定期更新 flake.lock
 

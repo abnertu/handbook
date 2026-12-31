@@ -39,7 +39,7 @@ sidebar:
 
 宣告寫出 option 的名稱，型別，預設值與說明。`motd` 沒有 `default`，所以必須有模組定義它，否則出現錯誤。定義一個沒有被任何模組宣告的 option 也是錯誤 ([Option Declarations](https://nixos.org/manual/nixos/stable/#sec-option-declarations))。`lib.mkEnableOption` 建立一個預設為 `false` 的布林 option ([mkEnableOption](https://nixos.org/manual/nixos/stable/#sec-option-declarations-util))。
 
-Nacre 的 [`lib/configuration-options.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-options.nix#L124-L127) 中有一個同樣形式的宣告 (節錄):
+Forma 的 [`lib/configuration-options.nix`](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/lib/configuration-options.nix#L124-L127) 中有一個同樣形式的宣告 (節錄):
 
 {/* lab: parse=attrs free=mkOption,named */}
 
@@ -214,7 +214,7 @@ motd = "maintenance at 22:00";
 
 模組也無法以位置表達優先。NixOS 預設的模組由 `modules/module-list.nix` 列出，不必寫進 `imports` ([Writing NixOS Modules](https://nixos.org/manual/nixos/stable/#sec-writing-modules))，使用者的 `configuration.nix` 決定不了自己排在它們的前面或後面。每個模組讀到的 `config` 又是最後的值，沒有 "到目前為止" 的中間狀態。所以要蓋過另一個模組的值，是把優先順序寫在定義的值裡，例如 `lib.mkForce`，而不是調整 `imports` 的順序。
 
-自己組出模組列表的專案也要固定列表的順序。Nacre 的模組登記在一個 attribute set 中，[`modules/default.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/default.nix#L7) 的開頭註明這些模組依項目名稱的順序合併，列表的合併跟著這個順序。
+自己組出模組列表的專案也要固定列表的順序。Forma 的模組登記在一個 attribute set 中，[`modules/default.nix`](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/default.nix#L7) 的開頭註明這些模組依項目名稱的順序合併，列表的合併跟著這個順序。
 
 ## 以模組描述系統與使用者環境
 

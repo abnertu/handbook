@@ -43,7 +43,7 @@ sidebar:
 
 ### 一次 push 兩條 pipeline
 
-設定同時符合 push 與合併請求時，push 到有合併請求的分支會建立兩條 pipeline，相同的檢查執行兩次。GitLab 以 `workflow:rules` 只留下一條，寫法見 [寫 .gitlab-ci.yml](/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/)。GitHub 的 `on` 同時有 `push` 與 `pull_request`，而且 `push` 的分支篩選包含來源分支時，也會執行兩次。[handbook 的 validate.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/validate.yml) 保留兩者，因為沒有 pull request 的分支也要檢查，代價是有 pull request 的分支檢查兩次。[nacre 的 validate.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml) 的 `push` 只列出 `main`，所以每個 commit 在 pull request 中只檢查一次，代價是還沒有開 pull request 的分支不檢查。
+設定同時符合 push 與合併請求時，push 到有合併請求的分支會建立兩條 pipeline，相同的檢查執行兩次。GitLab 以 `workflow:rules` 只留下一條，寫法見 [寫 .gitlab-ci.yml](/handbook/zh-tw/ci/pipeline-config/guides/write-gitlab-ci/)。GitHub 的 `on` 同時有 `push` 與 `pull_request`，而且 `push` 的分支篩選包含來源分支時，也會執行兩次。[handbook 的 validate.yml](https://github.com/abnertu/handbook/blob/4d855cb53f2092f4aec5ae3c2a214986719b2754/.github/workflows/validate.yml) 保留兩者，因為沒有 pull request 的分支也要檢查，代價是有 pull request 的分支檢查兩次。[Forma 的 validate.yml](https://github.com/abnertu/forma/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/validate.yml) 的 `push` 只列出 `main`，所以每個 commit 在 pull request 中只檢查一次，代價是還沒有開 pull request 的分支不檢查。
 
 ## job 之間的順序
 

@@ -94,7 +94,7 @@ libvirt 的虛擬網路是主機上的一個 bridge，加上 libvirt 啟動的 d
 
 直接執行 QEMU 的情況:
 
-- VM 只活一次，例如 CI 中的測試。[Nacre](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/scripts/tests/test_iso_vm.py) 的安裝測試在 GitHub Actions 中直接以 `qemu-system-x86_64` 開機並安裝 Arch Linux。
+- VM 只活一次，例如 CI 中的測試。[Forma](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/scripts/tests/test_iso_vm.py) 的安裝測試在 GitHub Actions 中直接以 `qemu-system-x86_64` 開機並安裝 Arch Linux。
 - 沒有 root，或不想在主機上執行系統服務。user-mode 網路與 [拋棄式 VM](/handbook/zh-tw/virtualization/qemu-kvm/guides/disposable-vms/) 不需要 libvirt。
 - 要自己決定每一個 QEMU 旗標。libvirt 依 domain XML 產生命令列。XML 沒有對應元素的旗標可以寫在 `<qemu:commandline>` 中，但 libvirt 的文件說這個方式不受支援，升級 QEMU 或 libvirt 後可能失效 ([Pass-through of arbitrary qemu commands](https://libvirt.org/drvqemu.html#pass-through-of-arbitrary-qemu-commands))。
 
@@ -104,4 +104,4 @@ libvirt 的虛擬網路是主機上的一個 bridge，加上 libvirt 啟動的 d
 - VM 要接到 bridge，或需要 DHCP，DNS 與 NAT 都由主機管理的網路。
 - 以 virt-manager 操作，或從另一台機器以 `qemu+ssh://` 管理。
 
-一台工作站上兩者可以並存。Nacre 的 [virtualization 模組](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/virtualization/module.nix) 把部署的帳號加進 `kvm` 群組，讓直接執行的 QEMU 能使用 KVM。啟用 virt-manager 時，它也啟用 `libvirtd.socket`。它的防火牆規則允許 `virbr*` bridge 上的 DHCP 與 DNS。
+一台工作站上兩者可以並存。Forma 的 [virtualization 模組](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/modules/virtualization/module.nix) 把部署的帳號加進 `kvm` 群組，讓直接執行的 QEMU 能使用 KVM。啟用 virt-manager 時，它也啟用 `libvirtd.socket`。它的防火牆規則允許 `virbr*` bridge 上的 DHCP 與 DNS。

@@ -378,7 +378,7 @@ got build log for 'git+file://…/check-lab#checks.x86_64-linux.web' from 'daemo
 
 程式的輸出，結束碼與寫出的檔案都能在 sandbox 中觀察，以 `runCommand` 測試就夠了。本頁的執行中，VM 測試第一次要下載 634.0 MiB，建置 217 個 derivation，`driver` 的 closure 是 2.1 GiB。之後每次執行都要啟動 VM，KVM 下也要 14.673 秒。所以只有要 systemd 啟動 service，要多個帳號，或要 VM 之間的網路才能觀察的行為，才寫成 VM 測試。
 
-Nacre 的 [`checks/default.nix`](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/checks/default.nix#L73-L79) 以同樣的寫法測試一個錯誤的結束碼 (節錄)。它不必有一台真的機器，就確認程式在變更系統之前拒絕不支援的參數組合:
+Forma 的 [`checks/default.nix`](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/checks/default.nix#L73-L79) 以同樣的寫法測試一個錯誤的結束碼 (節錄)。它不必有一台真的機器，就確認程式在變更系統之前拒絕不支援的參數組合:
 
 {/* lab: parse=attrs free=pkgs,archDeployment,deploymentName */}
 
@@ -392,7 +392,7 @@ arch-switch-interface = pkgs.runCommand "arch-switch-interface-check" { } ''
 '';
 ```
 
-Nacre 的 `flake.nix` 把 check 分成 VM 測試，套件與其他三組 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L157-L175))，CI 讓每一組在自己的 job 中建置 ([flake.nix](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L244-L249))。VM 測試只有 4 個，每個在獨立的 runner 上執行，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/nacre/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是把需要大量資源的 VM 測試與快的 check 分成不同的 attribute set，CI 再把它們排進不同的 job。在 CI 中執行 check 的方式見 [在 CI 中使用 Nix](/handbook/zh-tw/nix/advanced/guides/nix-in-ci/)。
+Forma 的 `flake.nix` 把 check 分成 VM 測試，套件與其他三組 ([flake.nix](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L157-L175))，CI 讓每一組在自己的 job 中建置 ([flake.nix](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/flake.nix#L244-L249))。VM 測試只有 4 個，每個在獨立的 runner 上執行，因為兩台 VM，求值與建置會耗盡一個 runner 的資源 ([validate.yml](https://github.com/abnertu/forma/blob/e301847f14fc7af24801e0ee5fb6e9675eeb3305/.github/workflows/validate.yml#L20))。通用的道理是把需要大量資源的 VM 測試與快的 check 分成不同的 attribute set，CI 再把它們排進不同的 job。在 CI 中執行 check 的方式見 [在 CI 中使用 Nix](/handbook/zh-tw/nix/advanced/guides/nix-in-ci/)。
 
 ## 清理
 

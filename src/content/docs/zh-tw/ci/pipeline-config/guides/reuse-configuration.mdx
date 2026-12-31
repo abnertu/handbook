@@ -317,7 +317,7 @@ jobs:
 
 被 `paths` 略過的 workflow 不回報結果，它的檢查停在 `Pending`。這個檢查是合併的必要條件時，pull request 就不能合併 (同一節)。
 
-列舉的清單要在每次新增相依的檔案時更新。相反的寫法是先納入全部檔案，再排除確定不影響結果的路徑，漏列時的後果是多執行一次，而不是少執行一次。Nacre 的 [test-deployment-lifecycle.yml](https://github.com/abnertu/nacre/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 採用這種寫法: 清單以 `**` 開始，以 `!docs/**` 等排除路徑，以 `!.github/**` 排除所有 workflow，最後再加回這個 workflow 自己與它使用的兩個 composite action。`paths` 依順序判定，所以加回的項目要放在排除的項目之後。
+列舉的清單要在每次新增相依的檔案時更新。相反的寫法是先納入全部檔案，再排除確定不影響結果的路徑，漏列時的後果是多執行一次，而不是少執行一次。Forma 的 [test-deployment-lifecycle.yml](https://github.com/abnertu/forma/blob/69f743f833179aa21b4f0d8e281b20fdbe151d28/.github/workflows/test-deployment-lifecycle.yml) 採用這種寫法: 清單以 `**` 開始，以 `!docs/**` 等排除路徑，以 `!.github/**` 排除所有 workflow，最後再加回這個 workflow 自己與它使用的兩個 composite action。`paths` 依順序判定，所以加回的項目要放在排除的項目之後。
 
 ## 確認結果
 
